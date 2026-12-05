@@ -1,0 +1,167 @@
+"""Scheduler control, live queue, publish history, error screenshots, and logs API routes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse, PlainTextResponse
+
+from backend.api.state import AppContext, get_ctx
+
+router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+
+@router.get("/dashboard")
+def get_dashboard(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    return {
+        "stats": ctx.db.get_dashboard_stats(),
+        "scheduler": ctx.scheduler.status_dict(),
+    }
+
+
+@router.post("/scheduler/start")
+async def start_scheduler(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    await ctx.scheduler.start()
+    return {"scheduler": ctx.scheduler.status_dict()}
+
+
+@router.post("/scheduler/stop")
+async def stop_scheduler(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    await ctx.scheduler.stop()
+    return {"scheduler": ctx.scheduler.status_dict()}
+
+
+@router.post("/scheduler/poll-now")
+async def poll_now(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    res = await ctx.scheduler.poll_all_creators_once()
+    return {"result": res}
+
+
+@router.post("/scheduler/dispatch-backlog")
+def dispatch_backlog_now(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    tasks = ctx.scheduler.dispatch_backlog_once()
+    return {"dispatched": len(tasks), "tasks": tasks}
+
+
+@router.get("/queue")
+def get_live_queue(
+    target_browser_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    return ctx.db.list_tasks(
+        statuses=["pending", "downloading", "deduping", "uploading", "failed"],
+        target_browser_id=target_browser_id,
+        limit=limit,
+    )
+
+
+@router.get("/history")
+def get_publish_history(
+    target_browser_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    return ctx.db.list_tasks(
+        statuses=["published", "failed", "cancelled"],
+        target_browser_id=target_browser_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/{task_id}/retry")
+def retry_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    task = ctx.db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task["status"] == "published":
+        raise HTTPException(status_code=400, detail="已发布成功的任务无需重试")
+    updated = ctx.db.update_task(
+        task_id,
+        status="pending",
+        progress=0.0,
+        stage_message="人工重试排队中",
+        retry_count=0,
+        error_message="",
+    )
+    ctx.log_bus.info(
+        f"任务 #{task_id} 已重新加入队列等待执行",
+        browser_id=task["target_browser_id"],
+        task_id=task_id,
+        module="queue",
+    )
+    if updated:
+        ctx.log_bus.broadcast_event("task_progress", updated)
+    return {"task": updated}
+
+
+@router.post("/{task_id}/cancel")
+def cancel_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    task = ctx.db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    ctx.scheduler.cancel_task_execution(task_id)
+    updated = ctx.db.update_task(task_id, status="cancelled", stage_message="已手动取消")
+    ctx.log_bus.warn(
+        f"任务 #{task_id} 已手动取消",
+        browser_id=task["target_browser_id"],
+        task_id=task_id,
+        module="queue",
+    )
+    if updated:
+        ctx.log_bus.broadcast_event("task_progress", updated)
+    return {"task": updated}
+
+
+@router.post("/{task_id}/prioritize")
+def prioritize_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    task = ctx.db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    updated = ctx.db.update_task(task_id, priority=200, stage_message="已插队优先执行")
+    ctx.log_bus.info(
+        f"任务 #{task_id} 已设为最高优先级插队",
+        browser_id=task["target_browser_id"],
+        task_id=task_id,
+        module="queue",
+    )
+    return {"task": updated}
+
+
+@router.get("/screenshots/{filename}")
+def get_error_screenshot(filename: str, ctx: AppContext = Depends(get_ctx)) -> FileResponse:
+    safe_name = Path(filename).name
+    target = (ctx.data_dirs["error_screenshots"] / safe_name).resolve()
+    if not str(target).startswith(str(ctx.data_dirs["error_screenshots"].resolve())) or not target.is_file():
+        raise HTTPException(status_code=404, detail="错误截图不存在")
+    return FileResponse(str(target), media_type="image/png")
+
+
+@router.get("/logs")
+def get_logs(
+    level: str | None = None,
+    browser_id: str | None = None,
+    keyword: str = "",
+    limit: int = Query(default=500, ge=1, le=2000),
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    return {"items": ctx.log_bus.list_logs(level=level, browser_id=browser_id, keyword=keyword, limit=limit)}
+
+
+@router.post("/logs/clear")
+def clear_logs(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    ctx.log_bus.clear()
+    return {"cleared": True}
+
+
+@router.get("/logs/export")
+def export_logs(ctx: AppContext = Depends(get_ctx)) -> PlainTextResponse:
+    text = ctx.log_bus.export_text()
+    return PlainTextResponse(
+        content=text,
+        headers={"Content-Disposition": "attachment; filename=zidongbanyun_logs.txt"},
+    )

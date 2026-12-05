@@ -1,0 +1,1354 @@
+"""SQLite database initialization, schema, and thread-safe repository operations."""
+
+from __future__ import annotations
+
+import copy
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from backend.config import DEFAULT_SETTINGS, deep_merge
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def local_today_prefix() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS browser_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    browser_id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
+    remark TEXT NOT NULL DEFAULT '',
+    proxy_info TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    account_status TEXT NOT NULL DEFAULT 'unknown',
+    account_status_detail TEXT NOT NULL DEFAULT '',
+    account_channel_name TEXT NOT NULL DEFAULT '',
+    account_checked_at TEXT,
+    daily_backlog_quota INTEGER NOT NULL DEFAULT 3,
+    daily_total_limit INTEGER NOT NULL DEFAULT 10,
+    publish_window_start TEXT NOT NULL DEFAULT '08:00',
+    publish_window_end TEXT NOT NULL DEFAULT '23:00',
+    min_interval_minutes INTEGER NOT NULL DEFAULT 90,
+    interval_jitter_minutes INTEGER NOT NULL DEFAULT 15,
+    backlog_sort_order TEXT NOT NULL DEFAULT 'newest_first',
+    dedup_enabled INTEGER,
+    dedup_options_json TEXT,
+    publish_options_json TEXT,
+    local_upload_enabled INTEGER NOT NULL DEFAULT 0,
+    local_upload_dir TEXT NOT NULL DEFAULT '',
+    local_delete_after_upload INTEGER NOT NULL DEFAULT 0,
+    last_published_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tiktok_creators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL,
+    sec_uid TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    video_count INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    baseline_video_id TEXT NOT NULL DEFAULT '',
+    baseline_create_time INTEGER NOT NULL DEFAULT 0,
+    last_polled_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(profile_id, sec_uid),
+    FOREIGN KEY(profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS videos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    creator_id INTEGER,
+    tiktok_video_id TEXT NOT NULL,
+    sec_uid TEXT NOT NULL DEFAULT '',
+    author_username TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    duration REAL NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    create_time INTEGER NOT NULL DEFAULT 0,
+    play_count INTEGER NOT NULL DEFAULT 0,
+    digg_count INTEGER NOT NULL DEFAULT 0,
+    cover_url TEXT NOT NULL DEFAULT '',
+    video_url TEXT NOT NULL DEFAULT '',
+    source_mode TEXT NOT NULL DEFAULT 'backlog',
+    selection_status TEXT NOT NULL DEFAULT 'unselected',
+    target_browser_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(target_browser_id, tiktok_video_id),
+    FOREIGN KEY(creator_id) REFERENCES tiktok_creators(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_videos_creator ON videos(creator_id);
+CREATE INDEX IF NOT EXISTS idx_videos_target_status ON videos(target_browser_id, selection_status);
+
+CREATE TABLE IF NOT EXISTS publish_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id INTEGER,
+    tiktok_video_id TEXT NOT NULL,
+    target_browser_id TEXT NOT NULL,
+    source_mode TEXT NOT NULL DEFAULT 'backlog',
+    priority INTEGER NOT NULL DEFAULT 50,
+    status TEXT NOT NULL DEFAULT 'pending',
+    progress REAL NOT NULL DEFAULT 0,
+    stage_message TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    title TEXT NOT NULL DEFAULT '',
+    final_title TEXT NOT NULL DEFAULT '',
+    final_description TEXT NOT NULL DEFAULT '',
+    video_url TEXT NOT NULL DEFAULT '',
+    local_source_path TEXT NOT NULL DEFAULT '',
+    downloaded_path TEXT NOT NULL DEFAULT '',
+    processed_path TEXT NOT NULL DEFAULT '',
+    dedup_used INTEGER NOT NULL DEFAULT 0,
+    dedup_applied_stages TEXT NOT NULL DEFAULT '',
+    youtube_url TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    error_screenshot_path TEXT NOT NULL DEFAULT '',
+    local_date TEXT NOT NULL DEFAULT '',
+    scheduled_at TEXT,
+    started_at TEXT,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(video_id) REFERENCES videos(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_priority ON publish_tasks(status, priority DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_tasks_browser_date ON publish_tasks(target_browser_id, local_date, status);
+
+CREATE TABLE IF NOT EXISTS published_guard (
+    target_browser_id TEXT NOT NULL,
+    tiktok_video_id TEXT NOT NULL,
+    task_id INTEGER,
+    youtube_url TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL,
+    PRIMARY KEY (target_browser_id, tiktok_video_id)
+);
+"""
+
+
+class Database:
+    """Thread-safe SQLite database wrapper for zidongbanyun."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _init_schema(self) -> None:
+        with self.session() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+    def get_settings(self) -> dict[str, Any]:
+        with self.session() as conn:
+            row = conn.execute("SELECT value_json FROM settings WHERE key = 'global'").fetchone()
+            if not row:
+                return copy.deepcopy(DEFAULT_SETTINGS)
+            try:
+                saved = json.loads(row["value_json"])
+            except json.JSONDecodeError:
+                saved = {}
+            return deep_merge(DEFAULT_SETTINGS, saved)
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_settings()
+        merged = deep_merge(current, patch)
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value_json, updated_at)
+                VALUES ('global', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(merged, ensure_ascii=False), now),
+            )
+        return merged
+
+    # ------------------------------------------------------------------
+    # Browser Profiles & TikTok Creators
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_profile(row: sqlite3.Row, creators: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        d["local_upload_enabled"] = bool(d["local_upload_enabled"])
+        d["local_delete_after_upload"] = bool(d["local_delete_after_upload"])
+        d["dedup_enabled"] = None if d["dedup_enabled"] is None else bool(d["dedup_enabled"])
+        d["dedup_options"] = json.loads(d["dedup_options_json"]) if d.get("dedup_options_json") else None
+        d["publish_options"] = json.loads(d["publish_options_json"]) if d.get("publish_options_json") else None
+        d.pop("dedup_options_json", None)
+        d.pop("publish_options_json", None)
+        if creators is not None:
+            d["creators"] = creators
+            d["creator_count"] = len(creators)
+        return d
+
+    @staticmethod
+    def _row_to_creator(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        with self.session() as conn:
+            profiles = conn.execute("SELECT * FROM browser_profiles ORDER BY id ASC").fetchall()
+            creators = conn.execute("SELECT * FROM tiktok_creators ORDER BY id ASC").fetchall()
+            creators_by_pid: dict[int, list[dict[str, Any]]] = {}
+            for c in creators:
+                cd = self._row_to_creator(c)
+                creators_by_pid.setdefault(cd["profile_id"], []).append(cd)
+            return [self._row_to_profile(p, creators_by_pid.get(p["id"], [])) for p in profiles]
+
+    def get_profile(self, profile_id: int) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute("SELECT * FROM browser_profiles WHERE id = ?", (profile_id,)).fetchone()
+            if not row:
+                return None
+            creators = [
+                self._row_to_creator(c)
+                for c in conn.execute(
+                    "SELECT * FROM tiktok_creators WHERE profile_id = ? ORDER BY id ASC", (profile_id,)
+                ).fetchall()
+            ]
+            return self._row_to_profile(row, creators)
+
+    def get_profile_by_browser_id(self, browser_id: str) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute("SELECT * FROM browser_profiles WHERE browser_id = ?", (browser_id,)).fetchone()
+            if not row:
+                return None
+            creators = [
+                self._row_to_creator(c)
+                for c in conn.execute(
+                    "SELECT * FROM tiktok_creators WHERE profile_id = ? ORDER BY id ASC", (row["id"],)
+                ).fetchall()
+            ]
+            return self._row_to_profile(row, creators)
+
+    def upsert_profile(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now_iso()
+        browser_id = str(data["browser_id"]).strip()
+        dedup_val = None if data.get("dedup_enabled") is None else (1 if data["dedup_enabled"] else 0)
+        dedup_json = json.dumps(data["dedup_options"], ensure_ascii=False) if data.get("dedup_options") is not None else None
+        pub_json = json.dumps(data["publish_options"], ensure_ascii=False) if data.get("publish_options") is not None else None
+
+        with self.session() as conn:
+            existing = conn.execute(
+                "SELECT id FROM browser_profiles WHERE browser_id = ?", (browser_id,)
+            ).fetchone()
+            if existing:
+                pid = existing["id"]
+                conn.execute(
+                    """
+                    UPDATE browser_profiles SET
+                        name = ?, group_name = ?, remark = ?, proxy_info = ?, enabled = ?,
+                        daily_backlog_quota = ?, daily_total_limit = ?,
+                        publish_window_start = ?, publish_window_end = ?,
+                        min_interval_minutes = ?, interval_jitter_minutes = ?,
+                        backlog_sort_order = ?, dedup_enabled = ?,
+                        dedup_options_json = ?, publish_options_json = ?,
+                        local_upload_enabled = ?, local_upload_dir = ?,
+                        local_delete_after_upload = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        data.get("name", ""),
+                        data.get("group_name", ""),
+                        data.get("remark", ""),
+                        data.get("proxy_info", ""),
+                        1 if data.get("enabled", True) else 0,
+                        int(data.get("daily_backlog_quota", 3)),
+                        int(data.get("daily_total_limit", 10)),
+                        data.get("publish_window_start", "08:00"),
+                        data.get("publish_window_end", "23:00"),
+                        int(data.get("min_interval_minutes", 90)),
+                        int(data.get("interval_jitter_minutes", 15)),
+                        data.get("backlog_sort_order", "newest_first"),
+                        dedup_val,
+                        dedup_json,
+                        pub_json,
+                        1 if data.get("local_upload_enabled", False) else 0,
+                        data.get("local_upload_dir", ""),
+                        1 if data.get("local_delete_after_upload", False) else 0,
+                        now,
+                        pid,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO browser_profiles (
+                        browser_id, name, group_name, remark, proxy_info, enabled,
+                        daily_backlog_quota, daily_total_limit,
+                        publish_window_start, publish_window_end,
+                        min_interval_minutes, interval_jitter_minutes,
+                        backlog_sort_order, dedup_enabled,
+                        dedup_options_json, publish_options_json,
+                        local_upload_enabled, local_upload_dir,
+                        local_delete_after_upload, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        browser_id,
+                        data.get("name", ""),
+                        data.get("group_name", ""),
+                        data.get("remark", ""),
+                        data.get("proxy_info", ""),
+                        1 if data.get("enabled", True) else 0,
+                        int(data.get("daily_backlog_quota", 3)),
+                        int(data.get("daily_total_limit", 10)),
+                        data.get("publish_window_start", "08:00"),
+                        data.get("publish_window_end", "23:00"),
+                        int(data.get("min_interval_minutes", 90)),
+                        int(data.get("interval_jitter_minutes", 15)),
+                        data.get("backlog_sort_order", "newest_first"),
+                        dedup_val,
+                        dedup_json,
+                        pub_json,
+                        1 if data.get("local_upload_enabled", False) else 0,
+                        data.get("local_upload_dir", ""),
+                        1 if data.get("local_delete_after_upload", False) else 0,
+                        now,
+                        now,
+                    ),
+                )
+                pid = int(cur.lastrowid)
+
+            if data.get("creators") is not None:
+                self._sync_profile_creators_tx(conn, pid, data["creators"])
+
+        return self.get_profile(pid)  # type: ignore[return-value]
+
+    def patch_profile(self, profile_id: int, patch: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_profile(profile_id)
+        if not existing:
+            return None
+
+        now = utc_now_iso()
+        fields: list[str] = []
+        values: list[Any] = []
+
+        scalar_map = {
+            "name": lambda v: str(v),
+            "group_name": lambda v: str(v),
+            "remark": lambda v: str(v),
+            "proxy_info": lambda v: str(v),
+            "enabled": lambda v: 1 if v else 0,
+            "daily_backlog_quota": lambda v: int(v),
+            "daily_total_limit": lambda v: int(v),
+            "publish_window_start": lambda v: str(v),
+            "publish_window_end": lambda v: str(v),
+            "min_interval_minutes": lambda v: int(v),
+            "interval_jitter_minutes": lambda v: int(v),
+            "backlog_sort_order": lambda v: str(v),
+            "local_upload_enabled": lambda v: 1 if v else 0,
+            "local_upload_dir": lambda v: str(v),
+            "local_delete_after_upload": lambda v: 1 if v else 0,
+        }
+        for key, conv in scalar_map.items():
+            if key in patch and patch[key] is not None:
+                fields.append(f"{key} = ?")
+                values.append(conv(patch[key]))
+
+        if patch.get("clear_dedup_override"):
+            fields.append("dedup_enabled = ?")
+            values.append(None)
+        elif "dedup_enabled" in patch and patch["dedup_enabled"] is not None:
+            fields.append("dedup_enabled = ?")
+            values.append(1 if patch["dedup_enabled"] else 0)
+
+        if "dedup_options" in patch:
+            fields.append("dedup_options_json = ?")
+            values.append(
+                json.dumps(patch["dedup_options"], ensure_ascii=False)
+                if patch["dedup_options"] is not None
+                else None
+            )
+
+        if "publish_options" in patch:
+            fields.append("publish_options_json = ?")
+            values.append(
+                json.dumps(patch["publish_options"], ensure_ascii=False)
+                if patch["publish_options"] is not None
+                else None
+            )
+
+        with self.session() as conn:
+            if fields:
+                fields.append("updated_at = ?")
+                values.append(now)
+                values.append(profile_id)
+                conn.execute(f"UPDATE browser_profiles SET {', '.join(fields)} WHERE id = ?", values)
+
+            if "creators" in patch and patch["creators"] is not None:
+                self._sync_profile_creators_tx(conn, profile_id, patch["creators"])
+
+        return self.get_profile(profile_id)
+
+    def delete_profile(self, profile_id: int) -> bool:
+        with self.session() as conn:
+            cur = conn.execute("DELETE FROM browser_profiles WHERE id = ?", (profile_id,))
+            return cur.rowcount > 0
+
+    def update_profile_account_status(
+        self,
+        profile_id: int,
+        status: str,
+        detail: str = "",
+        channel_name: str = "",
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute(
+                """
+                UPDATE browser_profiles
+                SET account_status = ?, account_status_detail = ?, account_channel_name = ?,
+                    account_checked_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, detail, channel_name, now, now, profile_id),
+            )
+        return self.get_profile(profile_id)
+
+    def sync_bitbrowser_profiles(self, remote_profiles: list[dict[str, Any]]) -> dict[str, int]:
+        now = utc_now_iso()
+        added = 0
+        updated = 0
+        with self.session() as conn:
+            for rp in remote_profiles:
+                bid = str(rp["browser_id"]).strip()
+                if not bid:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM browser_profiles WHERE browser_id = ?", (bid,)
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE browser_profiles
+                        SET name = ?, group_name = ?, remark = ?, proxy_info = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            rp.get("name", ""),
+                            rp.get("group_name", ""),
+                            rp.get("remark", ""),
+                            rp.get("proxy_info", ""),
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO browser_profiles (
+                            browser_id, name, group_name, remark, proxy_info, enabled,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (
+                            bid,
+                            rp.get("name", ""),
+                            rp.get("group_name", ""),
+                            rp.get("remark", ""),
+                            rp.get("proxy_info", ""),
+                            now,
+                            now,
+                        ),
+                    )
+                    added += 1
+        return {"added": added, "updated": updated, "total": added + updated}
+
+    def _sync_profile_creators_tx(
+        self, conn: sqlite3.Connection, profile_id: int, creators: list[dict[str, Any]]
+    ) -> None:
+        now = utc_now_iso()
+        keep_sec_uids: set[str] = set()
+        for item in creators:
+            sec_uid = str(item.get("sec_uid", "")).strip()
+            if not sec_uid:
+                continue
+            keep_sec_uids.add(sec_uid)
+            existing = conn.execute(
+                "SELECT id FROM tiktok_creators WHERE profile_id = ? AND sec_uid = ?",
+                (profile_id, sec_uid),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE tiktok_creators
+                    SET username = COALESCE(NULLIF(?, ''), username),
+                        display_name = COALESCE(NULLIF(?, ''), display_name),
+                        avatar_url = COALESCE(NULLIF(?, ''), avatar_url),
+                        video_count = CASE WHEN ? > 0 THEN ? ELSE video_count END,
+                        enabled = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        item.get("username", ""),
+                        item.get("display_name", ""),
+                        item.get("avatar_url", ""),
+                        int(item.get("video_count", 0)),
+                        int(item.get("video_count", 0)),
+                        1 if item.get("enabled", True) else 0,
+                        now,
+                        existing["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO tiktok_creators (
+                        profile_id, sec_uid, username, display_name, avatar_url, video_count,
+                        enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        profile_id,
+                        sec_uid,
+                        item.get("username", ""),
+                        item.get("display_name", ""),
+                        item.get("avatar_url", ""),
+                        int(item.get("video_count", 0)),
+                        1 if item.get("enabled", True) else 0,
+                        now,
+                        now,
+                    ),
+                )
+        existing_rows = conn.execute(
+            "SELECT id, sec_uid FROM tiktok_creators WHERE profile_id = ?", (profile_id,)
+        ).fetchall()
+        for row in existing_rows:
+            if row["sec_uid"] not in keep_sec_uids:
+                conn.execute("DELETE FROM tiktok_creators WHERE id = ?", (row["id"],))
+
+    def bind_creators_to_profile(
+        self, profile_id: int, creators: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        added = 0
+        updated = 0
+        with self.session() as conn:
+            for item in creators:
+                sec_uid = str(item.get("sec_uid", "")).strip()
+                if not sec_uid:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM tiktok_creators WHERE profile_id = ? AND sec_uid = ?",
+                    (profile_id, sec_uid),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE tiktok_creators
+                        SET username = COALESCE(NULLIF(?, ''), username),
+                            display_name = COALESCE(NULLIF(?, ''), display_name),
+                            avatar_url = COALESCE(NULLIF(?, ''), avatar_url),
+                            video_count = CASE WHEN ? > 0 THEN ? ELSE video_count END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            item.get("username", ""),
+                            item.get("display_name", ""),
+                            item.get("avatar_url", ""),
+                            int(item.get("video_count", 0)),
+                            int(item.get("video_count", 0)),
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO tiktok_creators (
+                            profile_id, sec_uid, username, display_name, avatar_url, video_count,
+                            enabled, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (
+                            profile_id,
+                            sec_uid,
+                            item.get("username", ""),
+                            item.get("display_name", ""),
+                            item.get("avatar_url", ""),
+                            int(item.get("video_count", 0)),
+                            now,
+                            now,
+                        ),
+                    )
+                    added += 1
+        return {"added": added, "updated": updated}
+
+    def list_creators(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = """
+            SELECT c.*, p.browser_id, p.name AS profile_name, p.enabled AS profile_enabled
+            FROM tiktok_creators c
+            JOIN browser_profiles p ON p.id = c.profile_id
+        """
+        if enabled_only:
+            query += " WHERE c.enabled = 1 AND p.enabled = 1"
+        query += " ORDER BY c.id ASC"
+        with self.session() as conn:
+            rows = conn.execute(query).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d["enabled"])
+                d["profile_enabled"] = bool(d["profile_enabled"])
+                out.append(d)
+            return out
+
+    def get_creator(self, creator_id: int) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute(
+                """
+                SELECT c.*, p.browser_id, p.name AS profile_name
+                FROM tiktok_creators c
+                JOIN browser_profiles p ON p.id = c.profile_id
+                WHERE c.id = ?
+                """,
+                (creator_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["enabled"] = bool(d["enabled"])
+            return d
+
+    def update_creator_baseline(
+        self, creator_id: int, baseline_video_id: str, baseline_create_time: int
+    ) -> None:
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute(
+                """
+                UPDATE tiktok_creators
+                SET baseline_video_id = ?, baseline_create_time = ?, last_polled_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (baseline_video_id, int(baseline_create_time), now, now, creator_id),
+            )
+
+    # ------------------------------------------------------------------
+    # Config JSON Export / Import
+    # ------------------------------------------------------------------
+    def export_config(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "exported_at": utc_now_iso(),
+            "settings": self.get_settings(),
+            "profiles": self.list_profiles(),
+        }
+
+    def import_config(self, payload: dict[str, Any]) -> dict[str, int]:
+        if isinstance(payload.get("settings"), dict):
+            self.update_settings(payload["settings"])
+        profiles = payload.get("profiles") or []
+        imported = 0
+        for p in profiles:
+            if not isinstance(p, dict) or not p.get("browser_id"):
+                continue
+            self.upsert_profile(p)
+            imported += 1
+        return {"imported_profiles": imported}
+
+    # ------------------------------------------------------------------
+    # Videos (Backlog & Realtime discovery)
+    # ------------------------------------------------------------------
+    def upsert_videos(
+        self,
+        videos: list[dict[str, Any]],
+        default_target_browser_id: str,
+        creator_id: int | None = None,
+        source_mode: str = "backlog",
+        default_selection_status: str = "unselected",
+    ) -> dict[str, int]:
+        now = utc_now_iso()
+        inserted = 0
+        updated = 0
+        with self.session() as conn:
+            for v in videos:
+                vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                if not vid:
+                    continue
+                target_bid = str(v.get("target_browser_id") or default_target_browser_id).strip()
+                # Check if already published to this target account
+                is_pub = conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (target_bid, vid),
+                ).fetchone()
+                sel_status = "published" if is_pub else default_selection_status
+
+                existing = conn.execute(
+                    "SELECT id, selection_status FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (target_bid, vid),
+                ).fetchone()
+                if existing:
+                    # Preserve user selection / published state
+                    final_status = "published" if is_pub else existing["selection_status"]
+                    conn.execute(
+                        """
+                        UPDATE videos SET
+                            creator_id = COALESCE(?, creator_id),
+                            title = COALESCE(NULLIF(?, ''), title),
+                            description = COALESCE(NULLIF(?, ''), description),
+                            duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                            width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                            height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                            create_time = CASE WHEN ? > 0 THEN ? ELSE create_time END,
+                            play_count = MAX(play_count, ?),
+                            digg_count = MAX(digg_count, ?),
+                            cover_url = COALESCE(NULLIF(?, ''), cover_url),
+                            video_url = COALESCE(NULLIF(?, ''), video_url),
+                            selection_status = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            creator_id,
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            final_status,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO videos (
+                            creator_id, tiktok_video_id, sec_uid, author_username,
+                            title, description, duration, width, height, create_time,
+                            play_count, digg_count, cover_url, video_url,
+                            source_mode, selection_status, target_browser_id,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            creator_id,
+                            vid,
+                            v.get("sec_uid", ""),
+                            v.get("author_username", ""),
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            source_mode,
+                            sel_status,
+                            target_bid,
+                            now,
+                            now,
+                        ),
+                    )
+                    inserted += 1
+        return {"inserted": inserted, "updated": updated}
+
+    def list_videos(
+        self,
+        creator_id: int | None = None,
+        target_browser_id: str | None = None,
+        selection_status: str | None = None,
+        keyword: str = "",
+        min_duration: float | None = None,
+        max_duration: float | None = None,
+        min_plays: int | None = None,
+        start_time: int | None = None,
+        end_time: int | None = None,
+        sort_by: str = "newest_first",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+        if creator_id is not None:
+            where.append("v.creator_id = ?")
+            params.append(creator_id)
+        if target_browser_id:
+            where.append("v.target_browser_id = ?")
+            params.append(target_browser_id)
+        if selection_status and selection_status != "all":
+            where.append("v.selection_status = ?")
+            params.append(selection_status)
+        if keyword:
+            where.append("(v.title LIKE ? OR v.author_username LIKE ? OR v.tiktok_video_id LIKE ?)")
+            like = f"%{keyword}%"
+            params.extend([like, like, like])
+        if min_duration is not None:
+            where.append("v.duration >= ?")
+            params.append(min_duration)
+        if max_duration is not None:
+            where.append("v.duration <= ?")
+            params.append(max_duration)
+        if min_plays is not None:
+            where.append("v.play_count >= ?")
+            params.append(min_plays)
+        if start_time is not None:
+            where.append("v.create_time >= ?")
+            params.append(start_time)
+        if end_time is not None:
+            where.append("v.create_time <= ?")
+            params.append(end_time)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        order_map = {
+            "newest_first": "v.create_time DESC, v.id DESC",
+            "oldest_first": "v.create_time ASC, v.id ASC",
+            "most_played": "v.play_count DESC, v.create_time DESC",
+            "most_liked": "v.digg_count DESC, v.create_time DESC",
+            "shortest_first": "v.duration ASC, v.create_time DESC",
+        }
+        order_sql = order_map.get(sort_by, order_map["newest_first"])
+
+        with self.session() as conn:
+            total = conn.execute(f"SELECT COUNT(*) AS cnt FROM videos v {where_sql}", params).fetchone()["cnt"]
+            rows = conn.execute(
+                f"""
+                SELECT v.*, p.name AS target_profile_name
+                FROM videos v
+                LEFT JOIN browser_profiles p ON p.browser_id = v.target_browser_id
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+            return {"total": total, "items": [dict(r) for r in rows]}
+
+    def batch_update_videos(
+        self,
+        video_ids: list[int],
+        selection_status: str | None = None,
+        target_browser_id: str | None = None,
+    ) -> dict[str, int]:
+        if not video_ids:
+            return {"updated": 0, "skipped_duplicates": 0}
+        now = utc_now_iso()
+        updated = 0
+        skipped_dups = 0
+        with self.session() as conn:
+            for vid_pk in video_ids:
+                row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid_pk,)).fetchone()
+                if not row:
+                    continue
+                new_target = target_browser_id.strip() if target_browser_id else row["target_browser_id"]
+                new_status = selection_status if selection_status else row["selection_status"]
+
+                # Never overwrite already-published unless changing to a different target account
+                if row["selection_status"] == "published" and new_target == row["target_browser_id"]:
+                    continue
+
+                # Check if target already published this tiktok_video_id
+                already_pub = conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (new_target, row["tiktok_video_id"]),
+                ).fetchone()
+                if already_pub:
+                    new_status = "published"
+
+                try:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                        SET target_browser_id = ?, selection_status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_target, new_status, now, vid_pk),
+                    )
+                    updated += 1
+                except sqlite3.IntegrityError:
+                    # Target browser already has a video row for this tiktok_video_id
+                    skipped_dups += 1
+        return {"updated": updated, "skipped_duplicates": skipped_dups}
+
+    def get_next_queued_backlog_video(
+        self, target_browser_id: str, sort_order: str = "newest_first"
+    ) -> dict[str, Any] | None:
+        order_map = {
+            "newest_first": "v.create_time DESC, v.id DESC",
+            "oldest_first": "v.create_time ASC, v.id ASC",
+            "most_played": "v.play_count DESC, v.create_time DESC",
+        }
+        order_sql = order_map.get(sort_order, order_map["newest_first"])
+        with self.session() as conn:
+            row = conn.execute(
+                f"""
+                SELECT v.*
+                FROM videos v
+                WHERE v.target_browser_id = ?
+                  AND v.selection_status = 'queued'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM published_guard g
+                      WHERE g.target_browser_id = v.target_browser_id
+                        AND g.tiktok_video_id = v.tiktok_video_id
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM publish_tasks t
+                      WHERE t.target_browser_id = v.target_browser_id
+                        AND t.tiktok_video_id = v.tiktok_video_id
+                        AND t.status IN ('pending', 'downloading', 'deduping', 'uploading')
+                  )
+                ORDER BY {order_sql}
+                LIMIT 1
+                """,
+                (target_browser_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    # ------------------------------------------------------------------
+    # Publish Tasks & Strict Deduplication Guard
+    # ------------------------------------------------------------------
+    def is_published(self, target_browser_id: str, tiktok_video_id: str) -> bool:
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                (target_browser_id, tiktok_video_id),
+            ).fetchone()
+            return row is not None
+
+    def has_active_task(self, target_browser_id: str, tiktok_video_id: str) -> bool:
+        with self.session() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM publish_tasks
+                WHERE target_browser_id = ? AND tiktok_video_id = ?
+                  AND status IN ('pending', 'downloading', 'deduping', 'uploading')
+                """,
+                (target_browser_id, tiktok_video_id),
+            ).fetchone()
+            return row is not None
+
+    def create_publish_task(
+        self,
+        *,
+        target_browser_id: str,
+        tiktok_video_id: str,
+        source_mode: str,
+        title: str = "",
+        video_url: str = "",
+        local_source_path: str = "",
+        video_id: int | None = None,
+        priority: int = 50,
+        max_retries: int = 3,
+        local_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Create a publish task if not already published and not actively queued."""
+        now = utc_now_iso()
+        day = local_date or local_today_prefix()
+        with self.session() as conn:
+            if conn.execute(
+                "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                (target_browser_id, tiktok_video_id),
+            ).fetchone():
+                return None
+            if conn.execute(
+                """
+                SELECT 1 FROM publish_tasks
+                WHERE target_browser_id = ? AND tiktok_video_id = ?
+                  AND status IN ('pending', 'downloading', 'deduping', 'uploading')
+                """,
+                (target_browser_id, tiktok_video_id),
+            ).fetchone():
+                return None
+
+            cur = conn.execute(
+                """
+                INSERT INTO publish_tasks (
+                    video_id, tiktok_video_id, target_browser_id, source_mode,
+                    priority, status, progress, stage_message, max_retries,
+                    title, video_url, local_source_path, local_date,
+                    scheduled_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '排队中', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    video_id,
+                    tiktok_video_id,
+                    target_browser_id,
+                    source_mode,
+                    priority,
+                    max_retries,
+                    title,
+                    video_url,
+                    local_source_path,
+                    day,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            tid = int(cur.lastrowid)
+            row = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (tid,)).fetchone()
+            return dict(row)
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute(
+                """
+                SELECT t.*, p.name AS profile_name, p.account_channel_name
+                FROM publish_tasks t
+                LEFT JOIN browser_profiles p ON p.browser_id = t.target_browser_id
+                WHERE t.id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["dedup_used"] = bool(d["dedup_used"])
+            return d
+
+    def update_task(self, task_id: int, **fields: Any) -> dict[str, Any] | None:
+        if not fields:
+            return self.get_task(task_id)
+        allowed = {
+            "status",
+            "priority",
+            "progress",
+            "stage_message",
+            "retry_count",
+            "final_title",
+            "final_description",
+            "downloaded_path",
+            "processed_path",
+            "dedup_used",
+            "dedup_applied_stages",
+            "youtube_url",
+            "error_message",
+            "error_screenshot_path",
+            "started_at",
+            "completed_at",
+        }
+        sets: list[str] = []
+        vals: list[Any] = []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "dedup_used":
+                v = 1 if v else 0
+            sets.append(f"{k} = ?")
+            vals.append(v)
+        if not sets:
+            return self.get_task(task_id)
+        sets.append("updated_at = ?")
+        vals.append(utc_now_iso())
+        vals.append(task_id)
+        with self.session() as conn:
+            conn.execute(f"UPDATE publish_tasks SET {', '.join(sets)} WHERE id = ?", vals)
+        return self.get_task(task_id)
+
+    def mark_task_published(
+        self,
+        task_id: int,
+        youtube_url: str,
+        final_title: str = "",
+        final_description: str = "",
+        dedup_used: bool = False,
+        dedup_applied_stages: str = "",
+    ) -> dict[str, Any]:
+        """Atomically mark task published, insert into published_guard, update video & profile timestamp."""
+        now = utc_now_iso()
+        with self.session() as conn:
+            task = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (task_id,)).fetchone()
+            if not task:
+                raise KeyError(f"Task {task_id} not found")
+
+            # Strict SQLite unique constraint enforcement
+            conn.execute(
+                """
+                INSERT INTO published_guard (target_browser_id, tiktok_video_id, task_id, youtube_url, published_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (task["target_browser_id"], task["tiktok_video_id"], task_id, youtube_url, now),
+            )
+            conn.execute(
+                """
+                UPDATE publish_tasks
+                SET status = 'published', progress = 100, stage_message = '发布成功',
+                    youtube_url = ?, final_title = COALESCE(NULLIF(?, ''), final_title),
+                    final_description = COALESCE(NULLIF(?, ''), final_description),
+                    dedup_used = ?, dedup_applied_stages = ?,
+                    error_message = '', completed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    youtube_url,
+                    final_title,
+                    final_description,
+                    1 if dedup_used else 0,
+                    dedup_applied_stages,
+                    now,
+                    now,
+                    task_id,
+                ),
+            )
+            if task["video_id"]:
+                conn.execute(
+                    "UPDATE videos SET selection_status = 'published', updated_at = ? WHERE id = ?",
+                    (now, task["video_id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE videos SET selection_status = 'published', updated_at = ?
+                    WHERE target_browser_id = ? AND tiktok_video_id = ?
+                    """,
+                    (now, task["target_browser_id"], task["tiktok_video_id"]),
+                )
+            conn.execute(
+                "UPDATE browser_profiles SET last_published_at = ?, updated_at = ? WHERE browser_id = ?",
+                (now, now, task["target_browser_id"]),
+            )
+        return self.get_task(task_id)  # type: ignore[return-value]
+
+    def mark_task_failed(
+        self,
+        task_id: int,
+        error_message: str,
+        error_screenshot_path: str = "",
+        retry_count: int | None = None,
+        requeue: bool = False,
+    ) -> dict[str, Any] | None:
+        """Mark task failed (or pending for retry). NEVER inserts into published_guard."""
+        now = utc_now_iso()
+        new_status = "pending" if requeue else "failed"
+        stage_msg = f"等待重试 ({error_message[:80]})" if requeue else "发布失败"
+        with self.session() as conn:
+            if retry_count is not None:
+                conn.execute(
+                    """
+                    UPDATE publish_tasks
+                    SET status = ?, stage_message = ?, error_message = ?,
+                        error_screenshot_path = COALESCE(NULLIF(?, ''), error_screenshot_path),
+                        retry_count = ?, completed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_status,
+                        stage_msg,
+                        error_message,
+                        error_screenshot_path,
+                        retry_count,
+                        None if requeue else now,
+                        now,
+                        task_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE publish_tasks
+                    SET status = ?, stage_message = ?, error_message = ?,
+                        error_screenshot_path = COALESCE(NULLIF(?, ''), error_screenshot_path),
+                        completed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_status,
+                        stage_msg,
+                        error_message,
+                        error_screenshot_path,
+                        None if requeue else now,
+                        now,
+                        task_id,
+                    ),
+                )
+        return self.get_task(task_id)
+
+    def pick_next_pending_task(self, busy_browser_ids: set[str]) -> dict[str, Any] | None:
+        with self.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM publish_tasks
+                WHERE status = 'pending'
+                ORDER BY priority DESC, id ASC
+                LIMIT 50
+                """
+            ).fetchall()
+            for r in rows:
+                if r["target_browser_id"] not in busy_browser_ids:
+                    d = dict(r)
+                    d["dedup_used"] = bool(d["dedup_used"])
+                    return d
+            return None
+
+    def count_profile_daily_usage(
+        self, target_browser_id: str, local_date: str | None = None
+    ) -> dict[str, int]:
+        day = local_date or local_today_prefix()
+        with self.session() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published_total,
+                    SUM(CASE WHEN status IN ('pending', 'downloading', 'deduping', 'uploading', 'published') THEN 1 ELSE 0 END) AS committed_total,
+                    SUM(CASE WHEN source_mode = 'backlog' AND status IN ('pending', 'downloading', 'deduping', 'uploading', 'published') THEN 1 ELSE 0 END) AS committed_backlog,
+                    SUM(CASE WHEN source_mode = 'backlog' AND status = 'published' THEN 1 ELSE 0 END) AS published_backlog
+                FROM publish_tasks
+                WHERE target_browser_id = ? AND local_date = ?
+                """,
+                (target_browser_id, day),
+            ).fetchone()
+            return {
+                "published_total": int(row["published_total"] or 0),
+                "committed_total": int(row["committed_total"] or 0),
+                "committed_backlog": int(row["committed_backlog"] or 0),
+                "published_backlog": int(row["published_backlog"] or 0),
+            }
+
+    def list_tasks(
+        self,
+        *,
+        statuses: list[str] | None = None,
+        target_browser_id: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where: list[str] = []
+        params: list[Any] = []
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            where.append(f"t.status IN ({placeholders})")
+            params.extend(statuses)
+        if target_browser_id:
+            where.append("t.target_browser_id = ?")
+            params.append(target_browser_id)
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        with self.session() as conn:
+            total = conn.execute(f"SELECT COUNT(*) AS cnt FROM publish_tasks t {where_sql}", params).fetchone()["cnt"]
+            rows = conn.execute(
+                f"""
+                SELECT t.*, p.name AS profile_name, p.account_channel_name
+                FROM publish_tasks t
+                LEFT JOIN browser_profiles p ON p.browser_id = t.target_browser_id
+                {where_sql}
+                ORDER BY
+                    CASE WHEN t.status IN ('downloading', 'deduping', 'uploading') THEN 0
+                         WHEN t.status = 'pending' THEN 1
+                         ELSE 2 END,
+                    t.priority DESC,
+                    t.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+            items = []
+            for r in rows:
+                d = dict(r)
+                d["dedup_used"] = bool(d["dedup_used"])
+                items.append(d)
+            return {"total": total, "items": items}
+
+    def get_dashboard_stats(self) -> dict[str, Any]:
+        day = local_today_prefix()
+        with self.session() as conn:
+            p_stats = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_profiles,
+                    SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled_profiles,
+                    SUM(CASE WHEN account_status = 'normal' THEN 1 ELSE 0 END) AS normal_accounts,
+                    SUM(CASE WHEN account_status = 'not_logged_in' THEN 1 ELSE 0 END) AS not_logged_in_accounts,
+                    SUM(CASE WHEN account_status = 'abnormal' THEN 1 ELSE 0 END) AS abnormal_accounts
+                FROM browser_profiles
+                """
+            ).fetchone()
+            c_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM tiktok_creators WHERE enabled = 1").fetchone()["cnt"]
+            t_stats = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'published' AND local_date = ? THEN 1 ELSE 0 END) AS today_published,
+                    SUM(CASE WHEN status IN ('pending', 'downloading', 'deduping', 'uploading') THEN 1 ELSE 0 END) AS active_queue,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_tasks
+                FROM publish_tasks
+                """,
+                (day,),
+            ).fetchone()
+            v_queued = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM videos WHERE selection_status = 'queued'"
+            ).fetchone()["cnt"]
+            return {
+                "total_profiles": int(p_stats["total_profiles"] or 0),
+                "enabled_profiles": int(p_stats["enabled_profiles"] or 0),
+                "normal_accounts": int(p_stats["normal_accounts"] or 0),
+                "not_logged_in_accounts": int(p_stats["not_logged_in_accounts"] or 0),
+                "abnormal_accounts": int(p_stats["abnormal_accounts"] or 0),
+                "monitored_creators": int(c_cnt or 0),
+                "today_published": int(t_stats["today_published"] or 0),
+                "active_queue": int(t_stats["active_queue"] or 0),
+                "failed_tasks": int(t_stats["failed_tasks"] or 0),
+                "backlog_queued_videos": int(v_queued or 0),
+            }
