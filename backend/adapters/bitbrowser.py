@@ -17,10 +17,17 @@ from backend.adapters.browser_base import (
 class BitBrowserAdapter(BrowserAdapter):
     """Adapter for BitBrowser local API (default http://127.0.0.1:54345)."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 54345, timeout: float = 30.0):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 54345,
+        timeout: float = 30.0,
+        default_headless: bool = False,
+    ):
         self.host = host.strip() or "127.0.0.1"
         self.port = int(port)
         self.timeout = timeout
+        self.default_headless = bool(default_headless)
 
     @property
     def base_url(self) -> str:
@@ -29,10 +36,13 @@ class BitBrowserAdapter(BrowserAdapter):
             return f"{host.rstrip('/')}:{self.port}" if ":" not in host.split("://", 1)[1] else host.rstrip("/")
         return f"http://{host}:{self.port}"
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, path: str, payload: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
+        req_timeout = self.timeout if timeout is None else timeout
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as client:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -98,16 +108,54 @@ class BitBrowserAdapter(BrowserAdapter):
         return profiles
 
     async def open_profile(
-        self, browser_id: str, args: list[str] | None = None
+        self,
+        browser_id: str,
+        args: list[str] | None = None,
+        *,
+        headless: bool | None = None,
     ) -> BrowserSessionInfo:
-        payload: dict[str, Any] = {
-            "id": browser_id,
-            "loadExtensions": False,
-            "extractIp": False,
-        }
-        if args:
-            payload["args"] = args
-        data = await self._post("/browser/open", payload)
+        use_headless = self.default_headless if headless is None else bool(headless)
+        base_args = list(args or [])
+
+        async def _call_open(launch_args: list[str], ignore_default_urls: bool) -> dict[str, Any]:
+            payload: dict[str, Any] = {
+                "id": browser_id,
+                "loadExtensions": False,
+                "extractIp": False,
+                "queue": True,
+            }
+            if ignore_default_urls:
+                payload["ignoreDefaultUrls"] = True
+            if launch_args:
+                payload["args"] = launch_args
+            return await self._post("/browser/open", payload, timeout=max(self.timeout, 60.0))
+
+        if use_headless:
+            has_headless_flag = any(str(a).startswith("--headless") for a in base_args)
+            attempts: list[tuple[list[str], bool]] = (
+                [(base_args, True)]
+                if has_headless_flag
+                else [
+                    (["--headless=new", *base_args], True),
+                    (["--headless", *base_args], True),
+                    (base_args, False),
+                ]
+            )
+            data: dict[str, Any] | None = None
+            last_exc: Exception | None = None
+            for launch_args, ignore_urls in attempts:
+                try:
+                    data = await _call_open(launch_args, ignore_urls)
+                    break
+                except BrowserAdapterError as exc:
+                    last_exc = exc
+                    continue
+            if data is None:
+                assert last_exc is not None
+                raise last_exc
+        else:
+            data = await _call_open(base_args, False)
+
         body = data.get("data") or {}
         ws = str(body.get("ws") or "").strip()
         http_addr = str(body.get("http") or "").strip()
@@ -141,3 +189,13 @@ class BitBrowserAdapter(BrowserAdapter):
             return True
         except BrowserAdapterError:
             return False
+
+    async def list_alive_profile_ids(self) -> list[str]:
+        try:
+            data = await self._post("/browser/pids/all", {}, timeout=10.0)
+            body = data.get("data") or {}
+            if isinstance(body, dict):
+                return [str(k) for k in body.keys() if k]
+            return []
+        except BrowserAdapterError:
+            return []

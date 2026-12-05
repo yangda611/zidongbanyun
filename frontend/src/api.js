@@ -81,6 +81,11 @@ export const api = {
     request('/api/tiktok/videos/batch-update', { method: 'POST', body: JSON.stringify(payload) }),
   enqueueVideos: (payload) =>
     request('/api/tiktok/videos/enqueue', { method: 'POST', body: JSON.stringify(payload) }),
+  dryRunVideo: (videoId, forceDedup = null) =>
+    request(`/api/tiktok/videos/${videoId}/dry-run`, {
+      method: 'POST',
+      body: JSON.stringify({ force_dedup: forceDedup }),
+    }),
 
   // Queue & History
   getQueue: (targetBrowserId = '') =>
@@ -100,6 +105,7 @@ export const api = {
   getSettings: () => request('/api/settings'),
   updateSettings: (patch) =>
     request('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+  getPreflight: () => request('/api/settings/preflight'),
   testBitBrowser: (host, port) =>
     request('/api/settings/test-bitbrowser', {
       method: 'POST',
@@ -110,7 +116,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ proxy_url: proxyUrl }),
     }),
+  testLlm: (payload) =>
+    request('/api/settings/test-llm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  openUrl: (url) =>
+    request('/api/settings/open-url', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  uploadCustomPip: async (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${BASE}/api/settings/upload-pip`, { method: 'POST', body: fd });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        detail = body.detail || body.message || detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return res.json();
+  },
+  openDataDir: (target = 'data') =>
+    request('/api/settings/open-data-dir', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
   getFfmpegStatus: () => request('/api/settings/ffmpeg-status'),
+  installFfmpeg: () => request('/api/settings/install-ffmpeg', { method: 'POST' }),
   cleanupCache: () => request('/api/settings/cleanup-cache', { method: 'POST' }),
 };
 

@@ -14,9 +14,14 @@ from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.adapters.browser_base import BrowserAdapter
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
 from backend.db.database import Database, local_today_prefix, utc_now_iso
-from backend.services.dedup_engine import normalize_dedup_options, run_dedup
+from backend.services.dedup_engine import kill_all_active_ffmpeg, normalize_dedup_options, run_dedup
 from backend.services.log_bus import LogBus
-from backend.services.tiktok_service import download_watermark_free_video, fetch_creator_videos
+from backend.services.tiktok_service import (
+    download_watermark_free_video,
+    fetch_creator_videos,
+    harvest_tiktok_guest_session,
+    open_bitbrowser_cdp_session,
+)
 from backend.services.youtube_uploader import (
     YouTubeUploadError,
     prepare_publish_metadata,
@@ -99,6 +104,7 @@ class AutomationScheduler:
         return BitBrowserAdapter(
             host=str(settings.get("bitbrowser_host", "127.0.0.1")),
             port=int(settings.get("bitbrowser_port", 54345)),
+            default_headless=bool(settings.get("bitbrowser_headless", True)),
         )
 
     def get_browser_adapter(self) -> BrowserAdapter:
@@ -131,10 +137,21 @@ class AutomationScheduler:
         self._stop_event.set()
         for ev in self._cancel_events.values():
             ev.set()
+        kill_all_active_ffmpeg()
         for task in self._loops:
             task.cancel()
         await asyncio.gather(*self._loops, return_exceptions=True)
         self._loops.clear()
+
+        active = list(self._active_workers.values())
+        for w in active:
+            w.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+        self._active_workers.clear()
+        self._cancel_events.clear()
+        self._busy_browsers.clear()
+
         self.log_bus.warn("全自动监控与搬运引擎已停止", module="scheduler")
         self.log_bus.broadcast_event("scheduler_status", self.status_dict())
 
@@ -154,6 +171,40 @@ class AutomationScheduler:
         baselines_set = 0
         errors = 0
 
+        cookie = settings.get("tiktok_cookie", "") or ""
+        if self._fetch_videos_fn is fetch_creator_videos and creators:
+            candidate_ids = [c["browser_id"] for c in creators if c.get("browser_id")]
+            async with open_bitbrowser_cdp_session(
+                self.get_browser_adapter(), candidate_profile_ids=candidate_ids
+            ) as cdp_ws:
+                for creator in creators:
+                    try:
+                        videos = await asyncio.to_thread(
+                            self._fetch_videos_fn,
+                            username=creator["username"],
+                            sec_uid=creator["sec_uid"],
+                            count=20,
+                            proxy_url=settings.get("proxy_url", ""),
+                            cookie=cookie,
+                            max_duration=float(settings.get("shorts_max_duration", 180)),
+                            vertical_only=bool(settings.get("shorts_vertical_only", False)),
+                            cdp_ws_endpoint=cdp_ws,
+                        )
+                    except Exception as exc:
+                        errors += 1
+                        self.log_bus.error(
+                            f"轮询博主 @{creator['username'] or creator['sec_uid'][:12]} 失败: {exc}",
+                            browser_id=creator["browser_id"],
+                            profile_name=creator["profile_name"],
+                            module="monitor",
+                        )
+                        continue
+                    enq, base = self._process_polled_creator_videos(creator, videos, settings)
+                    new_enqueued += enq
+                    baselines_set += base
+            self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
+            return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
+
         for creator in creators:
             try:
                 videos = await asyncio.to_thread(
@@ -162,7 +213,7 @@ class AutomationScheduler:
                     sec_uid=creator["sec_uid"],
                     count=20,
                     proxy_url=settings.get("proxy_url", ""),
-                    cookie=settings.get("tiktok_cookie", ""),
+                    cookie=cookie,
                     max_duration=float(settings.get("shorts_max_duration", 180)),
                     vertical_only=bool(settings.get("shorts_vertical_only", False)),
                 )
@@ -175,80 +226,89 @@ class AutomationScheduler:
                     module="monitor",
                 )
                 continue
-
-            if not videos:
-                continue
-
-            # Sort newest first
-            videos.sort(key=lambda v: int(v.get("create_time") or 0), reverse=True)
-            latest = videos[0]
-            latest_vid = str(latest["video_id"])
-            latest_ts = int(latest.get("create_time") or 0)
-
-            # Baseline check: first time monitoring this creator -> record baseline only!
-            if not creator.get("baseline_video_id") and int(creator.get("baseline_create_time") or 0) == 0:
-                self.db.update_creator_baseline(creator["id"], latest_vid, latest_ts)
-                # Store discovered videos as unselected backlog for convenience without auto-uploading
-                self.db.upsert_videos(
-                    videos,
-                    default_target_browser_id=creator["browser_id"],
-                    creator_id=creator["id"],
-                    source_mode="backlog",
-                    default_selection_status="unselected",
-                )
-                baselines_set += 1
-                self.log_bus.info(
-                    f"已为博主 @{creator['username'] or creator['sec_uid'][:12]} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
-                    browser_id=creator["browser_id"],
-                    profile_name=creator["profile_name"],
-                    module="monitor",
-                )
-                continue
-
-            baseline_vid = str(creator.get("baseline_video_id") or "")
-            baseline_ts = int(creator.get("baseline_create_time") or 0)
-
-            fresh_videos: list[dict[str, Any]] = []
-            for v in videos:
-                vid = str(v["video_id"])
-                ts = int(v.get("create_time") or 0)
-                if vid == baseline_vid:
-                    break
-                if baseline_ts > 0 and ts > 0 and ts <= baseline_ts:
-                    continue
-                fresh_videos.append(v)
-
-            if fresh_videos:
-                self.db.update_creator_baseline(creator["id"], latest_vid, max(latest_ts, baseline_ts))
-                self.db.upsert_videos(
-                    fresh_videos,
-                    default_target_browser_id=creator["browser_id"],
-                    creator_id=creator["id"],
-                    source_mode="realtime",
-                    default_selection_status="queued",
-                )
-                for fv in reversed(fresh_videos):
-                    created = self.db.create_publish_task(
-                        target_browser_id=creator["browser_id"],
-                        tiktok_video_id=str(fv["video_id"]),
-                        source_mode="realtime",
-                        title=str(fv.get("title") or ""),
-                        video_url=str(fv.get("video_url") or ""),
-                        priority=100,  # Higher priority than backlog
-                        max_retries=int(settings.get("max_retries", 3)),
-                    )
-                    if created:
-                        new_enqueued += 1
-                        self.log_bus.success(
-                            f"发现新作品 [{fv['video_id']}] {str(fv.get('title', ''))[:40]} -> 已高优先级入队",
-                            browser_id=creator["browser_id"],
-                            profile_name=creator["profile_name"],
-                            task_id=created["id"],
-                            module="monitor",
-                        )
+            enq, base = self._process_polled_creator_videos(creator, videos, settings)
+            new_enqueued += enq
+            baselines_set += base
 
         self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
         return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
+
+    def _process_polled_creator_videos(
+        self, creator: dict[str, Any], videos: list[dict[str, Any]], settings: dict[str, Any]
+    ) -> tuple[int, int]:
+        new_enqueued = 0
+        baselines_set = 0
+        if not videos:
+            return 0, 0
+
+        # Sort newest first
+        videos.sort(key=lambda v: int(v.get("create_time") or 0), reverse=True)
+        latest = videos[0]
+        latest_vid = str(latest["video_id"])
+        latest_ts = int(latest.get("create_time") or 0)
+
+        # Baseline check: first time monitoring this creator -> record baseline only!
+        if not creator.get("baseline_video_id") and int(creator.get("baseline_create_time") or 0) == 0:
+            self.db.update_creator_baseline(creator["id"], latest_vid, latest_ts)
+            self.db.upsert_videos(
+                videos,
+                default_target_browser_id=creator["browser_id"],
+                creator_id=creator["id"],
+                source_mode="backlog",
+                default_selection_status="unselected",
+            )
+            baselines_set += 1
+            self.log_bus.info(
+                f"已为博主 @{creator['username'] or creator['sec_uid'][:12]} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
+                browser_id=creator["browser_id"],
+                profile_name=creator["profile_name"],
+                module="monitor",
+            )
+            return new_enqueued, baselines_set
+
+        baseline_vid = str(creator.get("baseline_video_id") or "")
+        baseline_ts = int(creator.get("baseline_create_time") or 0)
+
+        fresh_videos: list[dict[str, Any]] = []
+        for v in videos:
+            vid = str(v["video_id"])
+            ts = int(v.get("create_time") or 0)
+            if vid == baseline_vid:
+                break
+            if baseline_ts > 0 and ts > 0 and ts <= baseline_ts:
+                continue
+            fresh_videos.append(v)
+
+        if fresh_videos:
+            self.db.update_creator_baseline(creator["id"], latest_vid, max(latest_ts, baseline_ts))
+            self.db.upsert_videos(
+                fresh_videos,
+                default_target_browser_id=creator["browser_id"],
+                creator_id=creator["id"],
+                source_mode="realtime",
+                default_selection_status="queued",
+            )
+            for fv in reversed(fresh_videos):
+                created = self.db.create_publish_task(
+                    target_browser_id=creator["browser_id"],
+                    tiktok_video_id=str(fv["video_id"]),
+                    source_mode="realtime",
+                    title=str(fv.get("title") or ""),
+                    video_url=str(fv.get("video_url") or ""),
+                    priority=100,
+                    max_retries=int(settings.get("max_retries", 3)),
+                )
+                if created:
+                    new_enqueued += 1
+                    self.log_bus.broadcast_event("task_progress", created)
+                    self.log_bus.success(
+                        f"发现新作品 [{fv['video_id']}] {str(fv.get('title', ''))[:40]} -> 已高优先级入队",
+                        browser_id=creator["browser_id"],
+                        profile_name=creator["profile_name"],
+                        task_id=created["id"],
+                        module="monitor",
+                    )
+        return new_enqueued, baselines_set
 
     # ------------------------------------------------------------------
     # Channel B: Backlog Daily N-Video Quota Dispatcher + Local Watcher
@@ -273,7 +333,7 @@ class AutomationScheduler:
                 continue
             bid = profile["browser_id"]
             quota = int(profile.get("daily_backlog_quota", 0))
-            total_limit = int(profile.get("daily_total_limit", 10))
+            total_limit = int(profile.get("daily_total_limit") or 0)
 
             if not is_within_publish_window(
                 local_now,
@@ -283,7 +343,7 @@ class AutomationScheduler:
                 continue
 
             usage = self.db.count_profile_daily_usage(bid, local_date=today_str)
-            if usage["committed_total"] >= total_limit:
+            if total_limit > 0 and usage["committed_total"] >= total_limit:
                 continue
 
             # Check interval against both last published and last dispatched
@@ -322,6 +382,7 @@ class AutomationScheduler:
                     if task:
                         self._last_backlog_dispatch[bid] = utc_now
                         created_tasks.append(task)
+                        self.log_bus.broadcast_event("task_progress", task)
                         self.log_bus.info(
                             f"存量配额调度入队 ({usage['committed_backlog'] + 1}/{quota}): {next_vid['title'][:40]}",
                             browser_id=bid,
@@ -473,17 +534,34 @@ class AutomationScheduler:
                     task_id=task_id,
                     module="download",
                 )
-                dl_res = await asyncio.to_thread(
-                    self._download_fn,
-                    task["video_url"],
-                    task["tiktok_video_id"],
-                    self.data_dirs["downloads"],
-                    proxy_url=settings.get("proxy_url", ""),
-                    cookie=settings.get("tiktok_cookie", ""),
-                    custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
-                    progress_cb=lambda pct, msg: _update_progress("downloading", pct, msg),
-                    cancel_event=cancel_ev,
-                )
+                dl_kwargs: dict[str, Any] = {
+                    "proxy_url": settings.get("proxy_url", ""),
+                    "cookie": settings.get("tiktok_cookie", ""),
+                    "custom_ffmpeg_path": settings.get("ffmpeg_path", ""),
+                    "progress_cb": lambda pct, msg: _update_progress("downloading", pct, msg),
+                    "cancel_event": cancel_ev,
+                }
+                if self._download_fn is download_watermark_free_video:
+                    async with open_bitbrowser_cdp_session(
+                        self.get_browser_adapter(), candidate_profile_ids=[bid]
+                    ) as cdp_ws:
+                        if cdp_ws:
+                            dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                        dl_res = await asyncio.to_thread(
+                            self._download_fn,
+                            task["video_url"],
+                            task["tiktok_video_id"],
+                            self.data_dirs["downloads"],
+                            **dl_kwargs,
+                        )
+                else:
+                    dl_res = await asyncio.to_thread(
+                        self._download_fn,
+                        task["video_url"],
+                        task["tiktok_video_id"],
+                        self.data_dirs["downloads"],
+                        **dl_kwargs,
+                    )
                 source_path = Path(dl_res["file_path"])
                 downloaded_path = source_path
                 self.db.update_task(task_id, downloaded_path=str(source_path))
@@ -537,7 +615,7 @@ class AutomationScheduler:
                     module="dedup",
                 )
 
-            # 3. Prepare YouTube title & description
+            # 3. Prepare YouTube title & description (enrich with video author & description from DB)
             pub_opts = deep_merge(
                 DEFAULT_PUBLISH_OPTIONS,
                 deep_merge(
@@ -545,10 +623,18 @@ class AutomationScheduler:
                     (profile.get("publish_options") or {}) if profile else {},
                 ),
             )
+            video_row = self.db.get_video_for_task(
+                video_id=task.get("video_id"),
+                target_browser_id=bid,
+                tiktok_video_id=str(task.get("tiktok_video_id") or ""),
+            )
+            raw_title = task.get("title") or (video_row.get("title") if video_row else "") or ""
+            raw_desc = (video_row.get("description") if video_row else "") or raw_title
+            author_name = (video_row.get("author_username") if video_row else "") or ""
             final_title, final_desc = await prepare_publish_metadata(
-                raw_title=task.get("title") or "",
-                raw_description=task.get("title") or "",
-                author="",
+                raw_title=raw_title,
+                raw_description=raw_desc,
+                author=author_name,
                 publish_options=pub_opts,
                 llm_config=settings.get("llm"),
                 proxy_url=settings.get("proxy_url", ""),

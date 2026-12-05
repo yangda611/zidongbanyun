@@ -26,7 +26,9 @@ class MockBitBrowserAdapter(BrowserAdapter):
             BrowserProfileInfo(browser_id="bit_102", name="US Shorts 02", group_name="US"),
         ]
 
-    async def open_profile(self, browser_id: str, args: list[str] | None = None) -> BrowserSessionInfo:
+    async def open_profile(
+        self, browser_id: str, args: list[str] | None = None, *, headless: bool | None = None
+    ) -> BrowserSessionInfo:
         return BrowserSessionInfo(browser_id=browser_id, ws_endpoint=f"ws://127.0.0.1:9222/{browser_id}")
 
     async def close_profile(self, browser_id: str) -> bool:
@@ -54,6 +56,61 @@ def test_classify_studio_page_all_three_states():
     # Abnormal: upload disabled
     r_up = classify_studio_page("https://studio.youtube.com/", "Uploading is disabled on this channel", True)
     assert r_up.status == "abnormal"
+
+
+def test_inspect_studio_page_waits_for_slow_spa_hydration():
+    import asyncio
+    from backend.services.youtube_uploader import _inspect_studio_page
+
+    class FakeLocator:
+        def __init__(self, page, sel: str):
+            self._page = page
+            self._sel = sel
+
+        @property
+        def first(self):
+            return self
+
+        async def is_visible(self, timeout=None) -> bool:
+            return self._page.step >= 3 and self._sel in {
+                "ytcp-button.ytcpAppHeaderCreateIcon",
+                "#entity-name",
+            }
+
+        async def count(self) -> int:
+            return 1 if await self.is_visible() else 0
+
+        async def inner_text(self, timeout=None) -> str:
+            return "novel tweets" if self._sel == "#entity-name" else ""
+
+    class FakeSlowStudioPage:
+        def __init__(self):
+            self.step = 0
+            self.url = "https://studio.youtube.com/"
+
+        async def bring_to_front(self):
+            return None
+
+        async def goto(self, url, wait_until="domcontentloaded", timeout=35000):
+            self.url = "https://studio.youtube.com/"
+
+        async def inner_text(self, selector: str, timeout=3000) -> str:
+            self.step += 1
+            if self.step == 1:
+                raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+            if self.step == 2:
+                self.url = "https://studio.youtube.com/channel/UCkWW9kG2mjkjfuk2lGf3Cjg"
+                return ""
+            self.url = "https://studio.youtube.com/channel/UCkWW9kG2mjkjfuk2lGf3Cjg"
+            return "频道信息中心\n创建\nnovel tweets\n信息中心\n内容"
+
+        def locator(self, sel: str) -> FakeLocator:
+            return FakeLocator(self, sel)
+
+    res = asyncio.run(_inspect_studio_page(FakeSlowStudioPage(), ready_timeout_seconds=5.0))
+    assert res.status == "normal"
+    assert res.channel_name == "novel tweets"
+    assert "novel tweets" in res.detail
 
 
 def test_build_publish_metadata_defaults_and_rules():
@@ -171,3 +228,137 @@ def test_fastapi_full_workflow_and_websocket(tmp_path: Path, monkeypatch):
             assert init_msg["type"] == "init"
             assert "stats" in init_msg["data"]
             assert "logs" in init_msg["data"]
+
+        # Preflight readiness check
+        pf = client.get("/api/settings/preflight")
+        assert pf.status_code == 200
+        pf_data = pf.json()
+        assert pf_data["bitbrowser"]["ok"] is True
+        assert pf_data["onboarding"]["total_profiles"] == 2
+        assert pf_data["onboarding"]["monitored_creators"] == 1
+
+        # Global LLM toggle syncs publish_options.llm_rewrite_enabled
+        llm_upd = client.put("/api/settings", json={"llm": {"enabled": True}})
+        assert llm_upd.status_code == 200
+        assert llm_upd.json()["settings"]["llm"]["enabled"] is True
+        assert llm_upd.json()["settings"]["publish_options"]["llm_rewrite_enabled"] is True
+
+        # Custom PIP MP4 upload
+        pip_up = client.post(
+            "/api/settings/upload-pip",
+            files={"file": ("my_scene.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+        )
+        assert pip_up.status_code == 200
+        assert "my_scene" in pip_up.json()["pip_presets"]
+
+        # Invalid non-MP4 upload rejected
+        bad_up = client.post(
+            "/api/settings/upload-pip",
+            files={"file": ("bad.txt", b"hello", "text/plain")},
+        )
+        assert bad_up.status_code == 400
+
+
+def test_windowed_mode_uvicorn_does_not_crash_when_stdio_none(tmp_path: Path, monkeypatch):
+    import sys
+    import uvicorn
+    from backend.main import _ensure_stdio_for_windowed_mode, _uvicorn_log_config
+
+    monkeypatch.setenv("ZIDONGBANYUN_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    _ensure_stdio_for_windowed_mode()
+    assert sys.stdout is not None
+    assert sys.stderr is not None
+
+    app = create_app(data_dir=tmp_path / "data", browser_adapter_factory=lambda _s: MockBitBrowserAdapter())
+    log_cfg = _uvicorn_log_config()
+    assert log_cfg is None
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=18799, log_level="warning", log_config=log_cfg)
+    assert cfg.log_config is None
+
+
+def test_extract_ffmpeg_from_zip_and_tray_icon(tmp_path: Path):
+    import zipfile
+    from backend.main import _load_tray_image
+    from backend.services.ffmpeg_installer import extract_ffmpeg_from_zip
+
+    zpath = tmp_path / "ffmpeg-release-essentials.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("ffmpeg-7.1/README.txt", "readme")
+        zf.writestr("ffmpeg-7.1/bin/ffmpeg.exe", b"MZ_FAKE_FFMPEG")
+        zf.writestr("ffmpeg-7.1/bin/ffprobe.exe", b"MZ_FAKE_FFPROBE")
+
+    out_bin = tmp_path / "tools" / "ffmpeg" / "bin"
+    extracted = extract_ffmpeg_from_zip(zpath, out_bin)
+    assert (out_bin / "ffmpeg.exe").read_bytes() == b"MZ_FAKE_FFMPEG"
+    assert (out_bin / "ffprobe.exe").read_bytes() == b"MZ_FAKE_FFPROBE"
+    assert not (out_bin / "README.txt").exists()
+    assert extracted["ffmpeg"].endswith("ffmpeg.exe")
+
+    tray_img = _load_tray_image()
+    assert tray_img.size == (64, 64)
+
+
+def test_dry_run_preview_and_video_stream_never_marks_published(tmp_path: Path):
+    dl_file = tmp_path / "data" / "downloads" / "tt_dry1.mp4"
+    proc_file = tmp_path / "data" / "processed" / "dryrun_v1_tt_dry1.mp4"
+
+    def fake_download(video_url, tiktok_video_id, downloads_dir, **kwargs):
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        dl_file.write_bytes(b"\x00\x00\x00\x18ftypmp42_orig")
+        return {"file_path": str(dl_file), "format_id": "play_h264", "meta": {"width": 1080, "height": 1920, "duration": 15.0}}
+
+    def fake_dedup(src, out_path, opts, **kwargs):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"\x00\x00\x00\x18ftypmp42_dedup")
+        return {
+            "output_path": str(out_path),
+            "encoder": "libx264",
+            "applied_stages": ["清晰(20)", "抽帧", "画中画(2%)"],
+            "output_meta": {"width": 1080, "height": 1920, "duration": 14.6},
+        }
+
+    app = create_app(
+        data_dir=tmp_path / "data",
+        browser_adapter_factory=lambda _s: MockBitBrowserAdapter(),
+        scheduler_kwargs={"download_fn": fake_download, "dedup_fn": fake_dedup},
+    )
+    app.state.ctx.db.upsert_profile(
+        {
+            "browser_id": "bit_dry",
+            "name": "Dry Profile",
+            "publish_options": {"description_template": "By @{author} - {origin_title}", "append_shorts_tag": True},
+        }
+    )
+    app.state.ctx.db.upsert_videos(
+        [
+            {
+                "video_id": "dry_vid_1",
+                "author_username": "demo_author",
+                "title": "Cool flip",
+                "description": "Cool flip desc",
+                "video_url": "https://www.tiktok.com/@demo_author/video/dry_vid_1",
+            }
+        ],
+        default_target_browser_id="bit_dry",
+    )
+    vid_pk = app.state.ctx.db.list_videos()["items"][0]["id"]
+
+    with TestClient(app) as client:
+        res = client.post(f"/api/tiktok/videos/{vid_pk}/dry-run", json={"force_dedup": True})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is True
+        assert body["dedup_used"] is True
+        assert body["final_title"] == "Cool flip #Shorts"
+        assert "By @demo_author" in body["final_description"]
+        assert body["encoder"] == "libx264"
+
+        stream_resp = client.get(body["preview_url"])
+        assert stream_resp.status_code == 200
+        assert stream_resp.headers["content-type"] == "video/mp4"
+        assert stream_resp.content == b"\x00\x00\x00\x18ftypmp42_dedup"
+
+        # Dry-run MUST NEVER mark the video as published
+        assert app.state.ctx.db.is_published("bit_dry", "dry_vid_1") is False

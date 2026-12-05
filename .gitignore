@@ -2,12 +2,14 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv_build/
 venv/
 .pytest_cache/
 data/
 dist/
 build/
 *.spec
+tools/ffmpeg/
 frontend/node_modules/
 frontend/dist/
 .DS_Store

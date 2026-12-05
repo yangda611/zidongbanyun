@@ -1,39 +1,53 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  CheckCircle2,
+  Archive,
+  ArrowRight,
+  Clock,
   Download,
-  ListChecks,
+  Monitor,
   Play,
-  RefreshCw,
+  Radar,
   Search,
+  ShieldCheck,
   Square,
+  Terminal,
   Trash2,
   Users,
   Video,
 } from 'lucide-react';
 import { api } from '../api';
+import QuickStartWizard from './QuickStartWizard';
+import { Tooltip } from './Tooltip';
 
-const LEVEL_STYLES = {
-  INFO: 'text-sky-400',
-  SUCCESS: 'text-emerald-400',
-  WARN: 'text-amber-400',
-  ERROR: 'text-rose-400 font-semibold',
+const LOG_LEVEL_COLORS = {
+  INFO: 'text-[#a7c7e9]',
+  SUCCESS: 'text-[#a9dbb3]',
+  WARN: 'text-[#efd192]',
+  ERROR: 'text-[#efa7a2]',
 };
 
-const LEVEL_BADGES = {
-  INFO: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
-  SUCCESS: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
-  WARN: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
-  ERROR: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
-};
-
-export default function DashboardView({ stats, scheduler, logs, profiles, onRefresh, onClearLogs, notify }) {
+export default function DashboardView({
+  stats,
+  scheduler,
+  logs,
+  profiles,
+  onRefresh,
+  onClearLogs,
+  onNavigate,
+  showOnboarding,
+  onboardingCompleted,
+  onOnboardingComplete,
+  onToggleOnboarding,
+  ffmpegInstallProgress,
+  notify,
+}) {
   const [busy, setBusy] = useState(false);
   const [levelFilter, setLevelFilter] = useState('ALL');
   const [browserFilter, setBrowserFilter] = useState('');
   const [keyword, setKeyword] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [readiness, setReadiness] = useState({ doneCount: 0, total: 5 });
   const logEndRef = useRef(null);
 
   const filteredLogs = useMemo(() => {
@@ -79,7 +93,7 @@ export default function DashboardView({ stats, scheduler, logs, profiles, onRefr
       const res = await api.pollNow();
       const r = res.result || {};
       notify(
-        `新视频检测完成：新增入队 ${r.new_enqueued || 0} 条，新建基线 ${r.baselines_set || 0} 个`,
+        `检测完成：新增入队 ${r.new_enqueued || 0} 条，新建基线 ${r.baselines_set || 0} 个`,
         'success'
       );
       await onRefresh();
@@ -108,214 +122,374 @@ export default function DashboardView({ stats, scheduler, logs, profiles, onRefr
     onClearLogs();
   };
 
+  const running = Boolean(scheduler?.running);
+
   return (
     <div className="space-y-5">
-      {/* Top Action Control Bar */}
-      <div className="card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div
-            className={`h-3 w-3 rounded-full ${
-              scheduler.running ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-            }`}
-          />
-          <div>
-            <h2 className="text-base font-semibold">全自动监控搬运控制台</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {scheduler.running
-                ? `运行中 · 当前并发执行窗口 ${scheduler.active_workers || 0} 个`
-                : '引擎已暂停 · 点击右侧按钮启动实时监控与历史配额调度'}
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleToggleEngine}
-            disabled={busy}
-            className={scheduler.running ? 'btn-danger' : 'btn-success'}
-          >
-            {scheduler.running ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            {scheduler.running ? '停止全自动任务' : '启动全自动任务'}
-          </button>
-          <button onClick={handlePollNow} disabled={busy} className="btn-primary">
-            <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
-            立即检测一次新视频
-          </button>
-          <button onClick={handleDispatchBacklog} disabled={busy} className="btn-secondary">
-            <ListChecks className="w-4 h-4" />
-            立即执行存量配额调度
-          </button>
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[28px] font-bold tracking-tight leading-tight">总览与实时监控</h1>
+          <p className="text-[13px] text-[var(--muted)] mt-1">
+            TikTok <span className="mx-1 text-[var(--subtle)]">→</span> YouTube Shorts
+          </p>
         </div>
       </div>
 
-      {/* KPI Metric Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
-        <div className="card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>已启用窗口</span>
-            <Activity className="w-4 h-4 text-indigo-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold">
-            {stats.enabled_profiles || 0}
-            <span className="text-xs font-normal text-slate-400 ml-1">/ {stats.total_profiles || 0}</span>
-          </div>
-        </div>
+      {/* First-Run 5-Step Guided Onboarding (auto-hides once completed) */}
+      <QuickStartWizard
+        stats={stats}
+        scheduler={scheduler}
+        onNavigate={onNavigate}
+        onRefresh={onRefresh}
+        notify={notify}
+        visible={showOnboarding}
+        onboardingCompleted={onboardingCompleted}
+        onComplete={onOnboardingComplete}
+        onDismiss={onboardingCompleted ? onToggleOnboarding : null}
+        onReadinessChange={setReadiness}
+        ffmpegInstallProgress={ffmpegInstallProgress}
+      />
 
-        <div className="card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>账号健康状态</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+      {/* Engine Control Bar */}
+      <section className="panel p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-[8px] bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center text-[var(--text)] shrink-0">
+              <Activity className="w-5 h-5" strokeWidth={1.75} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-[15px] font-semibold">自动任务引擎</h2>
+                <span className={`chip ${running ? 'chip-green' : ''}`}>
+                  <i className={`live-dot ${running ? 'running' : ''}`} />
+                  {running ? '运行中' : '已暂停'}
+                </span>
+              </div>
+              <div className="t2y-mono text-[11px] text-[var(--muted)] mt-0.5">
+                {running
+                  ? `并发执行窗口 ${scheduler.active_workers || 0} 个 · 定时监控与存量调度`
+                  : '定时监控与存量调度待命'}
+              </div>
+            </div>
           </div>
-          <div className="mt-2 flex items-center gap-2 text-xs font-medium">
-            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500">
-              正常 {stats.normal_accounts || 0}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-slate-500/15 text-slate-400">
-              未登 {stats.not_logged_in_accounts || 0}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-500">
-              异常 {stats.abnormal_accounts || 0}
-            </span>
-          </div>
-        </div>
 
-        <div className="card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>监控 TikTok 博主</span>
-            <Users className="w-4 h-4 text-sky-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold">{stats.monitored_creators || 0}</div>
-        </div>
-
-        <div className="card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>今日已发布 Shorts</span>
-            <Video className="w-4 h-4 text-emerald-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-500">{stats.today_published || 0}</div>
-        </div>
-
-        <div className="card p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>待发队列 / 存量待发</span>
-            <ListChecks className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="mt-2 text-2xl font-bold">
-            {stats.active_queue || 0}
-            <span className="text-xs font-normal text-slate-400 ml-1">
-              (存量 {stats.backlog_queued_videos || 0})
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Live Color-Coded Log Console */}
-      <div className="card overflow-hidden flex flex-col">
-        <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-sm">实时彩色日志控制台</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500">
-              {filteredLogs.length} 条
-            </span>
-          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
-              {['ALL', 'INFO', 'SUCCESS', 'WARN', 'ERROR'].map((lvl) => (
-                <button
-                  key={lvl}
-                  onClick={() => setLevelFilter(lvl)}
-                  className={`px-2.5 py-1 font-medium transition-colors ${
-                    levelFilter === lvl
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {lvl}
-                </button>
-              ))}
-            </div>
-
-            <select
-              value={browserFilter}
-              onChange={(e) => setBrowserFilter(e.target.value)}
-              className="input-field py-1 text-xs w-40"
+            <button
+              type="button"
+              onClick={onToggleOnboarding}
+              className="btn-secondary btn-compact"
             >
-              <option value="">全部窗口</option>
-              {profiles.map((p) => (
-                <option key={p.browser_id} value={p.browser_id}>
-                  {p.name || p.browser_id}
-                </option>
-              ))}
-            </select>
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{readiness.doneCount === 5 ? '环境就绪' : '环境自检'}</span>
+              <span className="t2y-mono text-[11px] text-[var(--muted)]">
+                {readiness.doneCount}/5
+              </span>
+            </button>
 
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-slate-400" />
-              <input
-                type="text"
-                value={keyword}
-                onChange={(e) => setKeyword(e.target.value)}
-                placeholder="关键词搜索..."
-                className="input-field py-1 pl-8 text-xs w-44"
-              />
-            </div>
+            <Tooltip content="立即轮询全部已启用博主，首次监控只建基线，后续新发布自动高优入队">
+              <button
+                type="button"
+                onClick={handlePollNow}
+                disabled={busy}
+                className="btn-secondary"
+              >
+                <Radar className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
+                检测新视频
+              </button>
+            </Tooltip>
 
-            <label className="flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer select-none">
+            <Tooltip content="按各窗口的时间窗、间隔与存量配额，立即触发一次历史待发视频调度">
+              <button
+                type="button"
+                onClick={handleDispatchBacklog}
+                disabled={busy}
+                className="btn-secondary"
+              >
+                <Clock className="w-4 h-4" />
+                存量调度
+              </button>
+            </Tooltip>
+
+            <button
+              type="button"
+              onClick={handleToggleEngine}
+              disabled={busy}
+              className={running ? 'btn-danger' : 'btn-primary'}
+            >
+              {running ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {running ? '停止全自动任务' : '启动全自动任务'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* 5 KPI Cards */}
+      <section className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <article className="panel p-4 flex flex-col justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--muted)]">
+            <Monitor className="w-3.5 h-3.5" />
+            已启用窗口
+          </span>
+          <div className="t2y-mono text-[26px] font-bold tracking-tight leading-none">
+            {stats.enabled_profiles || 0}
+            <span className="text-[13px] font-medium text-[var(--muted)] ml-1">
+              / {stats.total_profiles || 0}
+            </span>
+          </div>
+          <div className="text-[11px] text-[var(--muted)]">启用 / 已同步</div>
+        </article>
+
+        <article className="panel p-4 flex flex-col justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--muted)]">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            账号健康
+          </span>
+          <div className="t2y-mono text-[26px] font-bold tracking-tight leading-none">
+            {stats.normal_accounts || 0}
+            <span className="text-[13px] font-medium text-[var(--muted)] ml-1">
+              / {stats.total_profiles || 0}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="chip chip-green">正常 {stats.normal_accounts || 0}</span>
+            <span className="chip chip-amber">未登 {stats.not_logged_in_accounts || 0}</span>
+            <span className="chip chip-red">异常 {stats.abnormal_accounts || 0}</span>
+          </div>
+        </article>
+
+        <article className="panel p-4 flex flex-col justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--muted)]">
+            <Users className="w-3.5 h-3.5" />
+            监控 TikTok 博主
+          </span>
+          <div className="t2y-mono text-[26px] font-bold tracking-tight leading-none">
+            {stats.monitored_creators || 0}
+          </div>
+          <div className="text-[11px] text-[var(--muted)]">启用窗口已绑定博主</div>
+        </article>
+
+        <article className="panel p-4 flex flex-col justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--muted)]">
+            <Video className="w-3.5 h-3.5" />
+            今日已发布 Shorts
+          </span>
+          <div className="t2y-mono text-[26px] font-bold tracking-tight leading-none text-[var(--green)]">
+            {stats.today_published || 0}
+          </div>
+          <div className="text-[11px] text-[var(--muted)]">今日累计成功</div>
+        </article>
+
+        <article className="panel p-4 flex flex-col justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--muted)]">
+            <Archive className="w-3.5 h-3.5" />
+            待发队列 / 存量
+          </span>
+          <div className="t2y-mono text-[26px] font-bold tracking-tight leading-none">
+            {stats.active_queue || 0}
+            <span className="text-[13px] font-medium text-[var(--muted)] ml-1">
+              / {stats.backlog_queued_videos || 0}
+            </span>
+          </div>
+          <div className="text-[11px] text-[var(--muted)]">执行队列 / 存量待发</div>
+        </article>
+      </section>
+
+      {/* Terminal Live Log Console */}
+      <section className="t2y-terminal">
+        <div className="t2y-terminal-bar flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[14px] font-semibold">
+            <Terminal className="w-4 h-4 text-[#a9dbb3]" />
+            <span>实时运行日志</span>
+          </div>
+          <span className="t2y-mono text-[11px] text-[#a9dbb3] flex items-center gap-1.5">
+            <i className={`live-dot ${running ? 'running' : ''}`} />
+            {running ? '实时监听' : '监听待命'}
+          </span>
+        </div>
+
+        <div className="px-3.5 py-2 border-b border-[var(--terminal-line)] bg-[var(--terminal-top)] flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-0.5 p-0.5 rounded-[6px] bg-[#181b19] border border-[#373b38]">
+            {['ALL', 'INFO', 'SUCCESS', 'WARN', 'ERROR'].map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => setLevelFilter(lvl)}
+                className={`px-2 py-1 rounded-[4px] t2y-mono text-[11px] font-semibold transition-colors ${
+                  levelFilter === lvl
+                    ? 'bg-[#393e3a] text-[#f0f3f0]'
+                    : 'text-[#9ba59d] hover:text-[#e2e8e2]'
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={browserFilter}
+            onChange={(e) => setBrowserFilter(e.target.value)}
+            className="h-[29px] px-2 rounded-[6px] bg-[#1b1e1c] border border-[#444b45] text-[#d5ddd7] text-[11.5px] focus:outline-none"
+          >
+            <option value="">全部窗口</option>
+            {profiles.map((p) => (
+              <option key={p.browser_id} value={p.browser_id}>
+                {p.name || p.browser_id}
+              </option>
+            ))}
+          </select>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#8a948c] absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+              placeholder="搜索关键词"
+              className="h-[29px] w-40 pl-7 pr-2 rounded-[6px] bg-[#1b1e1c] border border-[#444b45] text-[#e2e8e2] placeholder-[#8a948c] text-[11.5px] focus:outline-none"
+            />
+          </div>
+
+          <div className="ml-auto flex items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#b4beb6] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={autoScroll}
                 onChange={(e) => setAutoScroll(e.target.checked)}
-                className="accent-indigo-600"
+                className="accent-[#90b79a]"
               />
-              自动滚屏
+              自动滚动
             </label>
-
-            <button onClick={handleClear} className="btn-secondary py-1 px-2.5 text-xs" title="清空当前日志">
-              <Trash2 className="w-3.5 h-3.5" />
-              清空
-            </button>
             <a
               href={api.exportLogsUrl()}
-              download="zidongbanyun_logs.txt"
-              className="btn-secondary py-1 px-2.5 text-xs"
+              download="t2y_logs.txt"
+              className="inline-flex items-center gap-1 h-[28px] px-2.5 rounded-[6px] border border-[#3a403b] text-[#e2e8e2] hover:bg-[#353a36] text-[11.5px] font-medium transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               导出
             </a>
+            <button
+              type="button"
+              onClick={handleClear}
+              className="inline-flex items-center justify-center w-[28px] h-[28px] rounded-[6px] border border-[#3a403b] text-[#d5ddd7] hover:bg-[#353a36] transition-colors"
+              aria-label="清空日志"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 
-        <div className="bg-slate-950 text-slate-200 font-mono text-xs p-3 h-[420px] overflow-y-auto space-y-1">
+        <div className="h-[340px] overflow-y-auto px-3.5 py-2.5 t2y-mono text-[12px] leading-[1.8] space-y-0.5">
           {filteredLogs.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-slate-500">
-              暂无匹配日志记录...
+            <div className="h-full flex items-center justify-center text-[#7d877f] text-[12.5px]">
+              暂无匹配日志
             </div>
           ) : (
-            filteredLogs.map((entry) => (
+            filteredLogs.map((entry, idx) => (
               <div
-                key={entry.id}
-                className="flex items-start gap-2 leading-relaxed hover:bg-slate-900/70 px-1.5 py-0.5 rounded"
+                key={`${entry.timestamp}-${idx}`}
+                className="grid grid-cols-[136px_64px_minmax(0,1fr)] gap-2 items-baseline hover:bg-white/[0.03] px-1 rounded"
               >
-                <span className="text-slate-500 shrink-0">{entry.timestamp}</span>
+                <span className="text-[#8d978f] text-[11px] shrink-0">
+                  {entry.timestamp?.replace('T', ' ').slice(0, 19)}
+                </span>
                 <span
-                  className={`shrink-0 px-1.5 py-0 rounded border text-[10px] ${
-                    LEVEL_BADGES[entry.level] || LEVEL_BADGES.INFO
+                  className={`font-semibold text-[11px] ${
+                    LOG_LEVEL_COLORS[entry.level] || 'text-[#d5ddd7]'
                   }`}
                 >
                   {entry.level}
                 </span>
-                {(entry.profile_name || entry.browser_id) && (
-                  <span className="text-indigo-400 shrink-0">
-                    [{entry.profile_name || entry.browser_id}]
+                <span className="break-all">
+                  {(entry.profile_name || entry.browser_id) && (
+                    <span className="text-[#a5b5aa] mr-1.5">
+                      [{entry.profile_name || entry.browser_id}]
+                    </span>
+                  )}
+                  <span className={entry.level === 'ERROR' ? 'text-[#efa7a2]' : 'text-[#e2e8e2]'}>
+                    {entry.message}
                   </span>
-                )}
-                <span className={`${LEVEL_STYLES[entry.level] || 'text-slate-200'} break-all`}>
-                  {entry.message}
                 </span>
               </div>
             ))
           )}
           <div ref={logEndRef} />
         </div>
-      </div>
+
+        <div className="px-3.5 py-1.5 border-t border-[var(--terminal-line)] bg-[var(--terminal-top)] flex items-center justify-between t2y-mono text-[11px] text-[var(--terminal-muted)]">
+          <span>
+            {filteredLogs.length} / {logs.length} 条日志
+          </span>
+          <span>UTF-8 · T2Y Console</span>
+        </div>
+      </section>
+
+      {/* Bottom Overview: Profiles Snapshot */}
+      <section className="panel overflow-hidden">
+        <div className="panel-head">
+          <h2 className="text-[14px] font-semibold">窗口概况</h2>
+          <button
+            type="button"
+            onClick={() => onNavigate('profiles')}
+            className="btn-ghost btn-compact"
+          >
+            管理窗口
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        {profiles.length === 0 ? (
+          <div className="py-8 text-center text-[13px] text-[var(--muted)]">
+            暂无窗口，请先同步比特浏览器或新建窗口
+          </div>
+        ) : (
+          <div className="divide-y divide-[var(--line)]">
+            {profiles.slice(0, 4).map((p) => {
+              const st = p.account_status || 'unknown';
+              const chipCls =
+                st === 'normal'
+                  ? 'chip-green'
+                  : st === 'not_logged_in'
+                  ? 'chip-amber'
+                  : st === 'abnormal'
+                  ? 'chip-red'
+                  : '';
+              const label =
+                st === 'normal'
+                  ? '正常'
+                  : st === 'not_logged_in'
+                  ? '未登录'
+                  : st === 'abnormal'
+                  ? '异常'
+                  : '未检测';
+              return (
+                <div
+                  key={p.id}
+                  className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-[var(--soft)] transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-7 h-7 rounded-[6px] bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center text-[var(--muted)] shrink-0">
+                      <Monitor className="w-3.5 h-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold truncate">
+                        {p.name || p.browser_id}
+                      </div>
+                      <div className="text-[11px] text-[var(--muted)] truncate">
+                        {p.channel_name || '未关联频道'} · 绑定 {(p.creators || []).length} 位博主
+                      </div>
+                    </div>
+                  </div>
+                  <Tooltip content={p.account_status_detail || ''}>
+                    <span className={`chip ${chipCls}`}>
+                      <i className="live-dot" />
+                      {label}
+                    </span>
+                  </Tooltip>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

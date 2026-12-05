@@ -1,14 +1,28 @@
-import React, { useState } from 'react';
-import { CheckCircle2, Copy, Link2, Search, XCircle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, CheckCircle2, Copy, Link2, Plus, Radar, XCircle } from 'lucide-react';
 import { api } from '../api';
+import { InfoTip } from './Tooltip';
 
-export default function SecUidView({ profiles, settings, onRefresh, notify }) {
+export default function SecUidView({ profiles, settings, onRefresh, onNavigate, notify }) {
   const [rawInput, setRawInput] = useState('');
   const [proxyOverride, setProxyOverride] = useState('');
   const [concurrency, setConcurrency] = useState(5);
   const [running, setRunning] = useState(false);
+  const [binding, setBinding] = useState(false);
   const [results, setResults] = useState([]);
   const [targetProfileId, setTargetProfileId] = useState('');
+  const [lastBoundInfo, setLastBoundInfo] = useState(null);
+
+  useEffect(() => {
+    if (profiles.length === 0) {
+      setTargetProfileId('');
+      return;
+    }
+    const stillExists = profiles.some((p) => String(p.id) === String(targetProfileId));
+    if (!targetProfileId || !stillExists) {
+      setTargetProfileId(String(profiles[0].id));
+    }
+  }, [profiles, targetProfileId]);
 
   const handleFetch = async () => {
     const lines = rawInput
@@ -20,6 +34,7 @@ export default function SecUidView({ profiles, settings, onRefresh, notify }) {
       return;
     }
     setRunning(true);
+    setLastBoundInfo(null);
     try {
       const res = await api.batchSecUid({
         inputs: lines,
@@ -27,7 +42,12 @@ export default function SecUidView({ profiles, settings, onRefresh, notify }) {
         concurrency: Number(concurrency),
       });
       setResults(res.items || []);
-      notify(`获取完成：成功 ${res.success_count} / 总计 ${res.total}`, 'success');
+      notify(
+        res.success_count > 0
+          ? `解析完成：成功 ${res.success_count} / ${res.total}，点击「一键绑定」即可绑定至窗口`
+          : `解析完成：成功 0 / ${res.total}，请查看下方失败原因`,
+        res.success_count > 0 ? 'success' : 'warn'
+      );
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -37,12 +57,10 @@ export default function SecUidView({ profiles, settings, onRefresh, notify }) {
 
   const successItems = results.filter((r) => r.status === 'success' && r.sec_uid);
 
-  const handleCopyAll = async () => {
-    if (successItems.length === 0) return;
-    const text = successItems.map((r) => r.sec_uid).join('\n');
+  const handleCopyText = async (text, label) => {
     try {
       await navigator.clipboard.writeText(text);
-      notify(`已复制 ${successItems.length} 条 secUid 到剪贴板`, 'success');
+      notify(label, 'success');
     } catch {
       notify('复制失败，请手动选中复制', 'warn');
     }
@@ -57,6 +75,7 @@ export default function SecUidView({ profiles, settings, onRefresh, notify }) {
       notify('暂无成功获取的 secUid 可绑定', 'warn');
       return;
     }
+    setBinding(true);
     try {
       const res = await api.bindSecUid({
         profile_id: Number(targetProfileId),
@@ -68,143 +87,253 @@ export default function SecUidView({ profiles, settings, onRefresh, notify }) {
           video_count: r.video_count || 0,
         })),
       });
+      const prof = profiles.find((p) => String(p.id) === String(targetProfileId));
+      setLastBoundInfo({
+        profileName: prof?.name || prof?.browser_id || `窗口 #${targetProfileId}`,
+        added: res.result.added,
+        updated: res.result.updated,
+      });
       notify(`绑定成功：新增 ${res.result.added} 个博主，更新 ${res.result.updated} 个`, 'success');
       await onRefresh();
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setBinding(false);
     }
   };
 
   return (
-    <div className="space-y-4">
-      <div className="card p-4 space-y-3">
+    <div className="space-y-5">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="font-semibold text-base">TikTok secUid 批量获取工具</h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            支持批量粘贴纯用户名（gossip.hot94）、带 @ 用户名（@gossip.hot94）或完整主页 URL（https://www.tiktok.com/@gossip.hot94）
-          </p>
+          <h1 className="text-[28px] font-bold tracking-tight leading-tight">TikTok获取助手</h1>
+          <p className="text-[13px] text-[var(--muted)] mt-1">TikTok 账号解析与窗口绑定</p>
         </div>
-
-        <textarea
-          rows={6}
-          value={rawInput}
-          onChange={(e) => setRawInput(e.target.value)}
-          placeholder={'每行输入一个 TikTok 账号，例如：\ngossip.hot94\n@khaby.lame\nhttps://www.tiktok.com/@mrbeast'}
-          className="input-field font-mono text-xs"
-        />
-
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex-1 min-w-[240px]">
-            <label className="text-xs text-slate-500">临时代理覆盖（留空则继承全局代理：{settings?.proxy_url || '直连'}）</label>
-            <input
-              value={proxyOverride}
-              onChange={(e) => setProxyOverride(e.target.value)}
-              placeholder="例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10808"
-              className="input-field mt-1 text-xs"
-            />
-          </div>
-          <div className="w-36">
-            <label className="text-xs text-slate-500">并发线程数 (1-20)</label>
-            <input
-              type="number"
-              min="1"
-              max="20"
-              value={concurrency}
-              onChange={(e) => setConcurrency(e.target.value)}
-              className="input-field mt-1 text-xs"
-            />
-          </div>
-          <div className="pt-5">
-            <button onClick={handleFetch} disabled={running} className="btn-primary">
-              <Search className={`w-4 h-4 ${running ? 'animate-spin' : ''}`} />
-              {running ? '批量获取中...' : '开始批量获取'}
-            </button>
-          </div>
-        </div>
+        {profiles.length === 0 && onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('profiles')}
+            className="btn-secondary btn-compact"
+          >
+            先去同步窗口
+          </button>
+        )}
       </div>
 
-      {/* Results & Quick Bind Bar */}
-      <div className="card overflow-hidden">
-        <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-semibold">
-            获取结果（成功 {successItems.length} / {results.length}）
+      {/* Batch Input Panel */}
+      <section className="panel">
+        <div className="panel-head">
+          <h2 className="text-[15px] font-semibold">批量输入</h2>
+          <button
+            type="button"
+            onClick={() =>
+              setRawInput('@ridhztempesto\nhttps://www.tiktok.com/@mrbeast\nkhaby.lame')
+            }
+            className="btn-ghost btn-compact"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            填入示例
+          </button>
+        </div>
+        <div className="panel-body space-y-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+              <label htmlFor="secuid-input">用户名或 TikTok 主页链接</label>
+              <InfoTip content="每行输入一条，支持纯用户名、@用户名或完整主页链接；保持比特浏览器运行时会自动借用访客会话完成解析" />
+            </div>
+            <textarea
+              id="secuid-input"
+              rows={5}
+              value={rawInput}
+              onChange={(e) => setRawInput(e.target.value)}
+              placeholder={'每行一条，例如：\n@ridhztempesto\nhttps://www.tiktok.com/@mrbeast'}
+              className="input-field t2y-mono text-[12.5px] leading-relaxed"
+            />
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={handleCopyAll}
-              disabled={successItems.length === 0}
-              className="btn-secondary text-xs py-1.5"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              一键复制全部 secUid
-            </button>
 
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[220px] space-y-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--muted)]">
+                <label htmlFor="secuid-proxy" className="text-[var(--text)]">
+                  临时代理
+                </label>
+                <InfoTip
+                  content={`仅本次查询生效，留空则沿用全局代理（当前：${settings?.proxy_url || '直连'}）`}
+                />
+              </div>
+              <input
+                id="secuid-proxy"
+                value={proxyOverride}
+                onChange={(e) => setProxyOverride(e.target.value)}
+                placeholder="socks5://127.0.0.1:10808（留空使用全局设置）"
+                className="input-field t2y-mono text-[12.5px]"
+              />
+            </div>
+
+            <div className="w-28 space-y-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--muted)]">
+                <label htmlFor="secuid-conc" className="text-[var(--text)]">
+                  并发数
+                </label>
+                <InfoTip content="同时发起解析的线程数，允许 1–20" />
+              </div>
+              <input
+                id="secuid-conc"
+                type="number"
+                min="1"
+                max="20"
+                value={concurrency}
+                onChange={(e) => setConcurrency(e.target.value)}
+                className="input-field t2y-mono"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleFetch}
+              disabled={running}
+              className="btn-primary"
+            >
+              <Radar className={`w-4 h-4 ${running ? 'animate-spin' : ''}`} />
+              {running ? '正在解析…' : '开始批量获取'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Results & Quick Bind Panel */}
+      <section className="panel overflow-hidden">
+        <div className="panel-head flex-wrap gap-3">
+          <div className="flex items-center gap-2 shrink-0">
+            <h2 className="text-[15px] font-semibold">获取结果</h2>
+            {results.length > 0 && (
+              <span className="chip t2y-mono">
+                成功 {successItems.length} / {results.length}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 flex-nowrap">
             <select
               value={targetProfileId}
               onChange={(e) => setTargetProfileId(e.target.value)}
-              className="input-field w-52 py-1.5 text-xs"
+              className="input-field w-44"
             >
-              <option value="">选择目标指纹浏览器窗口...</option>
+              <option value="">选择目标窗口…</option>
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name || p.browser_id}
                 </option>
               ))}
             </select>
+
             <button
+              type="button"
+              onClick={() =>
+                handleCopyText(
+                  successItems.map((r) => r.sec_uid).join('\n'),
+                  `已复制 ${successItems.length} 条 secUid`
+                )
+              }
+              disabled={successItems.length === 0}
+              className="btn-secondary shrink-0 whitespace-nowrap"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              复制全部
+            </button>
+
+            <button
+              type="button"
               onClick={handleBindToProfile}
-              disabled={!targetProfileId || successItems.length === 0}
-              className="btn-success text-xs py-1.5"
+              disabled={!targetProfileId || successItems.length === 0 || binding}
+              className="btn-primary shrink-0 whitespace-nowrap"
             >
               <Link2 className="w-3.5 h-3.5" />
-              一键绑定到指定窗口
+              {binding ? '绑定中…' : '一键绑定'}
             </button>
           </div>
         </div>
 
+        {lastBoundInfo && (
+          <div className="px-5 py-2.5 bg-[var(--green-bg)] border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+            <span className="text-[var(--green)] font-medium flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              已绑定到「{lastBoundInfo.profileName}」（新增 {lastBoundInfo.added} / 更新 {lastBoundInfo.updated}）
+            </span>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('backlog')}
+                className="btn-secondary btn-compact"
+              >
+                前往历史存量库拉取视频
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase">
-              <tr>
-                <th className="px-3 py-2.5">输入内容</th>
-                <th className="px-3 py-2.5">标准化用户名</th>
-                <th className="px-3 py-2.5">状态</th>
-                <th className="px-3 py-2.5 text-center">作品数</th>
-                <th className="px-3 py-2.5">secUid</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {results.length === 0 ? (
+          {results.length === 0 ? (
+            <div className="py-12 text-center text-[13px] text-[var(--muted)]">
+              {running ? '正在解析账号并汇总结果…' : '暂无结果，点击「开始批量获取」后将展示在这里'}
+            </div>
+          ) : (
+            <table className="t2y-table">
+              <thead>
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-slate-400">
-                    粘贴 TikTok 账号后点击「开始批量获取」查看结果
-                  </td>
+                  <th>标准化用户名</th>
+                  <th>状态</th>
+                  <th>作品数</th>
+                  <th>secUid</th>
                 </tr>
-              ) : (
-                results.map((r, i) => (
-                  <tr key={i} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-3 py-2.5 font-mono text-slate-400">{r.raw_input}</td>
-                    <td className="px-3 py-2.5 font-medium">@{r.username || '-'}</td>
-                    <td className="px-3 py-2.5">
+              </thead>
+              <tbody>
+                {results.map((r, i) => (
+                  <tr key={i}>
+                    <td>
+                      <div className="font-semibold">
+                        {r.username ? `@${r.username}` : r.raw_input}
+                      </div>
+                      {r.display_name && (
+                        <div className="text-[11px] text-[var(--muted)]">{r.display_name}</div>
+                      )}
+                    </td>
+                    <td>
                       {r.status === 'success' ? (
-                        <span className="inline-flex items-center gap-1 text-emerald-500 font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> 成功
+                        <span className="chip chip-green">
+                          <CheckCircle2 className="w-3 h-3" />
+                          成功
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 text-rose-500">
-                          <XCircle className="w-3.5 h-3.5" /> {r.error || '失败'}
+                        <span className="inline-flex items-center gap-1 text-[var(--red)] text-[12px]">
+                          <XCircle className="w-3.5 h-3.5 shrink-0" />
+                          {r.error || '失败'}
                         </span>
                       )}
                     </td>
-                    <td className="px-3 py-2.5 text-center font-mono">{r.video_count || 0}</td>
-                    <td className="px-3 py-2.5 font-mono break-all max-w-md">{r.sec_uid || '-'}</td>
+                    <td className="t2y-mono">{r.video_count || 0}</td>
+                    <td>
+                      {r.sec_uid ? (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(r.sec_uid, '已复制该条 secUid')}
+                          className="t2y-mono text-[11.5px] text-left break-all max-w-md px-1.5 py-0.5 rounded hover:bg-[var(--hover)] transition-colors"
+                        >
+                          {r.sec_uid}
+                        </button>
+                      ) : (
+                        <span className="text-[var(--subtle)]">—</span>
+                      )}
+                    </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }

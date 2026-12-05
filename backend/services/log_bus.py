@@ -40,17 +40,17 @@ class LogBus:
         if lvl not in ("INFO", "SUCCESS", "WARN", "ERROR"):
             lvl = "INFO"
         now = datetime.now()
-        entry = {
-            "id": self._next_id(),
-            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "level": lvl,
-            "module": module,
-            "browser_id": browser_id,
-            "profile_name": profile_name,
-            "task_id": task_id,
-            "message": message,
-        }
         with self._lock:
+            entry = {
+                "id": self._next_id(),
+                "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "level": lvl,
+                "module": module,
+                "browser_id": browser_id,
+                "profile_name": profile_name,
+                "task_id": task_id,
+                "message": message,
+            }
             self._entries.append(entry)
             self._append_to_file(now, entry)
             subscribers = list(self._subscribers)

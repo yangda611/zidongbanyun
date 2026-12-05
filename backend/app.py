@@ -44,6 +44,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        recovered = db.recover_interrupted_tasks()
+        if recovered:
+            log_bus.warn(
+                f"检测到 {recovered} 条上次未完成的中断任务，已自动重置回排队状态",
+                module="system",
+            )
         log_bus.info("zidongbanyun 后端服务启动完成，便携数据目录: " + str(data_dirs["data"]), module="system")
         try:
             yield
@@ -79,14 +85,16 @@ def create_app(
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
     index_html = frontend_dist / "index.html"
+    resolved_dist = frontend_dist.resolve()
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
         if full_path.startswith("api/") or full_path.startswith("ws/"):
             return JSONResponse({"detail": "Not found"}, status_code=404)
-        candidate = frontend_dist / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(str(candidate))
+        if full_path:
+            candidate = (frontend_dist / full_path).resolve()
+            if candidate.is_relative_to(resolved_dist) and candidate.is_file():
+                return FileResponse(str(candidate))
         if index_html.is_file():
             return FileResponse(str(index_html))
         return JSONResponse(

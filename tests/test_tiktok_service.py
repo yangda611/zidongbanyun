@@ -126,3 +126,87 @@ def test_filter_shorts_videos():
 
     res_vert = filter_shorts_videos(items, max_duration=60, vertical_only=True)
     assert [v["video_id"] for v in res_vert] == ["1"]
+
+
+def test_fetch_creator_videos_playwright_cdp_fallback(monkeypatch):
+    from backend.services import tiktok_service
+
+    monkeypatch.setattr(tiktok_service, "_extract_via_ytdlp", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("blocked")))
+    monkeypatch.setattr(tiktok_service, "_extract_via_web_api", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        tiktok_service,
+        "_extract_via_playwright_cdp",
+        lambda u, s, c, ws: [{"video_id": "pw_1", "duration": 25, "width": 1080, "height": 1920}],
+    )
+
+    out = tiktok_service.fetch_creator_videos(
+        username="creator",
+        sec_uid="SEC_X",
+        count=10,
+        cdp_ws_endpoint="ws://127.0.0.1:9222/devtools/browser/1",
+    )
+    assert [v["video_id"] for v in out] == ["pw_1"]
+
+
+def test_tiktok_signer_browser_query_and_signature_order():
+    import random
+    from backend.services.tiktok_signer import (
+        build_base_params,
+        encode_browser_query,
+        parse_cookie_string,
+        sign_tiktok_web_query,
+    )
+
+    q = encode_browser_query([("browser_version", "5.0 (Windows)"), ("root_referer", "https://www.tiktok.com/")])
+    assert q == "browser_version=5.0%20(Windows)&root_referer=https://www.tiktok.com/"
+
+    cookies = parse_cookie_string("ttwid=abc123; msToken=tok_xyz; foo=bar=baz")
+    assert cookies == {"ttwid": "abc123", "msToken": "tok_xyz", "foo": "bar=baz"}
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/148.0.0.0 Safari/537.36"
+    bp = build_base_params(user_agent=ua, device_id="7715860374163834382")
+    assert bp["device_id"] == "7715860374163834382"
+    assert bp["browser_version"] == "5.0 (Windows)"
+
+    signed = sign_tiktok_web_query(
+        {**bp, "secUid": "", "uniqueId": "ridhztempesto"},
+        ua,
+        ms_token="tok_xyz",
+        timestamp=1796490000,
+        nonce=123456,
+        nonce2=654321,
+        rng=random.Random(42),
+    )
+    assert "&X-Dynosaur=" in signed
+    assert "&msToken=tok_xyz&X-Bogus=1&X-Gnarly=" in signed
+    assert signed.index("&X-Dynosaur=") < signed.index("&msToken=") < signed.index("&X-Bogus=1") < signed.index("&X-Gnarly=")
+
+
+def test_fetch_sec_uid_single_uses_dtk_signed_api_first(monkeypatch):
+    from backend.services import tiktok_service
+
+    called = {}
+
+    def fake_signed(username, **kwargs):
+        called["username"] = username
+        called["cookie"] = kwargs.get("cookie")
+        return (
+            {
+                "sec_uid": "MS4wLjABAAAA_DTK_SIGNED_123",
+                "username": username,
+                "display_name": "Ridhz",
+                "avatar_url": "https://img/a.jpg",
+                "video_count": 637,
+            },
+            "",
+        )
+
+    monkeypatch.setattr(tiktok_service, "_fetch_user_detail_signed_api", fake_signed)
+    res = tiktok_service.fetch_sec_uid_single(
+        "https://www.tiktok.com/@ridhztempesto",
+        cookie="ttwid=abc; msToken=tok",
+    )
+    assert res["status"] == "success"
+    assert res["sec_uid"] == "MS4wLjABAAAA_DTK_SIGNED_123"
+    assert res["video_count"] == 637
+    assert called["username"] == "ridhztempesto"

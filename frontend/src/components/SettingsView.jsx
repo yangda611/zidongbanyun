@@ -1,14 +1,70 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Cpu, PlugZap, Save, Trash2, Wifi } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  Edit3,
+  FolderOpen,
+  Globe,
+  Plus,
+  Radar,
+  Save,
+  Sliders,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { api } from '../api';
 import DedupForm, { DEFAULT_DEDUP_OPTS } from './DedupForm';
+import { InfoTip } from './Tooltip';
 
-export default function SettingsView({ settings, onSaved, notify }) {
+function previewPublishMetadata(pub) {
+  const sampleTitle = 'Check @friend funny TikTok cat jump! #cats #viral';
+  const sampleAuthor = 'ridhztempesto';
+  const hashtags = (sampleTitle.match(/#\S+/g) || []).join(' ');
+  let title = sampleTitle;
+  if (pub.strip_mentions) {
+    title = title.replace(/@[\w.-]+/g, '');
+  }
+  for (const rule of pub.sensitive_words || []) {
+    if (rule?.find) {
+      title = title.split(rule.find).join(rule.replace || '');
+    }
+  }
+  title = title.replace(/\s{2,}/g, ' ').trim();
+  if (pub.title_prefix) title = `${pub.title_prefix}${title}`;
+  if (pub.title_suffix) title = `${title}${pub.title_suffix}`;
+  if (pub.append_shorts_tag && !title.toLowerCase().includes('#shorts')) {
+    title =
+      title.length + 8 <= 100
+        ? `${title} #Shorts`
+        : `${title.slice(0, 92).trimEnd()} #Shorts`;
+  }
+  title = title.trim().slice(0, 100) || 'Shorts';
+
+  let desc = String(pub.description_template || '{origin_title}')
+    .replaceAll('{origin_title}', sampleTitle)
+    .replaceAll('{author}', sampleAuthor)
+    .replaceAll('{hashtags}', hashtags)
+    .trim();
+  for (const rule of pub.sensitive_words || []) {
+    if (rule?.find) {
+      desc = desc.split(rule.find).join(rule.replace || '');
+    }
+  }
+  return { title, desc };
+}
+
+export default function SettingsView({ settings, onSaved, ffmpegInstallProgress, notify }) {
   const [form, setForm] = useState(null);
   const [ffmpegInfo, setFfmpegInfo] = useState(null);
   const [saving, setSaving] = useState(false);
   const [testingBit, setTestingBit] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [llmPreview, setLlmPreview] = useState(null);
+  const [uploadingPip, setUploadingPip] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const pipFileRef = useRef(null);
 
   useEffect(() => {
     if (settings) {
@@ -33,16 +89,32 @@ export default function SettingsView({ settings, onSaved, notify }) {
 
   const pub = form.publish_options || {};
   const llm = form.llm || {};
-
   const updatePub = (patch) => setForm({ ...form, publish_options: { ...pub, ...patch } });
-  const updateLlm = (patch) => setForm({ ...form, llm: { ...llm, ...patch } });
+  const updateLlm = (patch) => {
+    const nextLlm = { ...llm, ...patch };
+    const nextPub =
+      'enabled' in patch ? { ...pub, llm_rewrite_enabled: Boolean(patch.enabled) } : pub;
+    setForm({ ...form, llm: nextLlm, publish_options: nextPub });
+  };
+
+  const isDirty = settings ? JSON.stringify(form) !== JSON.stringify(settings) : false;
 
   const handleSave = async () => {
     setSaving(true);
     try {
-      const res = await api.updateSettings(form);
+      const payload = {
+        ...form,
+        poll_interval_minutes: Math.max(1, Number(form.poll_interval_minutes) || 30),
+        poll_jitter_minutes: Math.max(0, Number(form.poll_jitter_minutes) || 0),
+        bitbrowser_port: Number(form.bitbrowser_port) || 54345,
+        max_concurrent_browsers: Math.max(1, Math.min(10, Number(form.max_concurrent_browsers) || 2)),
+        max_retries: Math.max(0, Math.min(10, Number(form.max_retries) || 3)),
+        shorts_max_duration: Math.max(0, Number(form.shorts_max_duration) || 180),
+        cache_retention_days: Math.max(0, Number(form.cache_retention_days) || 7),
+      };
+      const res = await api.updateSettings(payload);
       onSaved(res.settings);
-      notify('全部系统设置已保存生效', 'success');
+      notify('系统设置已保存生效', 'success');
       await loadFfmpeg();
     } catch (err) {
       notify(err.message, 'error');
@@ -56,7 +128,7 @@ export default function SettingsView({ settings, onSaved, notify }) {
     try {
       const res = await api.testBitBrowser(form.bitbrowser_host, form.bitbrowser_port);
       notify(
-        res.ok ? `比特浏览器连接成功！共检测到 ${res.total_profiles} 个窗口` : res.message,
+        res.ok ? `比特浏览器连接成功，共 ${res.total_profiles} 个窗口` : res.message,
         res.ok ? 'success' : 'error'
       );
     } catch (err) {
@@ -69,8 +141,8 @@ export default function SettingsView({ settings, onSaved, notify }) {
   const handleTestProxy = async () => {
     setTestingProxy(true);
     try {
-      const res = await api.testProxy(form.proxy_url);
-      notify(res.message, res.ok ? 'success' : 'warn');
+      const res = await api.testProxy(form.proxy_url || '');
+      notify(res.message || (res.ok ? '代理连通正常' : '代理不可达'), res.ok ? 'success' : 'error');
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -78,393 +150,646 @@ export default function SettingsView({ settings, onSaved, notify }) {
     }
   };
 
-  const handleCleanup = async () => {
+  const handleTestLlm = async () => {
+    setTestingLlm(true);
+    setLlmPreview(null);
+    try {
+      const res = await api.testLlm({
+        sample_title: 'Check @friend funny TikTok cat jump! #cats #viral',
+        llm,
+      });
+      setLlmPreview(res);
+      notify('LLM 标题改写测试成功', 'success');
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setTestingLlm(false);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    try {
+      const res = await api.installFfmpeg();
+      notify(`FFmpeg 安装完成（${res.encoder}）`, 'success');
+      await loadFfmpeg();
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setInstallingFfmpeg(false);
+    }
+  };
+
+  const handleUploadPip = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingPip(true);
+    try {
+      const res = await api.uploadPipPreset(file);
+      notify(`已上传画中画素材：${res.name}`, 'success');
+      await loadFfmpeg();
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setUploadingPip(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleCleanupCache = async () => {
     try {
       const res = await api.cleanupCache();
-      notify(`缓存清理完成：删除 ${res.removed_files} 个文件，释放 ${res.freed_mb} MB`, 'success');
+      notify(`已清理 ${res.removed_files} 个缓存文件，释放 ${res.freed_mb} MB`, 'success');
     } catch (err) {
       notify(err.message, 'error');
     }
   };
 
+  const preview = previewPublishMetadata(pub);
+  const sensitiveWords = Array.isArray(pub.sensitive_words) ? pub.sensitive_words : [];
+
   return (
-    <div className="space-y-5 pb-8">
-      <div className="flex items-center justify-between">
-        <div>
-          <h2 className="text-base font-semibold">系统全局设置</h2>
-          <p className="text-xs text-slate-500">
-            所有数据自动保存在运行目录 data/ 下，绿色便携、无授权锁
-          </p>
-        </div>
-        <button onClick={handleSave} disabled={saving} className="btn-primary">
-          <Save className="w-4 h-4" />
-          {saving ? '保存中...' : '保存全部设置'}
-        </button>
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-[28px] font-bold tracking-tight leading-tight">系统设置</h1>
+        <p className="text-[13px] text-[var(--muted)] mt-1">本地连接、定时爬取、编码与发布规则</p>
       </div>
 
-      {/* 1. BitBrowser & Network Proxy */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="card p-4 space-y-3">
-          <h3 className="font-semibold text-sm">比特浏览器本地 API</h3>
-          <div className="grid grid-cols-3 gap-2.5">
-            <div className="col-span-2">
-              <label className="text-xs text-slate-500">API 主机地址</label>
-              <input
-                value={form.bitbrowser_host}
-                onChange={(e) => setForm({ ...form, bitbrowser_host: e.target.value })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-xs text-slate-500">端口 (默认 54345)</label>
-              <input
-                type="number"
-                value={form.bitbrowser_port}
-                onChange={(e) => setForm({ ...form, bitbrowser_port: Number(e.target.value) })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-          </div>
-          <button onClick={handleTestBit} disabled={testingBit} className="btn-secondary text-xs">
-            <PlugZap className="w-3.5 h-3.5 text-emerald-500" />
-            {testingBit ? '测试中...' : '测试比特浏览器连接'}
-          </button>
-        </div>
-
-        <div className="card p-4 space-y-3">
-          <h3 className="font-semibold text-sm">全局网络代理与 TikTok 采集配置</h3>
-          <div className="flex gap-2">
-            <input
-              value={form.proxy_url}
-              onChange={(e) => setForm({ ...form, proxy_url: e.target.value })}
-              placeholder="HTTP/SOCKS5 代理，如 http://127.0.0.1:7897"
-              className="input-field text-xs flex-1"
-            />
-            <button onClick={handleTestProxy} disabled={testingProxy} className="btn-secondary text-xs shrink-0">
-              <Wifi className="w-3.5 h-3.5 text-sky-500" />
-              {testingProxy ? '测试中...' : '测试连通性'}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        {/* Card 1: BitBrowser, Proxy & Auto Polling */}
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="text-[15px] font-semibold flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[var(--muted)]" />
+              比特浏览器与定时爬取
+            </h2>
+            <button
+              type="button"
+              onClick={handleTestBit}
+              disabled={testingBit}
+              className="btn-secondary btn-compact"
+            >
+              <Radar className={`w-3.5 h-3.5 ${testingBit ? 'animate-spin' : ''}`} />
+              连接测试
             </button>
           </div>
-          <div>
-            <label className="text-xs text-slate-500">可选 TikTok Cookie（风控加严时填写，留空即可）</label>
-            <input
-              value={form.tiktok_cookie}
-              onChange={(e) => setForm({ ...form, tiktok_cookie: e.target.value })}
-              placeholder="msToken=...; ttwid=..."
-              className="input-field mt-1 text-xs font-mono"
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-4 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="text-slate-500">Shorts 时长上限(秒):</span>
+          <div className="panel-body space-y-3.5">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="col-span-2 space-y-1">
+                <label className="text-[12px] font-semibold">比特浏览器地址</label>
+                <input
+                  value={form.bitbrowser_host || '127.0.0.1'}
+                  onChange={(e) => setForm({ ...form, bitbrowser_host: e.target.value })}
+                  className="input-field t2y-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">端口</label>
+                <input
+                  type="number"
+                  value={form.bitbrowser_port || 54345}
+                  onChange={(e) => setForm({ ...form, bitbrowser_port: Number(e.target.value) })}
+                  className="input-field t2y-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 py-2 px-3 rounded-[8px] border border-[var(--line)] bg-[var(--soft)]">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                <span>比特浏览器无头静默运行</span>
+                <InfoTip content="开启后，TikTok 解析/拉取、YouTube 账号检测与自动上传均在后台无头模式执行，不弹出浏览器窗口；点击「打开浏览器」手动登录时仍会正常弹出可见窗口" />
+              </div>
+              <label className="t2y-switch">
+                <input
+                  type="checkbox"
+                  checked={form.bitbrowser_headless !== false}
+                  onChange={(e) => setForm({ ...form, bitbrowser_headless: e.target.checked })}
+                />
+                <span className="t2y-switch-track" />
+              </label>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-[12px] font-semibold">
+                  <label>全局网络代理</label>
+                  <InfoTip content="支持 HTTP / HTTPS / SOCKS5；用于 TikTok 采集与视频下载，留空则直连" />
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestProxy}
+                  disabled={testingProxy}
+                  className="text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  {testingProxy ? '测试中…' : '测试代理'}
+                </button>
+              </div>
               <input
-                type="number"
-                value={form.shorts_max_duration}
-                onChange={(e) => setForm({ ...form, shorts_max_duration: Number(e.target.value) })}
-                className="input-field w-20 py-1 text-xs"
+                value={form.proxy_url || ''}
+                onChange={(e) => setForm({ ...form, proxy_url: e.target.value })}
+                placeholder="socks5://127.0.0.1:10808 或 http://127.0.0.1:7897"
+                className="input-field t2y-mono text-[12.5px]"
               />
             </div>
-            <label className="flex items-center gap-1.5">
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                  <label>自动爬取间隔（分钟）</label>
+                  <InfoTip content="启动全自动任务后，每隔该分钟数定时轮询一次已绑定 TikTok 博主的新作品（默认 30 分钟）。首次轮询只记录基线，之后新发布的作品会自动入队" />
+                </div>
+                <input
+                  type="number"
+                  min="1"
+                  max="1440"
+                  value={form.poll_interval_minutes ?? 30}
+                  onChange={(e) =>
+                    setForm({ ...form, poll_interval_minutes: Number(e.target.value) })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                  <label>轮询随机抖动（分钟）</label>
+                  <InfoTip content="在爬取间隔基础上随机加减该分钟数，避免固定整点请求触发风控" />
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  max="120"
+                  value={form.poll_jitter_minutes ?? 5}
+                  onChange={(e) =>
+                    setForm({ ...form, poll_jitter_minutes: Number(e.target.value) })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">最大并发窗口数</label>
+                <input
+                  type="number"
+                  min="1"
+                  max="10"
+                  value={form.max_concurrent_browsers ?? 2}
+                  onChange={(e) =>
+                    setForm({ ...form, max_concurrent_browsers: Number(e.target.value) })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">失败自动重试次数</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  value={form.max_retries ?? 3}
+                  onChange={(e) => setForm({ ...form, max_retries: Number(e.target.value) })}
+                  className="input-field t2y-mono"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                <label>TikTok Cookie（可选）</label>
+                <InfoTip content="通常留空即可——比特浏览器运行时系统会自动借用访客会话；仅在未开比特浏览器且直连被限流时才需手动填写" />
+              </div>
+              <input
+                value={form.tiktok_cookie || ''}
+                onChange={(e) => setForm({ ...form, tiktok_cookie: e.target.value })}
+                placeholder="留空自动借用比特浏览器访客会话"
+                className="input-field t2y-mono text-[12px]"
+              />
+            </div>
+          </div>
+        </section>
+
+        {/* Card 2: FFmpeg, Shorts Filter & System Behavior */}
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="text-[15px] font-semibold flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-[var(--muted)]" />
+              FFmpeg 与系统运行
+            </h2>
+            {ffmpegInfo && (
+              <span className={`chip ${ffmpegInfo.ffmpeg_found ? 'chip-green' : 'chip-red'}`}>
+                <i className="live-dot" />
+                {ffmpegInfo.ffmpeg_found
+                  ? ffmpegInfo.nvenc_available
+                    ? 'NVENC 硬件加速'
+                    : 'CPU 软编就绪'
+                  : '未检测到 FFmpeg'}
+              </span>
+            )}
+          </div>
+          <div className="panel-body space-y-3.5">
+            <div className="space-y-1">
+              <label className="text-[12px] font-semibold">自定义 FFmpeg 路径（可选）</label>
+              <input
+                value={form.ffmpeg_path || ''}
+                onChange={(e) => setForm({ ...form, ffmpeg_path: e.target.value })}
+                placeholder="留空自动查找内置 tools/ffmpeg 或系统 PATH"
+                className="input-field t2y-mono text-[12px]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleInstallFfmpeg}
+                disabled={installingFfmpeg}
+                className="btn-secondary btn-compact"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {installingFfmpeg
+                  ? `安装中 ${Math.round(ffmpegInstallProgress?.progress || 0)}%`
+                  : '一键安装 FFmpeg'}
+              </button>
+              <button
+                type="button"
+                onClick={() => pipFileRef.current?.click()}
+                disabled={uploadingPip}
+                className="btn-secondary btn-compact"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {uploadingPip ? '上传中…' : '上传画中画 MP4'}
+              </button>
+              <input
+                ref={pipFileRef}
+                type="file"
+                accept=".mp4,video/mp4"
+                className="hidden"
+                onChange={handleUploadPip}
+              />
+              <button
+                type="button"
+                onClick={() => api.openDataDir('data')}
+                className="btn-ghost btn-compact"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                打开数据目录
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--line)]">
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">Shorts 最大时长（秒）</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="600"
+                  value={form.shorts_max_duration ?? 180}
+                  onChange={(e) =>
+                    setForm({ ...form, shorts_max_duration: Number(e.target.value) })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[12px] font-semibold">缓存保留天数</label>
+                  <button
+                    type="button"
+                    onClick={handleCleanupCache}
+                    className="text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)]"
+                  >
+                    立即清理
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  max="365"
+                  value={form.cache_retention_days ?? 7}
+                  onChange={(e) =>
+                    setForm({ ...form, cache_retention_days: Number(e.target.value) })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-[var(--line)] text-[12.5px]">
+              <div className="flex items-center justify-between">
+                <span>仅采集竖屏视频（高 &gt; 宽）</span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={Boolean(form.shorts_vertical_only)}
+                  onChange={(e) => setForm({ ...form, shorts_vertical_only: e.target.checked })}
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span>上传成功后自动清理本地缓存文件</span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={Boolean(form.auto_cleanup_after_upload)}
+                  onChange={(e) =>
+                    setForm({ ...form, auto_cleanup_after_upload: e.target.checked })
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span>关闭窗口时最小化到系统托盘</span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={Boolean(form.minimize_to_tray)}
+                  onChange={(e) => setForm({ ...form, minimize_to_tray: e.target.checked })}
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Windows 开机自启动</span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={Boolean(form.auto_start)}
+                  onChange={(e) => setForm({ ...form, auto_start: e.target.checked })}
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Card 3: Global Dedup Engine (Default OFF) */}
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="text-[15px] font-semibold flex items-center gap-2">
+              <Sliders className="w-4 h-4 text-[var(--muted)]" />
+              全局去重引擎
+              <InfoTip content="默认关闭（原片无水印直发最快）。开启后，设为「继承全局」的窗口将在上传前执行 FFmpeg 视觉去重处理" />
+            </h2>
+            <label className="inline-flex items-center gap-2 text-[12px] font-medium cursor-pointer">
+              <span className="text-[var(--muted)]">
+                {form.dedup_enabled ? '已开启' : '默认关闭'}
+              </span>
               <input
                 type="checkbox"
-                checked={form.shorts_vertical_only}
-                onChange={(e) => setForm({ ...form, shorts_vertical_only: e.target.checked })}
-                className="accent-indigo-600"
+                className="t2y-switch"
+                checked={Boolean(form.dedup_enabled)}
+                onChange={(e) => setForm({ ...form, dedup_enabled: e.target.checked })}
               />
-              仅抓取竖屏 / 方形视频
             </label>
           </div>
-        </div>
-      </div>
-
-      {/* 2. Global Dedup Engine (Default OFF) */}
-      <div className="card p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="font-semibold text-sm">全局默认视频二创去重引擎（6 阶段 FFmpeg）</h3>
-            <p className="text-xs text-slate-500">
-              默认关闭（直接上传无水印原片）；开启后执行画中画、抽帧音画同步、叠化转场、锐化、清除元数据等处理
-            </p>
+          <div className="panel-body">
+            {form.dedup_enabled ? (
+              <DedupForm
+                value={form.dedup_options || DEFAULT_DEDUP_OPTS}
+                onChange={(opts) => setForm({ ...form, dedup_options: opts })}
+                pipPresets={ffmpegInfo?.pip_presets}
+              />
+            ) : (
+              <div className="py-8 text-center text-[12.5px] text-[var(--muted)]">
+                当前默认关闭，视频将以无水印原片直接上传；如需防重搬运请打开右上角开关
+              </div>
+            )}
           </div>
-          <label className="inline-flex items-center gap-2 cursor-pointer px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium">
-            <input
-              type="checkbox"
-              checked={Boolean(form.dedup_enabled)}
-              onChange={(e) => setForm({ ...form, dedup_enabled: e.target.checked })}
-              className="h-4 w-4 accent-indigo-600"
-            />
-            {form.dedup_enabled ? '全局已开启去重' : '全局关闭（原片直传）'}
-          </label>
-        </div>
+        </section>
 
-        <DedupForm
-          value={form.dedup_options || DEFAULT_DEDUP_OPTS}
-          onChange={(next) => setForm({ ...form, dedup_options: next })}
-          pipPresets={ffmpegInfo?.pip_presets}
-        />
-      </div>
-
-      {/* 3. Global YouTube Shorts Publish Defaults + Optional OpenAI Rewriter */}
-      <div className="card p-4 space-y-4">
-        <h3 className="font-semibold text-sm">全局默认 YouTube Shorts 发布参数</h3>
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
-          <div>
-            <label className="text-slate-500">默认可见性</label>
-            <select
-              value={pub.visibility || 'public'}
-              onChange={(e) => updatePub({ visibility: e.target.value })}
-              className="input-field mt-1 text-xs"
-            >
-              <option value="public">直接公开 (Public - 默认)</option>
-              <option value="unlisted">不公开列出 (Unlisted)</option>
-              <option value="private">私享 (Private)</option>
-              <option value="schedule">定时发布 (Schedule)</option>
-            </select>
+        {/* Card 4: Publish Metadata & LLM Rewrite (Default OFF) */}
+        <section className="panel">
+          <div className="panel-head">
+            <h2 className="text-[15px] font-semibold flex items-center gap-2">
+              <Edit3 className="w-4 h-4 text-[var(--muted)]" />
+              发布元数据与 LLM 改写
+            </h2>
           </div>
-          <div>
-            <label className="text-slate-500">标题前缀</label>
-            <input
-              value={pub.title_prefix || ''}
-              onChange={(e) => updatePub({ title_prefix: e.target.value })}
-              className="input-field mt-1 text-xs"
-            />
-          </div>
-          <div>
-            <label className="text-slate-500">标题后缀</label>
-            <input
-              value={pub.title_suffix || ''}
-              onChange={(e) => updatePub({ title_suffix: e.target.value })}
-              className="input-field mt-1 text-xs"
-            />
-          </div>
-          <div>
-            <label className="text-slate-500">固定标签（逗号分隔）</label>
-            <input
-              value={(pub.tags || []).join(',')}
-              onChange={(e) =>
-                updatePub({
-                  tags: e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                })
-              }
-              placeholder="shorts,viral,tiktok"
-              className="input-field mt-1 text-xs"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className="text-xs text-slate-500">
-            描述模板（支持变量 {'{origin_title}'}, {'{author}'}, {'{hashtags}'}）
-          </label>
-          <textarea
-            rows={2}
-            value={pub.description_template || '{origin_title}'}
-            onChange={(e) => updatePub({ description_template: e.target.value })}
-            className="input-field mt-1 text-xs"
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-5 text-xs">
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={pub.not_made_for_kids !== false}
-              onChange={(e) => updatePub({ not_made_for_kids: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            默认勾选「非面向儿童」
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={Boolean(pub.strip_mentions)}
-              onChange={(e) => updatePub({ strip_mentions: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            自动移除原 @提及
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={Boolean(pub.append_shorts_tag)}
-              onChange={(e) => updatePub({ append_shorts_tag: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            自动追加 #Shorts
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={Boolean(pub.altered_content)}
-              onChange={(e) => updatePub({ altered_content: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            勾选 AI 创作 / 经过修改内容声明
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={pub.auto_close_window !== false}
-              onChange={(e) => updatePub({ auto_close_window: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            上传完成后自动关闭比特浏览器窗口
-          </label>
-        </div>
-
-        {/* Optional OpenAI Rewriter */}
-        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
-          <label className="flex items-center gap-2 text-xs font-semibold">
-            <input
-              type="checkbox"
-              checked={Boolean(llm.enabled)}
-              onChange={(e) => updateLlm({ enabled: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            启用可选 OpenAI 兼容大模型改写/翻译标题与描述（默认关闭）
-          </label>
-          {llm.enabled && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <div>
-                <label className="text-slate-500">Base URL</label>
+          <div className="panel-body space-y-3.5">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">默认可见性</label>
+                <select
+                  value={pub.visibility || 'public'}
+                  onChange={(e) => updatePub({ visibility: e.target.value })}
+                  className="input-field"
+                >
+                  <option value="public">公开 (Public)</option>
+                  <option value="unlisted">不公开列出</option>
+                  <option value="private">私享</option>
+                  <option value="schedule">定时发布</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">标题前缀</label>
                 <input
-                  value={llm.base_url || ''}
-                  onChange={(e) => updateLlm({ base_url: e.target.value })}
-                  className="input-field mt-1 text-xs"
+                  value={pub.title_prefix || ''}
+                  onChange={(e) => updatePub({ title_prefix: e.target.value })}
+                  className="input-field"
                 />
               </div>
-              <div>
-                <label className="text-slate-500">API Key</label>
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold">标题后缀</label>
                 <input
-                  type="password"
-                  value={llm.api_key || ''}
-                  onChange={(e) => updateLlm({ api_key: e.target.value })}
-                  className="input-field mt-1 text-xs"
+                  value={pub.title_suffix || ''}
+                  onChange={(e) => updatePub({ title_suffix: e.target.value })}
+                  className="input-field"
                 />
               </div>
-              <div>
-                <label className="text-slate-500">Model</label>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+                <label>描述模板</label>
+                <InfoTip content="可用变量：{origin_title} 原标题、{author} 博主名、{hashtags} 原标签" />
+              </div>
+              <textarea
+                rows={2}
+                value={pub.description_template ?? '{origin_title}'}
+                onChange={(e) => updatePub({ description_template: e.target.value })}
+                className="input-field text-[12.5px]"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-x-4 gap-y-2 text-[12px]">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
-                  value={llm.model || ''}
-                  onChange={(e) => updateLlm({ model: e.target.value })}
-                  className="input-field mt-1 text-xs"
+                  type="checkbox"
+                  checked={Boolean(pub.not_made_for_kids ?? true)}
+                  onChange={(e) => updatePub({ not_made_for_kids: e.target.checked })}
                 />
-              </div>
-              <div className="md:col-span-3">
-                <label className="text-slate-500">自定义改写 Prompt</label>
-                <textarea
-                  rows={2}
-                  value={llm.prompt || ''}
-                  onChange={(e) => updateLlm({ prompt: e.target.value })}
-                  className="input-field mt-1 text-xs"
+                非儿童内容
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(pub.strip_mentions)}
+                  onChange={(e) => updatePub({ strip_mentions: e.target.checked })}
                 />
-              </div>
+                移除 @提及
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(pub.append_shorts_tag)}
+                  onChange={(e) => updatePub({ append_shorts_tag: e.target.checked })}
+                />
+                追加 #Shorts
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(pub.auto_close_window ?? true)}
+                  onChange={(e) => updatePub({ auto_close_window: e.target.checked })}
+                />
+                发布后关闭窗口
+              </label>
             </div>
-          )}
-        </div>
-      </div>
 
-      {/* 4. Concurrency, Polling, FFmpeg & Cache */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="card p-4 space-y-3 text-xs">
-          <h3 className="font-semibold text-sm">调度并发与重试策略</h3>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="text-slate-500">最大并发上传窗口数 (1-10)</label>
-              <input
-                type="number"
-                min="1"
-                max="10"
-                value={form.max_concurrent_browsers}
-                onChange={(e) => setForm({ ...form, max_concurrent_browsers: Number(e.target.value) })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-slate-500">新视频轮询间隔 (分钟)</label>
-              <input
-                type="number"
-                min="1"
-                value={form.poll_interval_minutes}
-                onChange={(e) => setForm({ ...form, poll_interval_minutes: Number(e.target.value) })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-slate-500">失败最大自动重试次数</label>
-              <input
-                type="number"
-                min="0"
-                max="10"
-                value={form.max_retries}
-                onChange={(e) => setForm({ ...form, max_retries: Number(e.target.value) })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-            <div>
-              <label className="text-slate-500">缓存保留天数</label>
-              <input
-                type="number"
-                min="0"
-                value={form.cache_retention_days}
-                onChange={(e) => setForm({ ...form, cache_retention_days: Number(e.target.value) })}
-                className="input-field mt-1 text-xs"
-              />
-            </div>
-          </div>
-          <label className="flex items-center gap-2 pt-1">
-            <input
-              type="checkbox"
-              checked={Boolean(form.auto_cleanup_after_upload)}
-              onChange={(e) => setForm({ ...form, auto_cleanup_after_upload: e.target.checked })}
-              className="accent-indigo-600"
-            />
-            上传成功后自动清理本地下载与去重临时文件
-          </label>
-        </div>
-
-        <div className="card p-4 space-y-3 text-xs">
-          <h3 className="font-semibold text-sm flex items-center gap-2">
-            <Cpu className="w-4 h-4 text-indigo-400" />
-            FFmpeg 环境检测与缓存管理
-          </h3>
-          <div>
-            <label className="text-slate-500">自定义 FFmpeg 目录（留空则自动探测系统 PATH 或 tools/ffmpeg/bin）</label>
-            <input
-              value={form.ffmpeg_path || ''}
-              onChange={(e) => setForm({ ...form, ffmpeg_path: e.target.value })}
-              placeholder="例如 C:\\ffmpeg\\bin"
-              className="input-field mt-1 text-xs font-mono"
-            />
-          </div>
-          {ffmpegInfo && (
-            <div className="p-2.5 rounded-lg bg-slate-100 dark:bg-slate-950 space-y-1 font-mono text-[11px]">
-              <div className="flex items-center gap-1.5">
-                <CheckCircle2
-                  className={`w-3.5 h-3.5 ${ffmpegInfo.ffmpeg_found ? 'text-emerald-500' : 'text-rose-500'}`}
-                />
-                FFmpeg: {ffmpegInfo.ffmpeg_found ? ffmpegInfo.ffmpeg_path : '未检测到'}
+            {/* Sensitive Word Rules */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="font-semibold">敏感词替换规则</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updatePub({ sensitive_words: [...sensitiveWords, { find: '', replace: '' }] })
+                  }
+                  className="btn-ghost btn-compact"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加规则
+                </button>
               </div>
-              <div>
-                编码加速模式：
-                <span className={ffmpegInfo.nvenc_available ? 'text-emerald-400 font-semibold' : 'text-sky-400'}>
-                  {ffmpegInfo.nvenc_available ? 'NVIDIA NVENC 硬件加速 (h264_nvenc)' : 'CPU 软件编码 (libx264 自动回退)'}
+              {sensitiveWords.map((rule, idx) => (
+                <div key={idx} className="flex items-center gap-2">
+                  <input
+                    value={rule.find || ''}
+                    onChange={(e) => {
+                      const next = [...sensitiveWords];
+                      next[idx] = { ...next[idx], find: e.target.value };
+                      updatePub({ sensitive_words: next });
+                    }}
+                    placeholder="原词"
+                    className="input-field min-h-[30px] text-[12px]"
+                  />
+                  <input
+                    value={rule.replace || ''}
+                    onChange={(e) => {
+                      const next = [...sensitiveWords];
+                      next[idx] = { ...next[idx], replace: e.target.value };
+                      updatePub({ sensitive_words: next });
+                    }}
+                    placeholder="替换为（留空删除）"
+                    className="input-field min-h-[30px] text-[12px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updatePub({
+                        sensitive_words: sensitiveWords.filter((_, i) => i !== idx),
+                      })
+                    }
+                    className="icon-btn danger"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* LLM Rewrite Toggle (Default OFF) */}
+            <div className="pt-3 border-t border-[var(--line)] space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--muted)]" />
+                  启用 LLM 改写
+                  <InfoTip content="默认关闭。开启后将调用 OpenAI 兼容接口自动改写 Shorts 标题与描述" />
                 </span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={Boolean(llm.enabled)}
+                  onChange={(e) => updateLlm({ enabled: e.target.checked })}
+                />
+              </div>
+
+              {llm.enabled && (
+                <div className="space-y-2.5 p-3 rounded-[8px] bg-[var(--soft)] border border-[var(--line)]">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <input
+                      value={llm.base_url || ''}
+                      onChange={(e) => updateLlm({ base_url: e.target.value })}
+                      placeholder="API Base URL"
+                      className="input-field t2y-mono text-[12px]"
+                    />
+                    <input
+                      value={llm.model || ''}
+                      onChange={(e) => updateLlm({ model: e.target.value })}
+                      placeholder="模型名称，如 gpt-4o-mini"
+                      className="input-field t2y-mono text-[12px]"
+                    />
+                  </div>
+                  <input
+                    type="password"
+                    value={llm.api_key || ''}
+                    onChange={(e) => updateLlm({ api_key: e.target.value })}
+                    placeholder="API Key"
+                    className="input-field t2y-mono text-[12px]"
+                  />
+                  <textarea
+                    rows={2}
+                    value={llm.prompt || ''}
+                    onChange={(e) => updateLlm({ prompt: e.target.value })}
+                    placeholder="改写提示词"
+                    className="input-field text-[12px]"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTestLlm}
+                      disabled={testingLlm}
+                      className="btn-secondary btn-compact"
+                    >
+                      {testingLlm ? '测试中…' : '测试 LLM 改写'}
+                    </button>
+                    {llmPreview && (
+                      <span className="text-[11.5px] text-[var(--green)] truncate">
+                        改写结果：{llmPreview.title}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Live Metadata Preview */}
+            <div className="p-3 rounded-[8px] bg-[var(--soft)] border border-[var(--line)] space-y-1 text-[12px]">
+              <div className="text-[11px] text-[var(--muted)]">标题规则实时预览</div>
+              <div className="font-semibold break-all">{preview.title}</div>
+              <div className="text-[11px] text-[var(--muted)] pt-1">描述预览</div>
+              <div className="text-[var(--muted)] whitespace-pre-wrap break-all">
+                {preview.desc}
               </div>
             </div>
-          )}
-          <div className="flex gap-2">
-            <button onClick={loadFfmpeg} className="btn-secondary text-xs">
-              重新检测 FFmpeg
-            </button>
-            <button onClick={handleCleanup} className="btn-secondary text-xs text-amber-500">
-              <Trash2 className="w-3.5 h-3.5" />
-              清理过期缓存
-            </button>
           </div>
+        </section>
+      </div>
+
+      {/* Sticky Save Bar */}
+      <div className="sticky bottom-3 z-10 flex items-center justify-between gap-3 px-4 py-2.5 rounded-[10px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-md">
+        <span className="text-[12.5px] text-[var(--muted)]">
+          {isDirty ? '有未保存的更改' : '当前设置已保存'}
+        </span>
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <button
+              type="button"
+              onClick={() => setForm(JSON.parse(JSON.stringify(settings)))}
+              className="btn-ghost"
+            >
+              撤销更改
+            </button>
+          )}
+          <button type="button" onClick={handleSave} disabled={saving} className="btn-primary">
+            <Save className="w-4 h-4" />
+            {saving ? '保存中…' : '保存设置'}
+          </button>
         </div>
       </div>
     </div>

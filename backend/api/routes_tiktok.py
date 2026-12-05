@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from backend.api.state import AppContext, get_ctx
+from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
 from backend.db.models import (
     EnqueueVideosRequest,
     FetchHistoryRequest,
@@ -15,13 +19,22 @@ from backend.db.models import (
     SecUidBindRequest,
     VideoBatchUpdateRequest,
 )
+from backend.services.dedup_engine import normalize_dedup_options, run_dedup
 from backend.services.tiktok_service import (
     TikTokServiceError,
     batch_fetch_sec_uids,
+    download_watermark_free_video,
     fetch_creator_videos,
+    harvest_tiktok_guest_session,
+    open_bitbrowser_cdp_session,
 )
+from backend.services.youtube_uploader import prepare_publish_metadata
 
 router = APIRouter(prefix="/api/tiktok", tags=["tiktok"])
+
+
+class DryRunRequest(BaseModel):
+    force_dedup: bool | None = None
 
 
 @router.post("/secuid/batch")
@@ -31,16 +44,24 @@ async def resolve_sec_uids(
     settings = ctx.db.get_settings()
     proxy_url = payload.proxy_url if payload.proxy_url is not None else settings.get("proxy_url", "")
     cookie = payload.cookie if payload.cookie is not None else settings.get("tiktok_cookie", "")
+    candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+
     ctx.log_bus.info(
         f"开始批量获取 TikTok secUid，共 {len(payload.inputs)} 条，并发 {payload.concurrency}",
         module="secuid",
     )
-    results = await batch_fetch_sec_uids(
-        payload.inputs,
-        proxy_url=proxy_url or "",
-        cookie=cookie or "",
-        concurrency=payload.concurrency,
-    )
+    async with open_bitbrowser_cdp_session(
+        ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+    ) as cdp_ws:
+        if cdp_ws:
+            ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
+        results = await batch_fetch_sec_uids(
+            payload.inputs,
+            proxy_url=proxy_url or "",
+            cookie=cookie or "",
+            cdp_ws_endpoint=cdp_ws,
+            concurrency=payload.concurrency,
+        )
     ok_cnt = sum(1 for r in results if r["status"] == "success")
     ctx.log_bus.success(
         f"secUid 批量获取完成：成功 {ok_cnt} / 总计 {len(results)}",
@@ -92,6 +113,8 @@ async def fetch_history_videos(
             raise HTTPException(status_code=404, detail="未找到对应窗口")
         for c in profile.get("creators") or []:
             targets.append({**c, "browser_id": profile["browser_id"], "profile_name": profile["name"]})
+        if not targets:
+            raise HTTPException(status_code=400, detail="该窗口尚未绑定任何 TikTok 博主，请先在「TikTok获取助手」解析并绑定")
     elif payload.sec_uid or payload.username:
         targets.append(
             {
@@ -103,47 +126,58 @@ async def fetch_history_videos(
             }
         )
     else:
-        raise HTTPException(status_code=400, detail="请指定博主或浏览器窗口")
+        targets = ctx.db.list_creators(enabled_only=True)
+        if not targets:
+            raise HTTPException(status_code=400, detail="暂无已绑定的 TikTok 博主，请先在「TikTok获取助手」解析并绑定博主")
 
     total_inserted = 0
     total_updated = 0
     errors: list[str] = []
 
-    for creator in targets:
-        try:
-            videos = await asyncio.to_thread(
-                fetch_creator_videos,
-                username=creator.get("username", ""),
-                sec_uid=creator.get("sec_uid", ""),
-                count=payload.count,
-                proxy_url=settings.get("proxy_url", ""),
-                cookie=settings.get("tiktok_cookie", ""),
-                max_duration=float(settings.get("shorts_max_duration", 180)),
-                vertical_only=bool(settings.get("shorts_vertical_only", False)),
-            )
-            stats = ctx.db.upsert_videos(
-                videos,
-                default_target_browser_id=creator.get("browser_id", ""),
-                creator_id=creator.get("id"),
-                source_mode="backlog",
-                default_selection_status="unselected",
-            )
-            total_inserted += stats["inserted"]
-            total_updated += stats["updated"]
-            ctx.log_bus.success(
-                f"拉取历史视频完成 @{creator.get('username') or creator.get('sec_uid', '')[:12]}：新增 {stats['inserted']} 条，更新 {stats['updated']} 条",
-                browser_id=creator.get("browser_id", ""),
-                profile_name=creator.get("profile_name", ""),
-                module="backlog",
-            )
-        except TikTokServiceError as exc:
-            errors.append(str(exc))
-            ctx.log_bus.error(
-                f"拉取历史视频失败: {exc}",
-                browser_id=creator.get("browser_id", ""),
-                profile_name=creator.get("profile_name", ""),
-                module="backlog",
-            )
+    cookie = settings.get("tiktok_cookie", "") or ""
+    candidate_ids = [
+        t["browser_id"] for t in targets if t.get("browser_id")
+    ] or [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+
+    async with open_bitbrowser_cdp_session(
+        ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+    ) as cdp_ws:
+        for creator in targets:
+            try:
+                videos = await asyncio.to_thread(
+                    fetch_creator_videos,
+                    username=creator.get("username", ""),
+                    sec_uid=creator.get("sec_uid", ""),
+                    count=payload.count,
+                    proxy_url=settings.get("proxy_url", ""),
+                    cookie=cookie,
+                    max_duration=float(settings.get("shorts_max_duration", 180)),
+                    vertical_only=bool(settings.get("shorts_vertical_only", False)),
+                    cdp_ws_endpoint=cdp_ws,
+                )
+                stats = ctx.db.upsert_videos(
+                    videos,
+                    default_target_browser_id=creator.get("browser_id", ""),
+                    creator_id=creator.get("id"),
+                    source_mode="backlog",
+                    default_selection_status="unselected",
+                )
+                total_inserted += stats["inserted"]
+                total_updated += stats["updated"]
+                ctx.log_bus.success(
+                    f"拉取历史视频完成 @{creator.get('username') or creator.get('sec_uid', '')[:12]}：新增 {stats['inserted']} 条，更新 {stats['updated']} 条",
+                    browser_id=creator.get("browser_id", ""),
+                    profile_name=creator.get("profile_name", ""),
+                    module="backlog",
+                )
+            except TikTokServiceError as exc:
+                errors.append(str(exc))
+                ctx.log_bus.error(
+                    f"拉取历史视频失败: {exc}",
+                    browser_id=creator.get("browser_id", ""),
+                    profile_name=creator.get("profile_name", ""),
+                    module="backlog",
+                )
 
     if errors and total_inserted == 0 and total_updated == 0:
         raise HTTPException(status_code=502, detail=" ; ".join(errors))
@@ -239,6 +273,7 @@ def enqueue_selected_videos_now(
             )
             if t:
                 created += 1
+                ctx.log_bus.broadcast_event("task_progress", t)
             else:
                 skipped += 1
         else:
@@ -246,3 +281,155 @@ def enqueue_selected_videos_now(
 
     ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
     return {"created": created, "skipped": skipped}
+
+
+@router.post("/videos/{video_id}/dry-run")
+async def dry_run_video_preview(
+    video_id: int,
+    payload: DryRunRequest | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """Download + optional dedup + title/description metadata preview WITHOUT uploading to YouTube."""
+    video = ctx.db.get_video_for_task(video_id=video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="视频记录不存在")
+
+    settings = ctx.db.get_settings()
+    profile = (
+        ctx.db.get_profile_by_browser_id(video["target_browser_id"])
+        if video.get("target_browser_id")
+        else None
+    )
+    proxy_url = str(settings.get("proxy_url") or "")
+    cookie = str(settings.get("tiktok_cookie") or "")
+    custom_ffmpeg = str(settings.get("ffmpeg_path") or "")
+
+    ctx.log_bus.info(
+        f"[试跑演练] 开始下载并预览视频 [{video['tiktok_video_id']}]（绝不上传到 YouTube）",
+        browser_id=video.get("target_browser_id") or "",
+        profile_name=profile["name"] if profile else "",
+        module="dry_run",
+    )
+
+    try:
+        candidate_ids = (
+            [video["target_browser_id"]]
+            if video.get("target_browser_id")
+            else [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+        )
+        dl_kwargs: dict[str, Any] = {
+            "proxy_url": proxy_url,
+            "cookie": cookie,
+            "custom_ffmpeg_path": custom_ffmpeg,
+        }
+        if ctx.scheduler._download_fn is download_watermark_free_video:
+            async with open_bitbrowser_cdp_session(
+                ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+            ) as cdp_ws:
+                if cdp_ws:
+                    dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                dl_res = await asyncio.to_thread(
+                    ctx.scheduler._download_fn,
+                    video["video_url"],
+                    video["tiktok_video_id"],
+                    ctx.data_dirs["downloads"],
+                    **dl_kwargs,
+                )
+        else:
+            dl_res = await asyncio.to_thread(
+                ctx.scheduler._download_fn,
+                video["video_url"],
+                video["tiktok_video_id"],
+                ctx.data_dirs["downloads"],
+                **dl_kwargs,
+            )
+        source_path = Path(dl_res["file_path"])
+
+        dedup_enabled = bool(settings.get("dedup_enabled", False))
+        if profile and profile.get("dedup_enabled") is not None:
+            dedup_enabled = bool(profile["dedup_enabled"])
+        if payload and payload.force_dedup is not None:
+            dedup_enabled = bool(payload.force_dedup)
+
+        final_path = source_path
+        applied_stages: list[str] = []
+        encoder = "original"
+        out_meta: dict[str, Any] = dl_res.get("meta") or {}
+
+        if dedup_enabled:
+            raw_dedup_opts = deep_merge(
+                settings.get("dedup_options") or {},
+                (profile.get("dedup_options") or {}) if profile else {},
+            )
+            dedup_opts = normalize_dedup_options(raw_dedup_opts)
+            out_file = ctx.data_dirs["processed"] / f"dryrun_v{video_id}_{source_path.stem}.mp4"
+            dedup_res = await asyncio.to_thread(
+                ctx.scheduler._dedup_fn,
+                source_path,
+                out_file,
+                dedup_opts,
+                assets_dir=ctx.data_dirs["assets"],
+                custom_ffmpeg_path=custom_ffmpeg,
+            )
+            final_path = Path(dedup_res["output_path"])
+            applied_stages = list(dedup_res.get("applied_stages") or [])
+            encoder = str(dedup_res.get("encoder") or "libx264")
+            out_meta = dedup_res.get("output_meta") or out_meta
+
+        pub_opts = deep_merge(
+            DEFAULT_PUBLISH_OPTIONS,
+            deep_merge(
+                settings.get("publish_options") or {},
+                (profile.get("publish_options") or {}) if profile else {},
+            ),
+        )
+        final_title, final_desc = await prepare_publish_metadata(
+            raw_title=video.get("title") or "",
+            raw_description=video.get("description") or video.get("title") or "",
+            author=video.get("author_username") or "",
+            publish_options=pub_opts,
+            llm_config=settings.get("llm"),
+            proxy_url=proxy_url,
+        )
+    except Exception as exc:
+        ctx.log_bus.error(f"[试跑演练] 失败: {exc}", module="dry_run")
+        raise HTTPException(status_code=502, detail=f"试跑演练失败: {exc}") from exc
+
+    file_size_mb = round(final_path.stat().st_size / (1024 * 1024), 2) if final_path.is_file() else 0.0
+    bucket = "processed" if final_path.parent.resolve() == ctx.data_dirs["processed"].resolve() else "downloads"
+    preview_url = f"/api/tiktok/dry-run/file/{bucket}/{final_path.name}"
+
+    ctx.log_bus.success(
+        f"[试跑演练完成] 标题: {final_title[:40]} | 去重: {'是' if dedup_enabled else '原片'} ({encoder})",
+        module="dry_run",
+    )
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "final_title": final_title,
+        "final_description": final_desc,
+        "visibility": pub_opts.get("visibility", "public"),
+        "not_made_for_kids": bool(pub_opts.get("not_made_for_kids", True)),
+        "dedup_used": dedup_enabled,
+        "applied_stages": applied_stages,
+        "encoder": encoder,
+        "file_path": str(final_path),
+        "file_size_mb": file_size_mb,
+        "duration": round(float(out_meta.get("duration") or video.get("duration") or 0), 2),
+        "width": int(out_meta.get("width") or video.get("width") or 0),
+        "height": int(out_meta.get("height") or video.get("height") or 0),
+        "preview_url": preview_url,
+    }
+
+
+@router.get("/dry-run/file/{bucket}/{filename}")
+def serve_dry_run_video(
+    bucket: str, filename: str, ctx: AppContext = Depends(get_ctx)
+) -> FileResponse:
+    if bucket not in ("downloads", "processed"):
+        raise HTTPException(status_code=400, detail="非法目录")
+    base_dir = ctx.data_dirs[bucket].resolve()
+    target = (base_dir / Path(filename).name).resolve()
+    if not target.is_relative_to(base_dir) or not target.is_file():
+        raise HTTPException(status_code=404, detail="预览视频文件不存在")
+    return FileResponse(str(target), media_type="video/mp4")

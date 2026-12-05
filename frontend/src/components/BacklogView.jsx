@@ -1,10 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
-  CheckSquare,
-  Clock,
+  ChevronLeft,
+  ChevronRight,
   DownloadCloud,
-  Eye,
-  Heart,
+  FlaskConical,
   LayoutGrid,
   List,
   Play,
@@ -12,15 +11,16 @@ import {
   Search,
   Send,
   SkipForward,
-  Square,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
+import { Tooltip } from './Tooltip';
 
-const STATUS_MAP = {
-  unselected: { label: '未勾选', cls: 'bg-slate-500/15 text-slate-400 border-slate-500/30' },
-  queued: { label: '待发队列', cls: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30' },
-  published: { label: '已发布', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30' },
-  skipped: { label: '已跳过', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30' },
+const STATUS_META = {
+  unselected: { label: '未调度', cls: '' },
+  queued: { label: '待发队列', cls: 'chip-blue' },
+  published: { label: '已发布', cls: 'chip-green' },
+  skipped: { label: '已跳过', cls: 'chip-amber' },
 };
 
 function fmtDuration(sec) {
@@ -38,31 +38,34 @@ function fmtNum(n) {
 }
 
 function fmtDate(ts) {
-  if (!ts) return '-';
+  if (!ts) return '—';
   return new Date(ts * 1000).toISOString().slice(0, 10);
 }
 
-export default function BacklogView({ profiles, initialBrowserId = '', notify }) {
+const PAGE_SIZE = 60;
+
+export default function BacklogView({ isActive = true, profiles, initialBrowserId = '', onNavigate, notify }) {
   const [creators, setCreators] = useState([]);
   const [videos, setVideos] = useState([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
 
-  // Filters
   const [creatorId, setCreatorId] = useState('');
   const [targetBrowserId, setTargetBrowserId] = useState(initialBrowserId);
   const [statusFilter, setStatusFilter] = useState('all');
   const [keyword, setKeyword] = useState('');
+  const [minDuration, setMinDuration] = useState('');
   const [maxDuration, setMaxDuration] = useState('');
   const [minPlays, setMinPlays] = useState('');
   const [sortBy, setSortBy] = useState('newest_first');
   const [fetchCount, setFetchCount] = useState(50);
-  const [viewMode, setViewMode] = useState('grid'); // grid | list
+  const [viewMode, setViewMode] = useState('grid');
 
-  // Selection & batch target
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [batchTarget, setBatchTarget] = useState('');
+  const [dryRunState, setDryRunState] = useState(null);
 
   useEffect(() => {
     if (initialBrowserId) setTargetBrowserId(initialBrowserId);
@@ -77,18 +80,21 @@ export default function BacklogView({ profiles, initialBrowserId = '', notify })
     }
   };
 
-  const loadVideos = async () => {
+  const loadVideos = async (targetPage = page) => {
     setLoading(true);
     try {
+      const safePage = Math.max(1, targetPage);
       const res = await api.listVideos({
         creator_id: creatorId || undefined,
         target_browser_id: targetBrowserId || undefined,
         selection_status: statusFilter,
         keyword,
+        min_duration: minDuration || undefined,
         max_duration: maxDuration || undefined,
         min_plays: minPlays || undefined,
         sort_by: sortBy,
-        limit: 300,
+        limit: PAGE_SIZE,
+        offset: (safePage - 1) * PAGE_SIZE,
       });
       setVideos(res.items || []);
       setTotal(res.total || 0);
@@ -101,16 +107,32 @@ export default function BacklogView({ profiles, initialBrowserId = '', notify })
   };
 
   useEffect(() => {
+    if (isActive) {
+      loadCreators();
+      loadVideos(page);
+    }
+  }, [isActive]);
+
+  useEffect(() => {
     loadCreators();
   }, [profiles]);
 
   useEffect(() => {
-    loadVideos();
+    setPage(1);
+    loadVideos(1);
   }, [creatorId, targetBrowserId, statusFilter, sortBy]);
 
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const goToPage = (nextPage) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    setPage(clamped);
+    loadVideos(clamped);
+  };
+
   const handleFetchHistory = async () => {
-    if (!creatorId && !targetBrowserId) {
-      notify('请先选择一个 TikTok 博主或指纹浏览器窗口再拉取历史视频', 'warn');
+    if (!creatorId && !targetBrowserId && creators.length === 0) {
+      notify('暂无已绑定的 TikTok 博主，请先前往「TikTok获取助手」解析并绑定', 'warn');
+      if (onNavigate) onNavigate('secuid');
       return;
     }
     setFetching(true);
@@ -118,17 +140,29 @@ export default function BacklogView({ profiles, initialBrowserId = '', notify })
       const payload = { count: Number(fetchCount) };
       if (creatorId) {
         payload.creator_id = Number(creatorId);
-      } else {
+      } else if (targetBrowserId) {
         const prof = profiles.find((p) => p.browser_id === targetBrowserId);
         if (prof) payload.profile_id = prof.id;
       }
       const res = await api.fetchHistory(payload);
-      notify(`历史视频拉取完成：新增 ${res.inserted} 条，更新 ${res.updated} 条`, 'success');
-      await loadVideos();
+      notify(`拉取完成：新增 ${res.inserted} 条，更新 ${res.updated} 条`, 'success');
+      await loadVideos(1);
     } catch (err) {
       notify(err.message, 'error');
     } finally {
       setFetching(false);
+    }
+  };
+
+  const handleDryRun = async (video, forceDedup = null) => {
+    setDryRunState({ video, loading: true, result: null, error: '' });
+    try {
+      const res = await api.dryRunVideo(video.id, forceDedup);
+      setDryRunState({ video, loading: false, result: res, error: '' });
+      notify('试跑演练完成（未上传 YouTube）', 'success');
+    } catch (err) {
+      setDryRunState({ video, loading: false, result: null, error: err.message });
+      notify(err.message, 'error');
     }
   };
 
@@ -142,11 +176,8 @@ export default function BacklogView({ profiles, initialBrowserId = '', notify })
   };
 
   const selectAll = () => {
-    if (selectedIds.size === videos.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(videos.map((v) => v.id)));
-    }
+    if (selectedIds.size === videos.length) setSelectedIds(new Set());
+    else setSelectedIds(new Set(videos.map((v) => v.id)));
   };
 
   const invertSelect = () => {
@@ -166,413 +197,536 @@ export default function BacklogView({ profiles, initialBrowserId = '', notify })
     try {
       const res = await api.batchUpdateVideos({ video_ids: ids, ...patch });
       notify(`已批量更新 ${res.updated} 条视频`, 'success');
-      await loadVideos();
+      await loadVideos(page);
     } catch (err) {
       notify(err.message, 'error');
     }
   };
 
-  const handleEnqueueImmediate = async () => {
+  const handleEnqueue = async (immediate) => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
       notify('请先勾选至少一条视频', 'warn');
       return;
     }
     try {
-      const res = await api.enqueueVideos({ video_ids: ids, immediate: true });
-      notify(`已立即加入实时发布队列 ${res.created} 条（跳过 ${res.skipped} 条）`, 'success');
-      await loadVideos();
+      const res = await api.enqueueVideos({ video_ids: ids, immediate });
+      notify(
+        immediate
+          ? `已将 ${res.created} 条视频加入立即发布队列`
+          : `已标记 ${ids.length} 条为待发，将按窗口配额自动匀速发布`,
+        'success'
+      );
+      await loadVideos(page);
     } catch (err) {
       notify(err.message, 'error');
     }
   };
 
-  const handleSingleUpdate = async (vid, patch) => {
-    try {
-      await api.batchUpdateVideos({ video_ids: [vid], ...patch });
-      setVideos((prev) =>
-        prev.map((item) => (item.id === vid ? { ...item, ...patch } : item))
-      );
-    } catch (err) {
-      notify(err.message, 'error');
-    }
-  };
+  const profileNameOf = (bid) =>
+    profiles.find((p) => p.browser_id === bid)?.name || bid || '未指定';
 
   return (
-    <div className="space-y-4">
-      {/* Top Fetch & Filter Bar */}
-      <div className="card p-4 space-y-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={creatorId}
-            onChange={(e) => setCreatorId(e.target.value)}
-            className="input-field w-52 text-xs"
-          >
-            <option value="">全部已绑定博主</option>
-            {creators.map((c) => (
-              <option key={c.id} value={c.id}>
-                @{c.username || c.sec_uid.slice(0, 12)} ({c.profile_name || c.browser_id})
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={targetBrowserId}
-            onChange={(e) => setTargetBrowserId(e.target.value)}
-            className="input-field w-48 text-xs"
-          >
-            <option value="">全部目标窗口</option>
-            {profiles.map((p) => (
-              <option key={p.browser_id} value={p.browser_id}>
-                {p.name || p.browser_id}
-              </option>
-            ))}
-          </select>
-
-          <select
-            value={fetchCount}
-            onChange={(e) => setFetchCount(Number(e.target.value))}
-            className="input-field w-32 text-xs"
-          >
-            <option value={50}>拉取 50 条</option>
-            <option value={100}>拉取 100 条</option>
-            <option value={200}>拉取 200 条</option>
-            <option value={500}>拉取 500 条</option>
-          </select>
-
-          <button onClick={handleFetchHistory} disabled={fetching} className="btn-primary text-xs">
-            <DownloadCloud className={`w-4 h-4 ${fetching ? 'animate-bounce' : ''}`} />
-            {fetching ? '正在拉取历史视频...' : '拉取 / 刷新历史视频'}
-          </button>
-
-          <div className="ml-auto flex items-center gap-1.5">
-            <button
-              onClick={() => setViewMode('grid')}
-              className={`p-2 rounded-lg border ${
-                viewMode === 'grid'
-                  ? 'border-indigo-500 bg-indigo-500/15 text-indigo-400'
-                  : 'border-slate-300 dark:border-slate-700 text-slate-400'
-              }`}
-              title="封面网格视图"
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setViewMode('list')}
-              className={`p-2 rounded-lg border ${
-                viewMode === 'list'
-                  ? 'border-indigo-500 bg-indigo-500/15 text-indigo-400'
-                  : 'border-slate-300 dark:border-slate-700 text-slate-400'
-              }`}
-              title="列表视图"
-            >
-              <List className="w-4 h-4" />
-            </button>
-          </div>
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[28px] font-bold tracking-tight leading-tight">历史存量视频库</h1>
+          <p className="text-[13px] text-[var(--muted)] mt-1 t2y-mono">{total} 条作品</p>
         </div>
-
-        {/* Search & Fine Filters */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-2.5 text-slate-400" />
-            <input
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && loadVideos()}
-              placeholder="搜索标题 / 作者 / 视频 ID..."
-              className="input-field pl-8 py-1.5 text-xs"
-            />
-          </div>
-
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="input-field w-32 py-1.5 text-xs"
-          >
-            <option value="all">全部状态</option>
-            <option value="unselected">未勾选</option>
-            <option value="queued">待发队列</option>
-            <option value="published">已发布</option>
-            <option value="skipped">已跳过</option>
-          </select>
-
+        <div className="flex items-center gap-2">
           <input
             type="number"
-            value={maxDuration}
-            onChange={(e) => setMaxDuration(e.target.value)}
-            placeholder="时长≤(秒)"
-            className="input-field w-28 py-1.5 text-xs"
+            min="10"
+            max="500"
+            value={fetchCount}
+            onChange={(e) => setFetchCount(e.target.value)}
+            className="input-field w-20 t2y-mono text-center"
+            aria-label="拉取条数"
           />
-
-          <input
-            type="number"
-            value={minPlays}
-            onChange={(e) => setMinPlays(e.target.value)}
-            placeholder="播放≥"
-            className="input-field w-28 py-1.5 text-xs"
-          />
-
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="input-field w-36 py-1.5 text-xs"
+          <button
+            type="button"
+            onClick={handleFetchHistory}
+            disabled={fetching}
+            className="btn-primary"
           >
-            <option value="newest_first">发布时间: 新→旧</option>
-            <option value="oldest_first">发布时间: 旧→新</option>
-            <option value="most_played">播放量: 高→低</option>
-            <option value="most_liked">点赞数: 高→低</option>
-            <option value="shortest_first">时长: 短→长</option>
-          </select>
-
-          <button onClick={loadVideos} className="btn-secondary py-1.5 text-xs">
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            筛选
+            <DownloadCloud className={`w-4 h-4 ${fetching ? 'animate-pulse' : ''}`} />
+            {fetching ? '正在拉取…' : '拉取历史视频'}
           </button>
         </div>
       </div>
 
-      {/* Batch Action Bar */}
-      <div className="card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2">
-          <button onClick={selectAll} className="btn-secondary py-1 px-2.5 text-xs">
-            {selectedIds.size === videos.length && videos.length > 0 ? (
-              <CheckSquare className="w-3.5 h-3.5 text-indigo-500" />
-            ) : (
-              <Square className="w-3.5 h-3.5" />
-            )}
-            全选 ({selectedIds.size}/{total})
-          </button>
-          <button onClick={invertSelect} className="btn-secondary py-1 px-2.5 text-xs">
-            反选
-          </button>
-          <span className="text-slate-400">已勾选 {selectedIds.size} 条</span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => handleBatchUpdate({ selection_status: 'queued' })}
-            disabled={selectedIds.size === 0}
-            className="btn-primary py-1 px-2.5 text-xs"
-          >
-            <Send className="w-3.5 h-3.5" />
-            设为「要发」(按日配额)
-          </button>
-          <button
-            onClick={handleEnqueueImmediate}
-            disabled={selectedIds.size === 0}
-            className="btn-success py-1 px-2.5 text-xs"
-          >
-            <Play className="w-3.5 h-3.5" />
-            立即入队发布
-          </button>
-          <button
-            onClick={() => handleBatchUpdate({ selection_status: 'skipped' })}
-            disabled={selectedIds.size === 0}
-            className="btn-secondary py-1 px-2.5 text-xs text-amber-500"
-          >
-            <SkipForward className="w-3.5 h-3.5" />
-            批量「跳过不发」
-          </button>
-
-          <div className="flex items-center gap-1 pl-2 border-l border-slate-200 dark:border-slate-700">
+      {/* Filters Panel: Clean 2 rows × 4 columns */}
+      <section className="panel panel-body space-y-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">博主</label>
             <select
-              value={batchTarget}
-              onChange={(e) => setBatchTarget(e.target.value)}
-              className="input-field py-1 text-xs w-40"
+              value={creatorId}
+              onChange={(e) => setCreatorId(e.target.value)}
+              className="input-field"
             >
-              <option value="">批量改目标账号...</option>
+              <option value="">全部博主</option>
+              {creators.map((c) => (
+                <option key={c.id} value={c.id}>
+                  @{c.username || c.sec_uid?.slice(0, 10)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">窗口</label>
+            <select
+              value={targetBrowserId}
+              onChange={(e) => setTargetBrowserId(e.target.value)}
+              className="input-field"
+            >
+              <option value="">全部窗口</option>
               {profiles.map((p) => (
                 <option key={p.browser_id} value={p.browser_id}>
                   {p.name || p.browser_id}
                 </option>
               ))}
             </select>
-            <button
-              onClick={() => batchTarget && handleBatchUpdate({ target_browser_id: batchTarget })}
-              disabled={!batchTarget || selectedIds.size === 0}
-              className="btn-secondary py-1 px-2.5 text-xs"
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">状态</label>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="input-field"
             >
-              应用
+              <option value="all">全部状态</option>
+              <option value="unselected">未调度</option>
+              <option value="queued">待发队列</option>
+              <option value="published">已发布</option>
+              <option value="skipped">已跳过</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">排序</label>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className="input-field"
+            >
+              <option value="newest_first">最新优先</option>
+              <option value="oldest_first">最早优先</option>
+              <option value="most_played">播放最高</option>
+            </select>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">关键词</label>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && loadVideos(1)}
+                placeholder="搜索标题 / 博主"
+                className="input-field pl-8"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">最短时长（秒）</label>
+            <input
+              type="number"
+              min="0"
+              value={minDuration}
+              onChange={(e) => setMinDuration(e.target.value)}
+              placeholder="不限"
+              className="input-field t2y-mono"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">最长时长（秒）</label>
+            <input
+              type="number"
+              min="0"
+              value={maxDuration}
+              onChange={(e) => setMaxDuration(e.target.value)}
+              placeholder="不限"
+              className="input-field t2y-mono"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11.5px] font-medium text-[var(--muted)]">最低播放量</label>
+            <input
+              type="number"
+              min="0"
+              value={minPlays}
+              onChange={(e) => setMinPlays(e.target.value)}
+              placeholder="不限"
+              className="input-field t2y-mono"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--line)]">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => loadVideos(1)}
+              disabled={loading}
+              className="btn-secondary btn-compact"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              筛选
+            </button>
+            {(creatorId ||
+              targetBrowserId ||
+              statusFilter !== 'all' ||
+              keyword ||
+              minDuration ||
+              maxDuration ||
+              minPlays) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatorId('');
+                  setTargetBrowserId('');
+                  setStatusFilter('all');
+                  setKeyword('');
+                  setMinDuration('');
+                  setMaxDuration('');
+                  setMinPlays('');
+                  setSortBy('newest_first');
+                }}
+                className="btn-ghost btn-compact"
+              >
+                重置
+              </button>
+            )}
+          </div>
+
+          <div className="segment">
+            <button
+              type="button"
+              data-active={viewMode === 'grid'}
+              onClick={() => setViewMode('grid')}
+              className="segment-btn flex items-center gap-1"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              网格
+            </button>
+            <button
+              type="button"
+              data-active={viewMode === 'list'}
+              onClick={() => setViewMode('list')}
+              className="segment-btn flex items-center gap-1"
+            >
+              <List className="w-3.5 h-3.5" />
+              列表
             </button>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Videos Grid or List */}
+      {/* Video Grid / List */}
       {videos.length === 0 ? (
-        <div className="card p-12 text-center text-slate-400 text-sm">
-          暂无历史视频数据。请先选择已绑定的 TikTok 博主并点击「拉取 / 刷新历史视频」。
-        </div>
+        <section className="panel py-16 text-center text-[13px] text-[var(--muted)]">
+          暂无匹配视频，请选择博主或窗口后点击「拉取历史视频」
+        </section>
       ) : viewMode === 'grid' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {videos.map((v) => {
-            const checked = selectedIds.has(v.id);
-            const st = STATUS_MAP[v.selection_status] || STATUS_MAP.unselected;
+            const selected = selectedIds.has(v.id);
+            const st = STATUS_META[v.selection_status] || STATUS_META.unselected;
             return (
-              <div
+              <article
                 key={v.id}
-                className={`card overflow-hidden flex flex-col transition-all ${
-                  checked ? 'ring-2 ring-indigo-500' : ''
+                className={`panel overflow-hidden flex flex-col transition-all ${
+                  selected ? 'ring-2 ring-[var(--focus)] border-[var(--focus)]' : ''
                 }`}
               >
                 <div
                   onClick={() => toggleSelect(v.id)}
-                  className="relative aspect-[9/12] max-h-56 bg-slate-900 cursor-pointer overflow-hidden group"
+                  className="relative aspect-[9/16] bg-[#1e2220] overflow-hidden cursor-pointer select-none"
                 >
                   {v.cover_url ? (
                     <img
                       src={v.cover_url}
                       alt={v.title}
                       loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      className="w-full h-full object-cover"
                     />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-600 text-xs">
-                      无封面预览
+                    <div className="w-full h-full flex items-center justify-center text-[#8f9991] text-[12px]">
+                      暂无封面
                     </div>
                   )}
-                  <div className="absolute top-2 left-2">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => {}}
-                      className="h-4 w-4 accent-indigo-600 rounded"
-                    />
-                  </div>
-                  <span
-                    className={`absolute top-2 right-2 px-2 py-0.5 rounded-full text-[11px] border backdrop-blur-sm ${st.cls}`}
-                  >
-                    {st.label}
-                  </span>
-                  <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-[11px] text-white bg-black/60 backdrop-blur-sm px-2 py-1 rounded">
-                    <span className="flex items-center gap-1">
-                      <Clock className="w-3 h-3" /> {fmtDuration(v.duration)}
+                  <input
+                    type="checkbox"
+                    checked={selected}
+                    onChange={() => {}}
+                    className="absolute top-2.5 right-2.5 w-4 h-4 accent-[var(--primary)] cursor-pointer"
+                    aria-label={`选择 ${v.title}`}
+                  />
+                  <div className="absolute bottom-2 left-2 flex items-center gap-1">
+                    <span className="px-1.5 py-0.5 rounded bg-black/75 text-white t2y-mono text-[10.5px]">
+                      {fmtDuration(v.duration)}
                     </span>
-                    <span className="flex items-center gap-2">
-                      <span className="flex items-center gap-0.5">
-                        <Eye className="w-3 h-3" /> {fmtNum(v.play_count)}
-                      </span>
-                      <span className="flex items-center gap-0.5">
-                        <Heart className="w-3 h-3" /> {fmtNum(v.digg_count)}
-                      </span>
+                    <span className="px-1.5 py-0.5 rounded bg-black/75 text-white t2y-mono text-[10.5px]">
+                      {fmtNum(v.play_count)}
                     </span>
                   </div>
                 </div>
 
-                <div className="p-3 flex-1 flex flex-col justify-between gap-2 text-xs">
-                  <div>
-                    <div className="font-medium line-clamp-2 text-slate-900 dark:text-slate-100" title={v.title}>
+                <div className="p-2.5 flex-1 flex flex-col justify-between gap-2">
+                  <div className="space-y-1.5">
+                    <h3 className="text-[12.5px] font-semibold leading-snug line-clamp-2">
                       {v.title || v.tiktok_video_id}
+                    </h3>
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-[var(--muted)]">
+                      <span className="truncate">@{v.author_username || '—'}</span>
+                      <span className={`chip ${st.cls}`}>{st.label}</span>
                     </div>
-                    <div className="text-[11px] text-slate-400 mt-1 flex items-center justify-between">
-                      <span>@{v.author_username || '-'}</span>
-                      <span>{fmtDate(v.create_time)}</span>
+                    <div className="text-[10.5px] text-[var(--subtle)] truncate">
+                      {profileNameOf(v.target_browser_id)} · {fmtDate(v.create_time)}
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
-                    <select
-                      value={v.target_browser_id}
-                      onChange={(e) => handleSingleUpdate(v.id, { target_browser_id: e.target.value })}
-                      className="input-field py-1 text-[11px]"
-                      title="指定目标发布账号"
+                  <Tooltip content="本地下载并按当前去重配置试跑预览成片，绝不上传 YouTube">
+                    <button
+                      type="button"
+                      onClick={() => handleDryRun(v)}
+                      className="btn-secondary btn-compact w-full"
                     >
-                      <option value="">选择目标发布账号...</option>
-                      {profiles.map((p) => (
-                        <option key={p.browser_id} value={p.browser_id}>
-                          目标: {p.name || p.browser_id}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex gap-1.5">
-                      <button
-                        onClick={() => handleSingleUpdate(v.id, { selection_status: 'queued' })}
-                        disabled={v.selection_status === 'published'}
-                        className="flex-1 py-1 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-400 font-medium disabled:opacity-40"
-                      >
-                        要发
-                      </button>
-                      <button
-                        onClick={() => handleSingleUpdate(v.id, { selection_status: 'skipped' })}
-                        disabled={v.selection_status === 'published'}
-                        className="flex-1 py-1 rounded bg-slate-500/15 hover:bg-slate-500/25 text-slate-400 font-medium disabled:opacity-40"
-                      >
-                        不发
-                      </button>
-                    </div>
-                  </div>
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      试跑演练
+                    </button>
+                  </Tooltip>
                 </div>
-              </div>
+              </article>
             );
           })}
         </div>
       ) : (
-        <div className="card overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 uppercase">
-              <tr>
-                <th className="px-3 py-2.5 w-10">选</th>
-                <th className="px-3 py-2.5">封面 / 标题</th>
-                <th className="px-3 py-2.5">时长</th>
-                <th className="px-3 py-2.5">发布日期</th>
-                <th className="px-3 py-2.5">播放 / 点赞</th>
-                <th className="px-3 py-2.5">状态</th>
-                <th className="px-3 py-2.5">目标指纹浏览器账号</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-              {videos.map((v) => {
-                const st = STATUS_MAP[v.selection_status] || STATUS_MAP.unselected;
-                return (
-                  <tr key={v.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-3 py-2.5">
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.has(v.id)}
-                        onChange={() => toggleSelect(v.id)}
-                        className="accent-indigo-600"
-                      />
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <div className="flex items-center gap-2.5 max-w-md">
-                        {v.cover_url ? (
-                          <img src={v.cover_url} alt="" className="w-10 h-14 rounded object-cover shrink-0" />
-                        ) : (
-                          <div className="w-10 h-14 rounded bg-slate-800 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <div className="font-medium truncate">{v.title}</div>
-                          <div className="text-[11px] text-slate-400">@{v.author_username}</div>
+        <section className="panel overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="t2y-table">
+              <thead>
+                <tr>
+                  <th className="w-10">
+                    <input
+                      type="checkbox"
+                      checked={videos.length > 0 && selectedIds.size === videos.length}
+                      onChange={selectAll}
+                    />
+                  </th>
+                  <th>视频标题</th>
+                  <th>博主</th>
+                  <th>目标窗口</th>
+                  <th>状态</th>
+                  <th>时长 / 播放</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {videos.map((v) => {
+                  const st = STATUS_META[v.selection_status] || STATUS_META.unselected;
+                  return (
+                    <tr key={v.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(v.id)}
+                          onChange={() => toggleSelect(v.id)}
+                        />
+                      </td>
+                      <td className="max-w-xs">
+                        <div className="font-medium truncate">{v.title || v.tiktok_video_id}</div>
+                        <div className="t2y-mono text-[11px] text-[var(--muted)]">
+                          {fmtDate(v.create_time)}
+                        </div>
+                      </td>
+                      <td className="text-[var(--muted)]">@{v.author_username || '—'}</td>
+                      <td className="text-[12px]">{profileNameOf(v.target_browser_id)}</td>
+                      <td>
+                        <span className={`chip ${st.cls}`}>{st.label}</span>
+                      </td>
+                      <td className="t2y-mono text-[12px]">
+                        {fmtDuration(v.duration)} · {fmtNum(v.play_count)}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => handleDryRun(v)}
+                          className="btn-secondary btn-compact"
+                        >
+                          <FlaskConical className="w-3.5 h-3.5" />
+                          试跑
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* Pagination */}
+      {totalPages > 1 && (
+        <div className="flex items-center justify-center gap-2 text-[12px]">
+          <button
+            type="button"
+            disabled={page <= 1}
+            onClick={() => goToPage(page - 1)}
+            className="btn-secondary btn-compact"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            上一页
+          </button>
+          <span className="t2y-mono text-[var(--muted)] px-2">
+            {page} / {totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={page >= totalPages}
+            onClick={() => goToPage(page + 1)}
+            className="btn-secondary btn-compact"
+          >
+            下一页
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Sticky Floating Bulk Action Capsule */}
+      {selectedIds.size > 0 && (
+        <div className="sticky bottom-3 z-20 flex justify-center">
+          <div className="t2y-enter flex flex-wrap items-center gap-2 px-3 py-2 rounded-[14px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-lg">
+            <strong className="t2y-mono text-[12px] px-1.5">已选 {selectedIds.size} 条</strong>
+            <button type="button" onClick={selectAll} className="btn-ghost btn-compact">
+              全选
+            </button>
+            <button type="button" onClick={invertSelect} className="btn-ghost btn-compact">
+              反选
+            </button>
+            <button
+              type="button"
+              onClick={() => handleBatchUpdate({ selection_status: 'skipped' })}
+              className="btn-ghost btn-compact"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+              跳过
+            </button>
+
+            <div className="flex items-center gap-1 border-l border-[var(--line)] pl-2">
+              <select
+                value={batchTarget}
+                onChange={(e) => setBatchTarget(e.target.value)}
+                className="input-field min-h-[28px] py-0.5 w-36 text-[12px]"
+              >
+                <option value="">改目标窗口…</option>
+                {profiles.map((p) => (
+                  <option key={p.browser_id} value={p.browser_id}>
+                    {p.name || p.browser_id}
+                  </option>
+                ))}
+              </select>
+              {batchTarget && (
+                <button
+                  type="button"
+                  onClick={() => handleBatchUpdate({ target_browser_id: batchTarget })}
+                  className="btn-secondary btn-compact"
+                >
+                  应用
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handleEnqueue(false)}
+              className="btn-secondary btn-compact"
+            >
+              <Play className="w-3.5 h-3.5" />
+              加入待发
+            </button>
+            <button
+              type="button"
+              onClick={() => handleEnqueue(true)}
+              className="btn-primary btn-compact"
+            >
+              <Send className="w-3.5 h-3.5" />
+              立即发布
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Dry-Run Preview Modal */}
+      {dryRunState && (
+        <div className="t2y-backdrop" onClick={() => setDryRunState(null)}>
+          <div
+            className="t2y-modal w-full max-w-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[var(--line)] flex items-center justify-between">
+              <h3 className="text-[14px] font-semibold">
+                试跑演练（Dry-Run）· 仅本地预览不上传
+              </h3>
+              <button type="button" onClick={() => setDryRunState(null)} className="icon-btn">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 max-h-[80vh] overflow-y-auto text-[13px]">
+              {dryRunState.loading ? (
+                <div className="py-12 text-center text-[var(--muted)]">
+                  正在下载原视频并执行本地演练，请稍候…
+                </div>
+              ) : dryRunState.error ? (
+                <div className="p-3 rounded-[8px] bg-[var(--red-bg)] text-[var(--red)]">
+                  {dryRunState.error}
+                </div>
+              ) : (
+                dryRunState.result && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <video
+                      src={dryRunState.result.preview_url}
+                      controls
+                      className="w-full rounded-[8px] bg-black aspect-[9/16] max-h-[420px]"
+                    />
+                    <div className="space-y-3">
+                      <div className="p-3 rounded-[8px] bg-[var(--soft)] border border-[var(--line)] space-y-1.5">
+                        <div className="text-[11px] text-[var(--muted)]">最终发布标题</div>
+                        <div className="font-semibold">{dryRunState.result.final_title}</div>
+                        <div className="text-[11px] text-[var(--muted)] pt-2">最终描述</div>
+                        <div className="text-[12px] whitespace-pre-wrap text-[var(--muted)]">
+                          {dryRunState.result.final_description}
                         </div>
                       </div>
-                    </td>
-                    <td className="px-3 py-2.5 font-mono">{fmtDuration(v.duration)}</td>
-                    <td className="px-3 py-2.5 font-mono">{fmtDate(v.create_time)}</td>
-                    <td className="px-3 py-2.5 font-mono">
-                      {fmtNum(v.play_count)} / {fmtNum(v.digg_count)}
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <span className={`px-2 py-0.5 rounded-full border text-[11px] ${st.cls}`}>{st.label}</span>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <select
-                        value={v.target_browser_id}
-                        onChange={(e) => handleSingleUpdate(v.id, { target_browser_id: e.target.value })}
-                        className="input-field py-1 text-xs w-44"
+                      <div className="text-[12px] space-y-1 text-[var(--muted)] t2y-mono">
+                        <div>去重状态：{dryRunState.result.dedup_used ? '已执行去重' : '直发原片'}</div>
+                        <div>编码器：{dryRunState.result.encoder || '原片直出'}</div>
+                        {dryRunState.result.applied_stages?.length > 0 && (
+                          <div>阶段：{dryRunState.result.applied_stages.join(' → ')}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDryRun(dryRunState.video, !dryRunState.result.dedup_used)}
+                        className="btn-secondary btn-compact"
                       >
-                        <option value="">选择目标账号...</option>
-                        {profiles.map((p) => (
-                          <option key={p.browser_id} value={p.browser_id}>
-                            {p.name || p.browser_id}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        切换为{dryRunState.result.dedup_used ? '原片直出' : '强制去重'}再演练
+                      </button>
+                    </div>
+                  </div>
+                )
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -53,10 +53,18 @@ class BrowserAdapter(ABC):
 
     @abstractmethod
     async def open_profile(
-        self, browser_id: str, args: list[str] | None = None
+        self,
+        browser_id: str,
+        args: list[str] | None = None,
+        *,
+        headless: bool | None = None,
     ) -> BrowserSessionInfo:
         """Start a browser profile and return its CDP WebSocket endpoint."""
 
     @abstractmethod
     async def close_profile(self, browser_id: str) -> bool:
         """Close a running browser profile."""
+
+    async def list_alive_profile_ids(self) -> list[str]:
+        """Return currently running/open browser profile IDs (optional capability)."""
+        return []

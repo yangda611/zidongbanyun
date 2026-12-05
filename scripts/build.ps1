@@ -1,24 +1,25 @@
-<#
+﻿<#
 .SYNOPSIS
     一键构建 zidongbanyun 前端并打包为现代化 Windows 桌面 EXE（无需授权锁、便携 data/ 目录）。
 
 .DESCRIPTION
-    1. 自动构建 React + Vite + TailwindCSS 前端产物到 frontend/dist
+    1. 自动使用 npm.cmd 构建 React + Vite + TailwindCSS 前端产物到 frontend/dist（绕过 PowerShell ExecutionPolicy 对 npm.ps1 的拦截）
     2. 检查并安装 Python 依赖与 PyInstaller（不下载也不打包 Playwright 浏览器内核，显著减小体积）
     3. 使用 PyInstaller 打包输出到 dist/zidongbanyun.exe（默认单文件模式；可传 -OneDir 切换单目录模式）
-    4. 若存在 tools/ffmpeg/，自动同步到输出目录以便离线便携运行
+    4. 若存在 tools/ffmpeg/，自动同步到输出目录以便离线便携运行；若存在 assets/app.ico 自动嵌入桌面图标
 
 .EXAMPLE
-    .\scripts\build.ps1
-    .\scripts\build.ps1 -OneDir
-    .\scripts\build.ps1 -SkipFrontend
+    powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+    powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -OneDir
+    powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple
 #>
 
 [CmdletBinding()]
 param(
     [switch]$OneDir,
     [switch]$SkipFrontend,
-    [string]$PythonExe = "python"
+    [string]$PythonExe = "python",
+    [string]$PipIndexUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,16 +30,17 @@ Write-Host "============================================================" -Foreg
 Write-Host "  zidongbanyun Windows EXE 一键构建脚本" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-# 1. Build React Frontend
+# 1. Build React Frontend (use npm.cmd to avoid ExecutionPolicy blocking npm.ps1)
 if (-not $SkipFrontend) {
     Write-Host "`n[1/4] 正在编译 React 前端 (frontend/dist)..." -ForegroundColor Yellow
+    $NpmCmd = if (Get-Command "npm.cmd" -ErrorAction SilentlyContinue) { "npm.cmd" } else { "npm" }
     Push-Location (Join-Path $RepoRoot "frontend")
     try {
         if (-not (Test-Path "node_modules")) {
-            npm ci
-            if ($LASTEXITCODE -ne 0) { npm install }
+            & $NpmCmd ci
+            if ($LASTEXITCODE -ne 0) { & $NpmCmd install }
         }
-        npm run build
+        & $NpmCmd run build
         if ($LASTEXITCODE -ne 0) {
             throw "前端构建失败，请检查 Node.js (>= 18) 环境。"
         }
@@ -64,14 +66,21 @@ if (-not (Test-Path $VenvPy)) {
     if ($LASTEXITCODE -ne 0) { throw "创建 Python 虚拟环境失败。" }
 }
 
-& $VenvPy -m pip install --upgrade pip -q
-& $VenvPip install -r (Join-Path $RepoRoot "requirements.txt") -q
-& $VenvPip install pyinstaller -q
-if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖或 PyInstaller 失败。" }
+$PipMirrorArgs = @()
+if ($PipIndexUrl -and $PipIndexUrl.Trim()) {
+    $PipMirrorArgs = @("-i", $PipIndexUrl.Trim())
+    Write-Host "使用自定义 PyPI 镜像源: $PipIndexUrl" -ForegroundColor DarkCyan
+}
+
+& $VenvPy -m pip install --upgrade pip -q @PipMirrorArgs
+& $VenvPip install -r (Join-Path $RepoRoot "requirements.txt") -q @PipMirrorArgs
+& $VenvPip install pyinstaller -q @PipMirrorArgs
+if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖或 PyInstaller 失败。国内网络可传 -PipIndexUrl https://mirrors.aliyun.com/pypi/simple" }
 
 # 3. Run PyInstaller (without Playwright bundled browsers)
 Write-Host "`n[3/4] 正在使用 PyInstaller 打包 Windows 桌面应用..." -ForegroundColor Yellow
 $ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
+$IconPath = Join-Path $RepoRoot "assets\app.ico"
 
 $PyInstallerArgs = @(
     "-m", "PyInstaller",
@@ -80,6 +89,7 @@ $PyInstallerArgs = @(
     "--windowed",
     $ModeFlag,
     "--name", "zidongbanyun",
+    "--paths", $RepoRoot,
     "--add-data", "$FrontendDist;frontend/dist",
     "--hidden-import", "uvicorn.logging",
     "--hidden-import", "uvicorn.loops",
@@ -93,12 +103,19 @@ $PyInstallerArgs = @(
     "--hidden-import", "uvicorn.lifespan.on",
     "--hidden-import", "playwright.async_api",
     "--hidden-import", "webview",
+    "--hidden-import", "pystray._win32",
     "--collect-submodules", "yt_dlp",
     "--exclude-module", "tkinter",
     "--exclude-module", "matplotlib",
-    "--exclude-module", "scipy",
-    (Join-Path $RepoRoot "backend\main.py")
+    "--exclude-module", "scipy"
 )
+
+if (Test-Path $IconPath) {
+    $PyInstallerArgs += @("--icon", $IconPath, "--add-data", "$IconPath;assets")
+    Write-Host "已嵌入应用图标: $IconPath" -ForegroundColor DarkCyan
+}
+
+$PyInstallerArgs += (Join-Path $RepoRoot "backend\main.py")
 
 & $VenvPy @PyInstallerArgs
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败。" }
@@ -112,9 +129,12 @@ if (Test-Path $LocalFfmpeg) {
     New-Item -ItemType Directory -Force -Path $TargetFfmpeg | Out-Null
     Copy-Item -Recurse -Force (Join-Path $LocalFfmpeg "*") $TargetFfmpeg
     Write-Host "已将内置 tools/ffmpeg 复制到输出目录。" -ForegroundColor Green
+} else {
+    Write-Host "[提示] 仓库未检测到 tools/ffmpeg/bin/ffmpeg.exe 与 ffprobe.exe。" -ForegroundColor Yellow
+    Write-Host "       请确保目标电脑已安装 FFmpeg 到系统 PATH，或手动将 ffmpeg.exe/ffprobe.exe 放入 dist/tools/ffmpeg/bin/。" -ForegroundColor Yellow
 }
 
-$ExePath = if ($OneDir) { Join-Path $OutBase "zidongbanyun.exe" } else { Join-Path $OutBase "zidongbanyun.exe" }
+$ExePath = Join-Path $OutBase "zidongbanyun.exe"
 Write-Host "`n============================================================" -ForegroundColor Green
 Write-Host "  打包完成！输出文件: $ExePath" -ForegroundColor Green
 Write-Host "  首次双击运行后，所有数据库/日志/缓存将自动生成在同级 data/ 目录。" -ForegroundColor Green

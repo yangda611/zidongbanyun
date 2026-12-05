@@ -24,7 +24,9 @@ class DummyBrowserAdapter(BrowserAdapter):
     async def list_profiles(self, page: int = 0, page_size: int = 100) -> list[BrowserProfileInfo]:
         return [BrowserProfileInfo(browser_id="bit_001", name="Account 1")]
 
-    async def open_profile(self, browser_id: str, args: list[str] | None = None) -> BrowserSessionInfo:
+    async def open_profile(
+        self, browser_id: str, args: list[str] | None = None, *, headless: bool | None = None
+    ) -> BrowserSessionInfo:
         return BrowserSessionInfo(browser_id=browser_id, ws_endpoint="ws://127.0.0.1:9222/devtools/browser/1")
 
     async def close_profile(self, browser_id: str) -> bool:
@@ -324,3 +326,76 @@ def test_config_export_import_roundtrip(tmp_path: Path):
     assert len(profiles) == 1
     assert profiles[0]["daily_backlog_quota"] == 4
     assert profiles[0]["creators"][0]["sec_uid"] == "SEC_EXP_1"
+
+
+def test_recover_interrupted_tasks_on_restart(tmp_path: Path):
+    db = Database(tmp_path / "recover.db")
+    db.upsert_profile({"browser_id": "win_rec", "name": "Recover Win"})
+    t1 = db.create_publish_task(target_browser_id="win_rec", tiktok_video_id="v_dl", source_mode="backlog", title="T1")
+    t2 = db.create_publish_task(target_browser_id="win_rec", tiktok_video_id="v_up", source_mode="backlog", title="T2")
+    assert t1 and t2
+    db.update_task(t1["id"], status="downloading", progress=40.0)
+    db.update_task(t2["id"], status="uploading", progress=80.0)
+
+    recovered = db.recover_interrupted_tasks()
+    assert recovered == 2
+    assert db.get_task(t1["id"])["status"] == "pending"
+    assert db.get_task(t2["id"])["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_worker_propagates_author_and_description_template(tmp_path: Path):
+    dirs = ensure_data_subdirs(tmp_path)
+    db = Database(dirs["data"] / "app.db")
+    log_bus = LogBus(dirs["logs"])
+    db.upsert_profile(
+        {
+            "browser_id": "win_auth",
+            "name": "Author Win",
+            "publish_options": {"description_template": "Credit: @{author} | {origin_title} | {hashtags}"},
+        }
+    )
+    db.upsert_videos(
+        [
+            {
+                "video_id": "tt_auth_1",
+                "author_username": "gossip.hot94",
+                "title": "Amazing trick #shorts #viral",
+                "description": "Full desc #trending",
+                "video_url": "https://tiktok.com/@gossip.hot94/video/tt_auth_1",
+            }
+        ],
+        default_target_browser_id="win_auth",
+    )
+    vrow = db.list_videos()["items"][0]
+    sample_mp4 = dirs["downloads"] / "auth_sample.mp4"
+    sample_mp4.write_bytes(b"fake_mp4")
+
+    captured: dict[str, Any] = {}
+
+    async def fake_upload(adapter, browser_id, video_path, **kwargs):
+        captured["title"] = kwargs["title"]
+        captured["description"] = kwargs["description"]
+        return {"youtube_url": "https://youtube.com/shorts/auth1"}
+
+    scheduler = AutomationScheduler(
+        db=db,
+        log_bus=log_bus,
+        data_dirs=dirs,
+        browser_adapter_factory=lambda _s: DummyBrowserAdapter(),
+        download_fn=lambda *a, **kw: {"file_path": str(sample_mp4), "format_id": "play", "meta": {}},
+        upload_fn=fake_upload,
+    )
+    t = db.create_publish_task(
+        video_id=vrow["id"],
+        target_browser_id="win_auth",
+        tiktok_video_id="tt_auth_1",
+        source_mode="backlog",
+        title=vrow["title"],
+        video_url=vrow["video_url"],
+        max_retries=0,
+    )
+    done = await scheduler.execute_task_now(t["id"])
+    assert done["status"] == "published"
+    assert "Credit: @gossip.hot94" in captured["description"]
+    assert "#trending" in captured["description"]

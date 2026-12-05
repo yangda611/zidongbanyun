@@ -99,7 +99,8 @@ async def open_in_bitbrowser(profile_id: int, ctx: AppContext = Depends(get_ctx)
         raise HTTPException(status_code=404, detail="窗口配置不存在")
     adapter = ctx.get_browser_adapter()
     try:
-        session = await adapter.open_profile(profile["browser_id"])
+        # Manual "Open Browser" button should always launch a visible window for login/debugging
+        session = await adapter.open_profile(profile["browser_id"], headless=False)
     except BrowserAdapterError as exc:
         ctx.log_bus.error(
             f"打开比特浏览器窗口失败: {exc}",

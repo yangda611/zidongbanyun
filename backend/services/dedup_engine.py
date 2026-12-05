@@ -667,7 +667,10 @@ def _parse_fps(rate_str: str) -> float:
 def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_path: str = "") -> dict[str, Any]:
     exe = ffprobe_exe or find_ffmpeg_binary("ffprobe", custom_ffmpeg_path)
     if not exe:
-        raise MediaError("未找到 ffprobe 可执行文件，请在系统设置中配置 FFmpeg 路径。")
+        raise MediaError(
+            "未找到 ffprobe 可执行文件。请在「系统设置」中配置 FFmpeg 目录，"
+            "或将 ffmpeg.exe 与 ffprobe.exe 放入程序同级 tools/ffmpeg/bin/ 文件夹。"
+        )
     if not Path(video_path).is_file():
         raise MediaError(f"视频文件不存在: {video_path}")
     cmd = [

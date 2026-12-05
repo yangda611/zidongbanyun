@@ -31,7 +31,7 @@ class ProfileCreateUpdate(BaseModel):
     proxy_info: str = ""
     enabled: bool = True
     daily_backlog_quota: int = Field(default=3, ge=0, le=500)
-    daily_total_limit: int = Field(default=10, ge=1, le=500)
+    daily_total_limit: int | None = Field(default=0, ge=0, le=500)
     publish_window_start: str = "08:00"
     publish_window_end: str = "23:00"
     min_interval_minutes: int = Field(default=90, ge=0, le=1440)
@@ -53,7 +53,7 @@ class ProfilePatch(BaseModel):
     proxy_info: str | None = None
     enabled: bool | None = None
     daily_backlog_quota: int | None = Field(default=None, ge=0, le=500)
-    daily_total_limit: int | None = Field(default=None, ge=1, le=500)
+    daily_total_limit: int | None = Field(default=None, ge=0, le=500)
     publish_window_start: str | None = None
     publish_window_end: str | None = None
     min_interval_minutes: int | None = Field(default=None, ge=0, le=1440)

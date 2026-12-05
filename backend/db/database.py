@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS browser_profiles (
     account_channel_name TEXT NOT NULL DEFAULT '',
     account_checked_at TEXT,
     daily_backlog_quota INTEGER NOT NULL DEFAULT 3,
-    daily_total_limit INTEGER NOT NULL DEFAULT 10,
+    daily_total_limit INTEGER NOT NULL DEFAULT 0,
     publish_window_start TEXT NOT NULL DEFAULT '08:00',
     publish_window_end TEXT NOT NULL DEFAULT '23:00',
     min_interval_minutes INTEGER NOT NULL DEFAULT 90,
@@ -310,7 +310,7 @@ class Database:
                         data.get("proxy_info", ""),
                         1 if data.get("enabled", True) else 0,
                         int(data.get("daily_backlog_quota", 3)),
-                        int(data.get("daily_total_limit", 10)),
+                        int(data.get("daily_total_limit") or 0),
                         data.get("publish_window_start", "08:00"),
                         data.get("publish_window_end", "23:00"),
                         int(data.get("min_interval_minutes", 90)),
@@ -348,7 +348,7 @@ class Database:
                         data.get("proxy_info", ""),
                         1 if data.get("enabled", True) else 0,
                         int(data.get("daily_backlog_quota", 3)),
-                        int(data.get("daily_total_limit", 10)),
+                        int(data.get("daily_total_limit") or 0),
                         data.get("publish_window_start", "08:00"),
                         data.get("publish_window_end", "23:00"),
                         int(data.get("min_interval_minutes", 90)),
@@ -387,7 +387,7 @@ class Database:
             "proxy_info": lambda v: str(v),
             "enabled": lambda v: 1 if v else 0,
             "daily_backlog_quota": lambda v: int(v),
-            "daily_total_limit": lambda v: int(v),
+            "daily_total_limit": lambda v: int(v or 0),
             "publish_window_start": lambda v: str(v),
             "publish_window_end": lambda v: str(v),
             "min_interval_minutes": lambda v: int(v),
@@ -496,8 +496,8 @@ class Database:
                         """
                         INSERT INTO browser_profiles (
                             browser_id, name, group_name, remark, proxy_info, enabled,
-                            created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                            daily_total_limit, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)
                         """,
                         (
                             bid,
@@ -1053,6 +1053,46 @@ class Database:
             tid = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (tid,)).fetchone()
             return dict(row)
+
+    def get_video_for_task(
+        self,
+        *,
+        video_id: int | None = None,
+        target_browser_id: str = "",
+        tiktok_video_id: str = "",
+    ) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = None
+            if video_id is not None:
+                row = conn.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+            if row is None and target_browser_id and tiktok_video_id:
+                row = conn.execute(
+                    "SELECT * FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (target_browser_id, tiktok_video_id),
+                ).fetchone()
+            if row is None and tiktok_video_id:
+                row = conn.execute(
+                    "SELECT * FROM videos WHERE tiktok_video_id = ? ORDER BY id DESC LIMIT 1",
+                    (tiktok_video_id,),
+                ).fetchone()
+            return dict(row) if row else None
+
+    def recover_interrupted_tasks(self) -> int:
+        """Reset tasks left in active execution states after an unexpected shutdown/crash."""
+        now = utc_now_iso()
+        with self.session() as conn:
+            cur = conn.execute(
+                """
+                UPDATE publish_tasks
+                SET status = 'pending',
+                    progress = 0,
+                    stage_message = '上次运行异常中断，已自动恢复排队',
+                    updated_at = ?
+                WHERE status IN ('downloading', 'deduping', 'uploading')
+                """,
+                (now,),
+            )
+            return int(cur.rowcount or 0)
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
         with self.session() as conn:

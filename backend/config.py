@@ -118,6 +118,7 @@ DEFAULT_PUBLISH_OPTIONS: dict[str, Any] = {
 DEFAULT_SETTINGS: dict[str, Any] = {
     "bitbrowser_host": "127.0.0.1",
     "bitbrowser_port": 54345,
+    "bitbrowser_headless": True,
     "proxy_url": "",
     "tiktok_cookie": "",
     "shorts_max_duration": 180,
@@ -143,6 +144,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         ),
     },
     "theme": "dark",
+    "minimize_to_tray": True,
+    "auto_start": False,
 }
 
 

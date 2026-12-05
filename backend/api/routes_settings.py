@@ -1,15 +1,23 @@
-"""System settings, connectivity tests (BitBrowser, proxy), FFmpeg/NVENC check, and cache cleanup routes."""
+"""System settings, connectivity tests (BitBrowser, proxy, LLM), preflight check, PIP upload, and cache cleanup."""
 
 from __future__ import annotations
 
+import asyncio
+import os
+import re
+import subprocess
+import sys
 import time
+import webbrowser
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pydantic import BaseModel
 
 from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.api.state import AppContext, get_ctx
-from backend.config import find_ffmpeg_binary
+from backend.config import find_ffmpeg_binary, get_app_root
 from backend.db.models import BitBrowserTestRequest, ProxyTestRequest
 from backend.services.dedup_engine import (
     SCENIC_PRESETS,
@@ -17,9 +25,50 @@ from backend.services.dedup_engine import (
     nvenc_available,
     reset_nvenc_cache,
 )
+from backend.services.ffmpeg_installer import FFmpegInstallError, install_portable_ffmpeg
+from backend.services.llm_rewriter import LLMRewriteError, rewrite_title_description
 from backend.services.tiktok_service import test_proxy_connectivity
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
+    """Register or remove HKCU Run entry on Windows."""
+    if os.name != "nt":
+        return {"ok": False, "supported": False, "message": "仅 Windows 系统支持开机自启"}
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        app_name = "zidongbanyun"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{Path(sys.executable).resolve()}"'
+                else:
+                    cmd = f'"{Path(sys.executable).resolve()}" -m backend.main'
+                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, app_name)
+                except FileNotFoundError:
+                    pass
+        return {"ok": True, "supported": True, "enabled": enabled}
+    except Exception as exc:
+        return {"ok": False, "supported": True, "message": f"设置开机自启失败: {exc}"}
+
+
+class OpenDirRequest(BaseModel):
+    target: str = "data"  # data | logs | error_screenshots | pip_custom | downloads
+
+
+class OpenUrlRequest(BaseModel):
+    url: str
+
+
+class LLMTestRequest(BaseModel):
+    sample_title: str = "Cute golden retriever puppy learning to swim #dogs #cute"
+    llm: dict[str, Any] | None = None
 
 
 @router.get("")
@@ -33,9 +82,62 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
         patch["dedup_options"] = normalize_dedup_options(patch["dedup_options"])
     if "ffmpeg_path" in patch:
         reset_nvenc_cache()
+    # Keep global publish_options.llm_rewrite_enabled aligned when toggling global llm.enabled
+    if isinstance(patch.get("llm"), dict) and "enabled" in patch["llm"]:
+        pub_patch = patch.get("publish_options")
+        if not isinstance(pub_patch, dict):
+            pub_patch = {}
+            patch["publish_options"] = pub_patch
+        if "llm_rewrite_enabled" not in pub_patch:
+            pub_patch["llm_rewrite_enabled"] = bool(patch["llm"]["enabled"])
+    if "auto_start" in patch:
+        _apply_windows_autostart(bool(patch["auto_start"]))
     updated = ctx.db.update_settings(patch)
     ctx.log_bus.success("系统设置已保存", module="settings")
     return {"settings": updated}
+
+
+@router.get("/preflight")
+async def get_preflight_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """One-stop environment & onboarding readiness check for beginners."""
+    settings = ctx.db.get_settings()
+    stats = ctx.db.get_dashboard_stats()
+    custom_path = str(settings.get("ffmpeg_path") or "")
+    ffmpeg_exe = find_ffmpeg_binary("ffmpeg", custom_path)
+    ffprobe_exe = find_ffmpeg_binary("ffprobe", custom_path)
+
+    adapter = ctx.get_browser_adapter()
+    bit_res = await adapter.test_connection()
+
+    return {
+        "bitbrowser": {
+            "ok": bool(bit_res.get("ok")),
+            "base_url": bit_res.get("base_url", ""),
+            "total_profiles": int(bit_res.get("total_profiles", 0)),
+            "message": bit_res.get("message", ""),
+        },
+        "ffmpeg": {
+            "ok": bool(ffmpeg_exe and ffprobe_exe),
+            "ffmpeg_found": bool(ffmpeg_exe),
+            "ffprobe_found": bool(ffprobe_exe),
+            "ffmpeg_path": ffmpeg_exe or "",
+            "nvenc_available": nvenc_available(ffmpeg_exe) if ffmpeg_exe else False,
+        },
+        "proxy": {
+            "configured": bool(str(settings.get("proxy_url") or "").strip()),
+            "proxy_url": str(settings.get("proxy_url") or ""),
+        },
+        "onboarding": {
+            "total_profiles": stats["total_profiles"],
+            "normal_accounts": stats["normal_accounts"],
+            "not_logged_in_accounts": stats["not_logged_in_accounts"],
+            "abnormal_accounts": stats["abnormal_accounts"],
+            "monitored_creators": stats["monitored_creators"],
+            "backlog_queued_videos": stats["backlog_queued_videos"],
+            "scheduler_running": ctx.scheduler.running,
+        },
+        "data_dir": str(ctx.data_dirs["data"]),
+    }
 
 
 @router.post("/test-bitbrowser")
@@ -59,6 +161,113 @@ async def test_proxy(payload: ProxyTestRequest, ctx: AppContext = Depends(get_ct
     else:
         ctx.log_bus.warn(f"代理连通性测试异常: {res['message']}", module="settings")
     return res
+
+
+@router.post("/test-llm")
+async def test_llm_rewrite(
+    payload: LLMTestRequest, ctx: AppContext = Depends(get_ctx)
+) -> dict[str, Any]:
+    settings = ctx.db.get_settings()
+    llm_cfg = dict(settings.get("llm") or {})
+    if isinstance(payload.llm, dict):
+        llm_cfg.update(payload.llm)
+    llm_cfg["enabled"] = True
+    try:
+        title, desc = await rewrite_title_description(
+            origin_title=payload.sample_title,
+            origin_description=payload.sample_title,
+            author="demo_creator",
+            llm_config=llm_cfg,
+            proxy_url=str(settings.get("proxy_url") or ""),
+        )
+        ctx.log_bus.success(f"AI 改写测试成功: {title[:50]}", module="settings")
+        return {"ok": True, "title": title, "description": desc}
+    except LLMRewriteError as exc:
+        ctx.log_bus.warn(f"AI 改写测试失败: {exc}", module="settings")
+        return {"ok": False, "message": str(exc)}
+
+
+@router.post("/upload-pip")
+async def upload_custom_pip(
+    file: UploadFile = File(...), ctx: AppContext = Depends(get_ctx)
+) -> dict[str, Any]:
+    raw_name = Path(file.filename or "").name
+    if not raw_name.lower().endswith(".mp4"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .mp4 格式的画中画素材")
+    safe_stem = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]", "_", Path(raw_name).stem).strip("_") or "custom_pip"
+    dest = ctx.data_dirs["assets_custom_pip"] / f"{safe_stem[:48]}.mp4"
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="自定义画中画素材不能超过 50 MB")
+    dest.write_bytes(content)
+    ctx.log_bus.success(f"已上传自定义画中画素材: {dest.name}", module="settings")
+    custom_pips = sorted(p.stem for p in ctx.data_dirs["assets_custom_pip"].glob("*.mp4"))
+    return {
+        "ok": True,
+        "preset": dest.stem,
+        "filename": dest.name,
+        "pip_presets": ["auto", *SCENIC_PRESETS, *custom_pips],
+    }
+
+
+@router.post("/open-data-dir")
+def open_data_dir(payload: OpenDirRequest, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    target_map = {
+        "data": ctx.data_dirs["data"],
+        "logs": ctx.data_dirs["logs"],
+        "error_screenshots": ctx.data_dirs["error_screenshots"],
+        "pip_custom": ctx.data_dirs["assets_custom_pip"],
+        "downloads": ctx.data_dirs["downloads"],
+    }
+    folder = target_map.get(payload.target, ctx.data_dirs["data"])
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        if os.name == "nt":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+        return {"ok": True, "path": str(folder)}
+    except Exception as exc:
+        return {"ok": False, "path": str(folder), "message": f"无法自动打开目录，请手动访问: {folder} ({exc})"}
+
+
+@router.post("/install-ffmpeg")
+async def install_ffmpeg_one_click(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Download and install portable Windows ffmpeg.exe & ffprobe.exe into tools/ffmpeg/bin/."""
+    settings = ctx.db.get_settings()
+    proxy_url = str(settings.get("proxy_url") or "")
+    target_bin = get_app_root() / "tools" / "ffmpeg" / "bin"
+
+    ctx.log_bus.info("开始一键下载并安装便携版 FFmpeg & FFprobe...", module="settings")
+
+    def _on_progress(pct: float, msg: str) -> None:
+        ctx.log_bus.broadcast_event("ffmpeg_install_progress", {"progress": pct, "message": msg})
+
+    try:
+        res = await asyncio.to_thread(
+            install_portable_ffmpeg,
+            target_bin,
+            proxy_url=proxy_url,
+            progress_cb=_on_progress,
+        )
+    except FFmpegInstallError as exc:
+        ctx.log_bus.error(f"FFmpeg 一键安装失败: {exc}", module="settings")
+        ctx.log_bus.broadcast_event("ffmpeg_install_progress", {"progress": 0, "message": str(exc), "error": True})
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    reset_nvenc_cache()
+    has_nvenc = nvenc_available(res["ffmpeg_path"])
+    ctx.log_bus.success(
+        f"FFmpeg 一键安装完成！位置: {res['bin_dir']} ({'NVENC 硬件加速可用' if has_nvenc else 'CPU 软编模式'})",
+        module="settings",
+    )
+    return {
+        **res,
+        "nvenc_available": has_nvenc,
+        "encoder": "h264_nvenc" if has_nvenc else "libx264",
+    }
 
 
 @router.get("/ffmpeg-status")
@@ -107,3 +316,15 @@ def cleanup_cache(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         module="settings",
     )
     return {"removed_files": removed, "freed_mb": round(freed_bytes / (1024 * 1024), 2)}
+
+
+@router.post("/open-url")
+def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
+    url = (payload.url or "").strip()
+    if not url.startswith(("https://", "http://")):
+        raise HTTPException(status_code=400, detail="仅支持打开 http/https 链接")
+    try:
+        webbrowser.open(url)
+        return {"ok": True, "url": url}
+    except Exception as exc:
+        return {"ok": False, "url": url, "message": str(exc)}
