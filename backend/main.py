@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import io
 import os
+from pathlib import Path
 import socket
 import sys
 import threading
 import time
+from typing import Any
 import webbrowser
 
 import uvicorn
@@ -62,9 +64,21 @@ def _find_free_port(preferred: int = 18765) -> int:
     return 18765
 
 
-def _wait_server_ready(host: str, port: int, timeout: float = 15.0) -> bool:
+def _wait_server_ready(
+    host: str,
+    port: int,
+    timeout: float = 15.0,
+    *,
+    server: Any = None,
+    server_thread: threading.Thread | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if server_thread is not None and not server_thread.is_alive():
+            return False
+        if server is not None and not getattr(server, "started", False):
+            time.sleep(0.1)
+            continue
         try:
             with socket.create_connection((host, port), timeout=0.5):
                 return True
@@ -161,6 +175,87 @@ def _start_system_tray(window, app):
         return None
 
 
+def _acquire_instance_lock(data_dir):
+    """Acquire an OS-enforced non-blocking single-instance lock scoped to data_dir."""
+    lock_path = data_dir / ".instance.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            fh.write(b" ")
+            fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n".encode("ascii"))
+        fh.flush()
+        return fh
+    except OSError:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        return None
+
+
+def _release_instance_lock(fh) -> None:
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _notify_already_running() -> None:
+    msg = "T2Y 已在当前数据目录运行中（可检查系统右下角托盘图标），请勿重复启动。"
+    print(msg, file=sys.stderr)
+    if os.name == "nt" and getattr(sys, "frozen", False):
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, msg, "T2Y", 0x40)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def _allowed_local_hosts_and_origins(host: str, port: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    cleaned = (host or "127.0.0.1").strip()
+    if cleaned in ("127.0.0.1", "localhost"):
+        hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+    elif ":" in cleaned and not cleaned.startswith("["):
+        hosts = (f"[{cleaned}]:{port}",)
+    else:
+        hosts = (f"{cleaned}:{port}",)
+    origins = tuple(f"http://{h}" for h in hosts)
+    return hosts, origins
+
+
 def main() -> None:
     _ensure_stdio_for_windowed_mode()
 
@@ -170,64 +265,103 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="监听主机地址")
     args = parser.parse_args()
 
-    port = args.port if args.port > 0 else _find_free_port()
-    app = create_app()
-    log_cfg = _uvicorn_log_config()
+    data_dir = get_data_dir()
+    lock_fh = _acquire_instance_lock(data_dir)
+    if lock_fh is None:
+        _notify_already_running()
+        sys.exit(2)
 
-    if args.web_only:
-        uvicorn.run(app, host=args.host, port=port, log_level="info", log_config=log_cfg)
-        return
-
-    config = uvicorn.Config(
-        app,
-        host=args.host,
-        port=port,
-        log_level="warning",
-        log_config=log_cfg,
-    )
-    server = uvicorn.Server(config)
-
-    server_thread = threading.Thread(target=server.run, daemon=True)
-    server_thread.start()
-
-    if not _wait_server_ready(args.host, port):
-        print("后端服务启动失败，请检查端口占用或 data/logs/desktop_runtime.log。", file=sys.stderr)
-        sys.exit(1)
-
-    url = f"http://{args.host}:{port}"
-    tray_icon = None
     try:
-        import webview
-
-        window = webview.create_window(
-            title="T2Y · 自动搬运控制台",
-            url=url,
-            width=1380,
-            height=880,
-            min_size=(1024, 720),
-            text_select=True,
+        port = args.port if args.port > 0 else _find_free_port()
+        allowed_hosts, allowed_origins = _allowed_local_hosts_and_origins(args.host, port)
+        app = create_app(
+            data_dir=data_dir,
+            require_auth=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
         )
-        app.state.request_shutdown = lambda: window.destroy()
-        tray_icon = _start_system_tray(window, app)
-        webview.start(debug=False)
-    except Exception as exc:
-        print(f"PyWebView 桌面窗体启动失败（已自动回退到系统浏览器访问 {url}）: {exc}", file=sys.stderr)
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
-        try:
-            server_thread.join()
-        except KeyboardInterrupt:
-            pass
-    finally:
-        if tray_icon is not None:
+        log_cfg = _uvicorn_log_config()
+        host_fmt = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
+        base_url = f"http://{host_fmt}:{port}"
+
+        config = uvicorn.Config(
+            app,
+            host=args.host,
+            port=port,
+            log_level="info" if args.web_only else "warning",
+            log_config=log_cfg,
+            timeout_graceful_shutdown=5,
+        )
+        server = uvicorn.Server(config)
+
+        if args.web_only:
+            app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+            boot_code = app.state.auth.issue_boot_code()
+            print(f"T2Y Web 控制台地址（一次性登录链接）: {base_url}/?boot={boot_code}")
+            print(f"裸地址手动配对码: {app.state.auth.pair_code}")
+            server.run()
+            return
+
+        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread.start()
+
+        if not _wait_server_ready(args.host, port, server=server, server_thread=server_thread):
+            print("后端服务启动失败，请检查端口占用或 data/logs/desktop_runtime.log。", file=sys.stderr)
+            sys.exit(1)
+
+        ready_marker_file = (os.environ.get("T2Y_UPDATE_READY_FILE") or "").strip()
+        if ready_marker_file:
             try:
-                tray_icon.stop()
+                Path(ready_marker_file).write_text(f"ready:{os.getpid()}", encoding="utf-8")
+            except OSError:
+                pass
+
+        boot_code = app.state.auth.issue_boot_code()
+        launch_url = f"{base_url}/?boot={boot_code}"
+        tray_icon = None
+        try:
+            import webview
+
+            window = webview.create_window(
+                title="T2Y · 自动搬运控制台",
+                url=launch_url,
+                width=1380,
+                height=880,
+                min_size=(1024, 720),
+                text_select=True,
+            )
+            app.state.request_shutdown = lambda: window.destroy()
+            tray_icon = _start_system_tray(window, app)
+            webview.start(debug=False)
+        except Exception as exc:
+            fallback_code = app.state.auth.issue_boot_code()
+            fallback_url = f"{base_url}/?boot={fallback_code}"
+            app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
+            print(
+                f"PyWebView 桌面窗体启动失败（已自动回退到系统浏览器访问 {base_url}，配对码: {app.state.auth.pair_code}）: {exc}",
+                file=sys.stderr,
+            )
+            try:
+                webbrowser.open(fallback_url)
             except Exception:
                 pass
-        server.should_exit = True
-        kill_all_active_ffmpeg()
+            try:
+                server_thread.join()
+            except KeyboardInterrupt:
+                pass
+        finally:
+            if tray_icon is not None:
+                try:
+                    tray_icon.stop()
+                except Exception:
+                    pass
+            server.should_exit = True
+            has_submitting = getattr(app.state.ctx.scheduler, "has_submitting_tasks", lambda: False)
+            join_timeout = 55.0 if has_submitting() else 10.0
+            server_thread.join(timeout=join_timeout)
+            kill_all_active_ffmpeg()
+    finally:
+        _release_instance_lock(lock_fh)
 
 
 if __name__ == "__main__":

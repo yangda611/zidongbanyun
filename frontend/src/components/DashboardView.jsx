@@ -120,6 +120,19 @@ export default function DashboardView({
     onClearLogs();
   };
 
+  const handleExportLogs = async () => {
+    try {
+      const blobUrl = await api.fetchBlobUrl(api.exportLogsUrl());
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 't2y_logs.txt';
+      a.click();
+      URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      notify(err.message || '导出日志失败', 'error');
+    }
+  };
+
   const running = Boolean(scheduler?.running);
 
   return (
@@ -357,14 +370,14 @@ export default function DashboardView({
               />
               自动滚动
             </label>
-            <a
-              href={api.exportLogsUrl()}
-              download="t2y_logs.txt"
+            <button
+              type="button"
+              onClick={handleExportLogs}
               className="inline-flex items-center gap-1 h-[28px] px-2.5 rounded-[6px] border border-[#3a403b] text-[#e2e8e2] hover:bg-[#353a36] text-[11.5px] font-medium transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               导出
-            </a>
+            </button>
             <button
               type="button"
               onClick={handleClear}
@@ -472,7 +485,7 @@ export default function DashboardView({
                         {p.name || p.browser_id}
                       </div>
                       <div className="text-[11px] text-[var(--muted)] truncate">
-                        {p.channel_name || '未关联频道'} · 绑定 {(p.creators || []).length} 位博主
+                        {p.account_channel_name || p.channel_name || '未关联频道'} · 绑定 {(p.creators || []).length} 位博主
                       </div>
                     </div>
                   </div>

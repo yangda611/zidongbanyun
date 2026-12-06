@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "T2Y"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_UPDATE_REPO = "yangda611/zidongbanyun"
+TRUSTED_UPDATE_REPOS = frozenset({DEFAULT_UPDATE_REPO.lower()})
 RELEASE_ASSET_PREFIX = "T2Y-windows-x64"

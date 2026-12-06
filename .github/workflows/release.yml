@@ -14,34 +14,63 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-windows-publish
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release version & tag
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          BUILD_SHA: ${{ github.sha }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $ver = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
-            $tag = "v$ver"
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $raw = [string]$env:INPUT_VERSION
           } else {
-            $tag = "${{ github.ref_name }}".Trim()
-            $ver = $tag.TrimStart('v', 'V')
+            $raw = [string]$env:REF_NAME
           }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-          echo "asset_name=T2Y-windows-x64-$tag.zip" >> $env:GITHUB_OUTPUT
+          $trimmed = $raw.Trim()
+          if ($env:EVENT_NAME -ne 'workflow_dispatch' -and -not $trimmed.StartsWith('v')) {
+            throw "Release tag must start with lowercase 'v': $trimmed"
+          }
+          $ver = $trimmed.TrimStart('v', 'V')
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$') {
+            throw "Invalid semver release version: $ver (expected e.g. 1.0.1 or 1.0.1-rc.1)"
+          }
+          $tag = "v$ver"
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $existing = git rev-list -n 1 "refs/tags/$tag" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $existing -and $existing.Trim() -ne $env:BUILD_SHA) {
+              throw "Tag $tag already exists on commit $($existing.Trim()), which differs from current $($env:BUILD_SHA)."
+            }
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "asset_name=T2Y-windows-x64-$tag.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Stamp APP_VERSION in backend/version.py
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $path = "backend/version.py"
           $content = Get-Content -Raw -Encoding UTF8 $path
-          $updated = [regex]::Replace($content, 'APP_VERSION\s*=\s*"[^"]+"', 'APP_VERSION = "${{ steps.meta.outputs.version }}"')
+          $replacement = 'APP_VERSION = "' + $env:RELEASE_VERSION + '"'
+          $updated = [regex]::Replace($content, 'APP_VERSION\s*=\s*"[^"]+"', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $replacement })
           Set-Content -Path $path -Value $updated -Encoding UTF8 -NoNewline
 
       - name: Setup Node.js
@@ -55,9 +84,13 @@ jobs:
         shell: pwsh
         working-directory: frontend
         run: |
+          $ErrorActionPreference = 'Stop'
           npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -68,31 +101,69 @@ jobs:
       - name: Install Python dependencies & run pytest
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pip install -r requirements.txt pyinstaller pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package T2Y Windows desktop app (PyInstaller)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           pyinstaller --noconfirm --clean zidongbanyun.spec
-          if (Test-Path "dist/zidongbanyun/data") { Remove-Item -Recurse -Force "dist/zidongbanyun/data" }
-          if (Test-Path "dist/zidongbanyun/tools") { Remove-Item -Recurse -Force "dist/zidongbanyun/tools" }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "dist/zidongbanyun/zidongbanyun.exe")) { throw "Missing zidongbanyun.exe" }
+          if (-not (Test-Path -LiteralPath "dist/zidongbanyun/_internal")) { throw "Missing _internal/" }
+          if (Test-Path -LiteralPath "dist/zidongbanyun/data") { Remove-Item -LiteralPath "dist/zidongbanyun/data" -Recurse -Force }
+          if (Test-Path -LiteralPath "dist/zidongbanyun/tools") { Remove-Item -LiteralPath "dist/zidongbanyun/tools" -Recurse -Force }
 
       - name: Archive release zip & generate SHA256SUMS.txt
         shell: pwsh
+        env:
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
-          $zipPath = "release_out/${{ steps.meta.outputs.asset_name }}"
+          $zipPath = Join-Path "release_out" $env:ASSET_NAME
           Compress-Archive -Path "dist/zidongbanyun" -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ steps.meta.outputs.asset_name }}" | Set-Content -Path "release_out/SHA256SUMS.txt" -Encoding ASCII
+          "$hash  $($env:ASSET_NAME)" | Set-Content -Path "release_out/SHA256SUMS.txt" -Encoding ASCII
           Get-ChildItem release_out
+
+      - name: Atomically lock remote tag to build commit before publishing
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = [string]$env:RELEASE_TAG
+          $sha = [string]$env:BUILD_SHA
+          $lsOut = git ls-remote --tags origin "refs/tags/$tag^{}" "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($lsOut) {
+            $peeled = $lsOut | Where-Object { $_ -match '\^\{\}$' } | Select-Object -First 1
+            $line = if ($peeled) { $peeled } else { $lsOut | Select-Object -First 1 }
+            $remoteSha = ($line -split '\s+')[0].Trim()
+            if ($remoteSha -ne $sha) {
+              throw "Remote tag $tag points to $remoteSha, refusing to attach artifacts built from $sha."
+            }
+          } else {
+            # Atomically reserve tag ref on origin (non-force push fails if a concurrent writer created it first)
+            git push origin "${sha}:refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to atomically create remote tag $tag for $sha (tag may have just been created on another commit)."
+            }
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: T2Y ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |

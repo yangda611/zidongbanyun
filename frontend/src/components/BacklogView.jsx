@@ -39,7 +39,10 @@ function fmtNum(n) {
 
 function fmtDate(ts) {
   if (!ts) return '—';
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 const PAGE_SIZE = 60;
@@ -193,14 +196,32 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
     }
   };
 
+  const closeDryRun = () => {
+    setDryRunState((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return null;
+    });
+  };
+
   const handleDryRun = async (video, forceDedup = null) => {
-    setDryRunState({ video, loading: true, result: null, error: '' });
+    setDryRunState((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return { video, loading: true, result: null, blobUrl: '', error: '' };
+    });
     try {
       const res = await api.dryRunVideo(video.id, forceDedup);
-      setDryRunState({ video, loading: false, result: res, error: '' });
+      let blobUrl = '';
+      if (res?.preview_url) {
+        try {
+          blobUrl = await api.fetchBlobUrl(res.preview_url);
+        } catch {
+          blobUrl = '';
+        }
+      }
+      setDryRunState({ video, loading: false, result: res, blobUrl, error: '' });
       notify('试跑演练完成（未上传 YouTube）', 'success');
     } catch (err) {
-      setDryRunState({ video, loading: false, result: null, error: err.message });
+      setDryRunState({ video, loading: false, result: null, blobUrl: '', error: err.message });
       notify(err.message, 'error');
     }
   };
@@ -235,7 +256,13 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
     }
     try {
       const res = await api.batchUpdateVideos({ video_ids: ids, ...patch });
-      notify(`已批量更新 ${res.updated} 条视频`, 'success');
+      const skips = [];
+      if (res.skipped_active > 0) skips.push(`跳过 ${res.skipped_active} 条正在执行或待核实任务`);
+      if (res.skipped_duplicates > 0) skips.push(`跳过 ${res.skipped_duplicates} 条目标窗口已存在记录`);
+      notify(
+        `已批量更新 ${res.updated} 条视频${skips.length ? `（${skips.join('，')}）` : ''}`,
+        skips.length ? 'warn' : 'success'
+      );
       await loadVideos(page);
     } catch (err) {
       notify(err.message, 'error');
@@ -250,11 +277,15 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
     }
     try {
       const res = await api.enqueueVideos({ video_ids: ids, immediate });
+      const created = Number(res.created || 0);
+      const skipped = Number(res.skipped || 0);
       notify(
         immediate
-          ? `已将 ${res.created} 条视频加入立即发布队列${res.warning ? `。${res.warning}` : ''}`
-          : `已标记 ${ids.length} 条为待发，将按窗口配额自动匀速发布`,
-        res.warning ? 'warn' : 'success'
+          ? `已将 ${created} 条视频加入立即发布队列${skipped ? `（跳过 ${skipped} 条）` : ''}${res.warning ? `。${res.warning}` : ''}`
+          : created > 0
+          ? `已标记 ${created} 条为待发${skipped ? `（跳过 ${skipped} 条未指定窗口）` : ''}，将按窗口配额自动匀速发布`
+          : '所选视频均未指定目标窗口，请先批量指定目标窗口',
+        res.warning || created === 0 ? 'warn' : 'success'
       );
       await loadVideos(page);
     } catch (err) {
@@ -688,7 +719,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
 
       {/* Dry-Run Preview Modal */}
       {dryRunState && (
-        <div className="t2y-backdrop" onClick={() => setDryRunState(null)}>
+        <div className="t2y-backdrop" onClick={closeDryRun}>
           <div
             className="t2y-modal w-full max-w-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
@@ -697,7 +728,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               <h3 className="text-[14px] font-semibold">
                 试跑演练（Dry-Run）· 仅本地预览不上传
               </h3>
-              <button type="button" onClick={() => setDryRunState(null)} className="icon-btn">
+              <button type="button" onClick={closeDryRun} className="icon-btn">
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -714,7 +745,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
                 dryRunState.result && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <video
-                      src={dryRunState.result.preview_url}
+                      src={dryRunState.blobUrl || dryRunState.result.preview_url}
                       controls
                       className="w-full rounded-[8px] bg-black aspect-[9/16] max-h-[420px]"
                     />

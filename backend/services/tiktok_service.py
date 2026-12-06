@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+import itertools
 import json
+import os
 import random
 import re
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +35,134 @@ MAX_PIXELS = 2_211_840
 _STREAM_URL_CACHE: dict[str, tuple[float, list[str]]] = {}
 _STREAM_URL_CACHE_TTL = 2400.0
 _STREAM_URL_LOCK = threading.Lock()
+_DOWNLOAD_LOCKS_GUARD = threading.Lock()
+_DOWNLOAD_LOCKS: dict[str, threading.Lock] = {}
+_MEDIA_LEASES_LOCK = threading.Lock()
+_MEDIA_LEASES: dict[str, int] = {}
+
+
+def _norm_lease_key(path: Path | str) -> str:
+    try:
+        return str(Path(path).resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+_MEDIA_GRACE_UNTIL: dict[str, float] = {}
+
+
+def expected_download_path(downloads_dir: Path | str, tiktok_video_id: str) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", tiktok_video_id or "video")
+    return Path(downloads_dir) / f"tt_{safe_id}.mp4"
+
+
+def acquire_media_lease(path: Path | str) -> None:
+    """Increment the in-memory ref-counted lease protecting path from concurrent cleanup."""
+    key = _norm_lease_key(path)
+    with _MEDIA_LEASES_LOCK:
+        _MEDIA_LEASES[key] = _MEDIA_LEASES.get(key, 0) + 1
+
+
+def release_media_lease(path: Path | str) -> None:
+    """Decrement the in-memory ref-counted lease for path."""
+    key = _norm_lease_key(path)
+    with _MEDIA_LEASES_LOCK:
+        cnt = _MEDIA_LEASES.get(key, 0) - 1
+        if cnt <= 0:
+            _MEDIA_LEASES.pop(key, None)
+        else:
+            _MEDIA_LEASES[key] = cnt
+
+
+def extend_media_grace(path: Path | str, seconds: float = 600.0) -> None:
+    """Protect a freshly generated preview file from cleanup across the HTTP response->preview fetch gap."""
+    key = _norm_lease_key(path)
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    with _MEDIA_LEASES_LOCK:
+        prev = _MEDIA_GRACE_UNTIL.get(key, 0.0)
+        if deadline > prev:
+            _MEDIA_GRACE_UNTIL[key] = deadline
+
+
+@contextmanager
+def hold_media_lease(path: Path | str):
+    """Hold an in-memory ref-counted lease protecting a local media file from concurrent cleanup."""
+    acquire_media_lease(path)
+    try:
+        yield
+    finally:
+        release_media_lease(path)
+
+
+def _is_leased_locked(key: str) -> bool:
+    if _MEDIA_LEASES.get(key, 0) > 0:
+        return True
+    until = _MEDIA_GRACE_UNTIL.get(key)
+    if until is not None:
+        if time.monotonic() < until:
+            return True
+        _MEDIA_GRACE_UNTIL.pop(key, None)
+    return False
+
+
+def is_media_leased(path: Path | str) -> bool:
+    key = _norm_lease_key(path)
+    with _MEDIA_LEASES_LOCK:
+        return _is_leased_locked(key)
+
+
+def try_unlink_unleased_media(
+    path: Path | str,
+    *,
+    is_referenced_fn: Callable[[], bool] | None = None,
+    fingerprint: tuple[int, int] | None = None,
+) -> tuple[bool, int]:
+    """Atomically check active leases/grace + DB active reference + optional fingerprint and unlink under lock."""
+    p = Path(path)
+    key = _norm_lease_key(p)
+    with _MEDIA_LEASES_LOCK:
+        if _is_leased_locked(key):
+            return False, 0
+        if is_referenced_fn is not None and is_referenced_fn():
+            return False, 0
+        try:
+            st = p.stat()
+            if fingerprint is not None and (st.st_size, st.st_mtime_ns) != fingerprint:
+                return False, 0
+            p.unlink()
+            return True, int(st.st_size)
+        except OSError:
+            return False, 0
+
+
+def _get_video_download_lock(safe_id: str) -> threading.Lock:
+    with _DOWNLOAD_LOCKS_GUARD:
+        lock = _DOWNLOAD_LOCKS.get(safe_id)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_LOCKS[safe_id] = lock
+        return lock
+
+
+def _is_full_http_body(status: int, headers: Any, received_len: int) -> bool:
+    """Verify HTTP 200/206 response represents the full uncorrupted payload in the same encoding layer."""
+    hdr = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    encoding = hdr.get("content-encoding", "").strip().lower()
+    if status == 206:
+        cr = hdr.get("content-range", "").strip()
+        m = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+)$", cr, re.IGNORECASE)
+        if not m:
+            return False
+        start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if start != 0 or end + 1 != total:
+            return False
+        return encoding != "" or received_len == total
+    cl_raw = hdr.get("content-length", "").strip()
+    if cl_raw.isdigit() and not encoding:
+        expected = int(cl_raw)
+        if expected > 0 and received_len != expected:
+            return False
+    return True
 
 
 def _cache_item_stream_urls(item: dict[str, Any]) -> None:
@@ -125,8 +256,12 @@ async def open_bitbrowser_cdp_session(
     try:
         yield ws_endpoint
     finally:
-        # In headless silent mode, keep the invisible browser warm across tasks to avoid exhausting BitBrowser's daily open limit
-        if opened_by_us and target_bid and ws_endpoint and not keep_headless_warm:
+        # In headless silent mode, keep the actual invisible browser warm across tasks to save BitBrowser daily opens
+        if hasattr(browser_adapter, "is_profile_headless"):
+            is_actually_headless = bool(browser_adapter.is_profile_headless(target_bid))
+        else:
+            is_actually_headless = keep_headless_warm
+        if opened_by_us and target_bid and ws_endpoint and not is_actually_headless:
             try:
                 await browser_adapter.close_profile(target_bid)
             except Exception:
@@ -624,14 +759,18 @@ def fetch_sec_uid_single(
             info = ydl.extract_info(f"https://www.tiktok.com/@{username}", download=False)
             if isinstance(info, dict):
                 sec = info.get("uploader_id") or info.get("channel_id") or ""
-                entries = info.get("entries") or []
+                entries = info.get("entries") or ()
+                if isinstance(entries, (list, tuple)):
+                    entry_count = len(entries)
+                else:
+                    entry_count = sum(1 for _ in itertools.islice(entries, 1000))
                 if sec:
                     return {
                         "raw_input": raw_input,
                         "username": info.get("uploader") or username,
                         "status": "success",
                         "error": "",
-                        "video_count": len(entries),
+                        "video_count": entry_count,
                         "sec_uid": str(sec),
                         "display_name": str(info.get("title") or info.get("uploader") or ""),
                         "avatar_url": "",
@@ -1238,6 +1377,8 @@ def _download_via_playwright_cdp(
                                 continue
                             if len(body) > MAX_BYTES:
                                 raise MediaError("下载体积超过 256 MiB 上限。")
+                            if not _is_full_http_body(resp.status, resp.headers, len(body)):
+                                continue
                             tmp_path.write_bytes(body)
                             return True
                         except MediaError:
@@ -1350,6 +1491,26 @@ def _download_via_playwright_cdp(
     return asyncio.run(_run())
 
 
+def has_verified_local_download(
+    downloads_dir: Path,
+    tiktok_video_id: str,
+    *,
+    custom_ffmpeg_path: str = "",
+) -> bool:
+    """Return True if a ffprobe-verified local MP4 cache already exists for tiktok_video_id."""
+    target_path = expected_download_path(downloads_dir, tiktok_video_id)
+    with hold_media_lease(target_path):
+        if not target_path.is_file():
+            return False
+        try:
+            if target_path.stat().st_size < 16 * 1024:
+                return False
+            verify_video_integrity(target_path, custom_ffmpeg_path=custom_ffmpeg_path)
+            return True
+        except Exception:
+            return False
+
+
 def download_watermark_free_video(
     video_url: str,
     tiktok_video_id: str,
@@ -1365,141 +1526,146 @@ def download_watermark_free_video(
     """Resolve watermark-free MP4 stream (local cache / BitBrowser CDP primary, yt-dlp fallback) & verify with ffprobe."""
     downloads_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", tiktok_video_id or "video")
-    target_path = downloads_dir / f"tt_{safe_id}.mp4"
-    tmp_path = downloads_dir / f"tt_{safe_id}.downloading.mp4"
+    target_path = expected_download_path(downloads_dir, tiktok_video_id)
+    video_lock = _get_video_download_lock(safe_id)
 
-    # 0) Reuse already-downloaded, ffprobe-verified local MP4 so retries never hammer TikTok or re-download >50MB files
-    if target_path.is_file():
-        try:
-            if target_path.stat().st_size >= 16 * 1024:
-                meta = verify_video_integrity(target_path, custom_ffmpeg_path=custom_ffmpeg_path)
-                if progress_cb:
-                    progress_cb(100.0, "复用本地已下载无水印视频")
-                return {
-                    "file_path": str(target_path),
-                    "format_id": "local_cache",
-                    "meta": meta,
-                }
-        except Exception:
-            pass
+    with video_lock, hold_media_lease(target_path):
+        tmp_path = downloads_dir / f"tt_{safe_id}.{os.getpid()}_{uuid.uuid4().hex[:8]}.downloading.mp4"
 
-    if progress_cb:
-        progress_cb(5.0, "正在解析无水印视频流...")
-
-    chosen_format_id = ""
-    cdp_cookies: list[dict[str, Any]] = []
-    temp_cookie_file: Path | None = None
-    try:
-        # Primary when BitBrowser CDP is live: bypasses TikTok login wall & CDN 403
-        if cdp_ws_endpoint:
+        # 0) Reuse already-downloaded, ffprobe-verified local MP4 so retries never hammer TikTok or re-download >50MB files
+        if target_path.is_file():
             try:
-                chosen_format_id = _download_via_playwright_cdp(
-                    video_url,
-                    tiktok_video_id,
-                    tmp_path,
-                    cdp_ws_endpoint,
-                    progress_cb=progress_cb,
-                    cancel_event=cancel_event,
-                    cookie_jar_out=cdp_cookies,
-                )
-            except _TikTokPageBlocked as exc:
-                raise MediaError(str(exc)) from exc
-            except MediaError:
-                raise
+                if target_path.stat().st_size >= 16 * 1024:
+                    meta = verify_video_integrity(target_path, custom_ffmpeg_path=custom_ffmpeg_path)
+                    if progress_cb:
+                        progress_cb(100.0, "复用本地已下载无水印视频")
+                    return {
+                        "file_path": str(target_path),
+                        "format_id": "local_cache",
+                        "meta": meta,
+                    }
             except Exception:
-                chosen_format_id = ""
+                pass
 
-        # Fallback: yt-dlp playback_format() (with live BitBrowser or configured cookies!)
-        if not chosen_format_id:
-            ydl_opts: dict[str, Any] = {
-                "quiet": True,
-                "no_warnings": True,
-                "socket_timeout": 30,
-                "http_headers": dict(DEFAULT_HEADERS),
-            }
-            if proxy_url:
-                ydl_opts["proxy"] = proxy_url.strip()
-            effective_cookie = cookie.strip() if cookie else ""
-            if not effective_cookie and cdp_cookies:
-                effective_cookie = "; ".join(
-                    f"{c['name']}={c['value']}" for c in cdp_cookies if c.get("name")
-                )
-            if effective_cookie:
-                ydl_opts["http_headers"]["Cookie"] = effective_cookie
-            temp_cookie_file = _write_netscape_cookies_file(cdp_cookies, effective_cookie)
+        if progress_cb:
+            progress_cb(5.0, "正在解析无水印视频流...")
+
+        chosen_format_id = ""
+        cdp_cookies: list[dict[str, Any]] = []
+        temp_cookie_file: Path | None = None
+        try:
+            # Primary when BitBrowser CDP is live: bypasses TikTok login wall & CDN 403
+            if cdp_ws_endpoint:
+                try:
+                    chosen_format_id = _download_via_playwright_cdp(
+                        video_url,
+                        tiktok_video_id,
+                        tmp_path,
+                        cdp_ws_endpoint,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        cookie_jar_out=cdp_cookies,
+                    )
+                except _TikTokPageBlocked as exc:
+                    raise MediaError(str(exc)) from exc
+                except MediaError:
+                    raise
+                except Exception:
+                    chosen_format_id = ""
+
+            # Fallback: yt-dlp playback_format() (with live BitBrowser or configured cookies!)
+            if not chosen_format_id:
+                ydl_opts: dict[str, Any] = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "socket_timeout": 30,
+                    "http_headers": dict(DEFAULT_HEADERS),
+                }
+                if proxy_url:
+                    ydl_opts["proxy"] = proxy_url.strip()
+                effective_cookie = cookie.strip() if cookie else ""
+                if not effective_cookie and cdp_cookies:
+                    effective_cookie = "; ".join(
+                        f"{c['name']}={c['value']}" for c in cdp_cookies if c.get("name")
+                    )
+                if effective_cookie:
+                    ydl_opts["http_headers"]["Cookie"] = effective_cookie
+                temp_cookie_file = _write_netscape_cookies_file(cdp_cookies, effective_cookie)
+                if temp_cookie_file is not None:
+                    ydl_opts["cookiefile"] = str(temp_cookie_file)
+
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(video_url, download=False)
+                except Exception as exc:
+                    msg = str(exc)
+                    if "requiring login" in msg.lower() or "login" in msg.lower():
+                        raise MediaError(
+                            f"TikTok 要求登录或触发风控（视频 {tiktok_video_id}），"
+                            "请在比特浏览器中登录 TikTok 或在「系统设置」填写 Cookie / 更换代理后重试。"
+                        ) from exc
+                    raise
+
+                if not isinstance(info, dict):
+                    raise MediaError("无法解析 TikTok 视频信息。")
+                formats = info.get("formats") or []
+                chosen = playback_format(formats)
+                chosen_format_id = str(chosen.get("format_id") or "")
+                stream_url = chosen["url"]
+                req_headers = dict(DEFAULT_HEADERS)
+                req_headers.update(chosen.get("http_headers") or {})
+                if effective_cookie and "Cookie" not in req_headers:
+                    req_headers["Cookie"] = effective_cookie
+
+                client_kwargs: dict[str, Any] = {
+                    "timeout": httpx.Timeout(30.0, read=120.0),
+                    "follow_redirects": True,
+                    "headers": req_headers,
+                }
+                if proxy_url:
+                    client_kwargs["proxy"] = proxy_url.strip()
+
+                with httpx.Client(**client_kwargs) as client:
+                    with client.stream("GET", stream_url) as resp:
+                        resp.raise_for_status()
+                        total_len = int(resp.headers.get("content-length") or 0)
+                        if total_len > MAX_BYTES:
+                            raise MediaError(f"视频文件体积超过上限 ({total_len} bytes > {MAX_BYTES} bytes)。")
+                        downloaded = 0
+                        with tmp_path.open("wb") as fh:
+                            for chunk in resp.iter_bytes(chunk_size=128 * 1024):
+                                if cancel_event and cancel_event.is_set():
+                                    raise MediaError("下载任务已取消")
+                                if not chunk:
+                                    continue
+                                downloaded += len(chunk)
+                                if downloaded > MAX_BYTES:
+                                    raise MediaError("下载体积超过 256 MiB 上限。")
+                                fh.write(chunk)
+                                if progress_cb and total_len > 0:
+                                    pct = 10.0 + (downloaded / total_len) * 80.0
+                                    progress_cb(round(min(90.0, pct), 1), f"下载中 {downloaded // 1024} KB")
+                        if not _is_full_http_body(resp.status_code, resp.headers, downloaded):
+                            raise MediaError(f"视频流下载不完整（已接收 {downloaded} 字节，预期 {total_len} 字节）。")
+
+            if progress_cb:
+                progress_cb(95.0, "正在执行 ffprobe 完整性校验...")
+
+            meta = verify_video_integrity(tmp_path, custom_ffmpeg_path=custom_ffmpeg_path)
+            tmp_path.replace(target_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
             if temp_cookie_file is not None:
-                ydl_opts["cookiefile"] = str(temp_cookie_file)
+                temp_cookie_file.unlink(missing_ok=True)
 
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(video_url, download=False)
-            except Exception as exc:
-                msg = str(exc)
-                if "requiring login" in msg.lower() or "login" in msg.lower():
-                    raise MediaError(
-                        f"TikTok 要求登录或触发风控（视频 {tiktok_video_id}），"
-                        "请在比特浏览器中登录 TikTok 或在「系统设置」填写 Cookie / 更换代理后重试。"
-                    ) from exc
-                raise
+        if progress_cb:
+            progress_cb(100.0, "无水印下载与校验完成")
 
-            if not isinstance(info, dict):
-                raise MediaError("无法解析 TikTok 视频信息。")
-            formats = info.get("formats") or []
-            chosen = playback_format(formats)
-            chosen_format_id = str(chosen.get("format_id") or "")
-            stream_url = chosen["url"]
-            req_headers = dict(DEFAULT_HEADERS)
-            req_headers.update(chosen.get("http_headers") or {})
-            if effective_cookie and "Cookie" not in req_headers:
-                req_headers["Cookie"] = effective_cookie
-
-            client_kwargs: dict[str, Any] = {
-                "timeout": httpx.Timeout(30.0, read=120.0),
-                "follow_redirects": True,
-                "headers": req_headers,
-            }
-            if proxy_url:
-                client_kwargs["proxy"] = proxy_url.strip()
-
-            with httpx.Client(**client_kwargs) as client:
-                with client.stream("GET", stream_url) as resp:
-                    resp.raise_for_status()
-                    total_len = int(resp.headers.get("content-length") or 0)
-                    if total_len > MAX_BYTES:
-                        raise MediaError(f"视频文件体积超过上限 ({total_len} bytes > {MAX_BYTES} bytes)。")
-                    downloaded = 0
-                    with tmp_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=128 * 1024):
-                            if cancel_event and cancel_event.is_set():
-                                raise MediaError("下载任务已取消")
-                            if not chunk:
-                                continue
-                            downloaded += len(chunk)
-                            if downloaded > MAX_BYTES:
-                                raise MediaError("下载体积超过 256 MiB 上限。")
-                            fh.write(chunk)
-                            if progress_cb and total_len > 0:
-                                pct = 10.0 + (downloaded / total_len) * 80.0
-                                progress_cb(round(min(90.0, pct), 1), f"下载中 {downloaded // 1024} KB")
-
-        tmp_path.replace(target_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-        if temp_cookie_file is not None:
-            temp_cookie_file.unlink(missing_ok=True)
-
-    if progress_cb:
-        progress_cb(95.0, "正在执行 ffprobe 完整性校验...")
-
-    meta = verify_video_integrity(target_path, custom_ffmpeg_path=custom_ffmpeg_path)
-    if progress_cb:
-        progress_cb(100.0, "无水印下载与校验完成")
-
-    return {
-        "file_path": str(target_path),
-        "format_id": chosen_format_id,
-        "meta": meta,
-    }
+        return {
+            "file_path": str(target_path),
+            "format_id": chosen_format_id,
+            "meta": meta,
+        }
 
 
 # ============================================================

@@ -4,8 +4,8 @@ echo ============================================================
 echo   zidongbanyun Windows 一键打包工具（小白双击版）
 echo ============================================================
 echo.
-echo 默认使用阿里云 PyPI 镜像加速依赖下载，自动绕过 PowerShell 执行策略限制。
-echo 如需打包为单目录版（启动更快），可在命令行运行：scripts\build.bat -OneDir
+echo 默认打包为单目录桌面版（支持应用内自动更新，启动更快），并自动保护已有 data/ 与 tools/ 目录。
+echo 如需单文件模式，可在命令行运行：scripts\build.bat -OneFile
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" -PipIndexUrl "https://mirrors.aliyun.com/pypi/simple" %*

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from backend.adapters.browser_base import BrowserAdapterError
 from backend.api.state import AppContext, get_ctx
+from backend.db.database import ProfileAlreadyExists
 from backend.db.models import ProfileCreateUpdate, ProfilePatch, ProfilesImportPayload
 from backend.services.youtube_uploader import check_youtube_account_status
 
@@ -25,12 +26,17 @@ def list_profiles(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.post("")
 def create_or_update_profile(
-    payload: ProfileCreateUpdate, ctx: AppContext = Depends(get_ctx)
+    payload: ProfileCreateUpdate,
+    create_only: bool = False,
+    ctx: AppContext = Depends(get_ctx),
 ) -> dict[str, Any]:
     data = payload.model_dump()
     if data.get("creators") is not None:
         data["creators"] = [c.model_dump() for c in payload.creators or []]
-    profile = ctx.db.upsert_profile(data)
+    try:
+        profile = ctx.db.upsert_profile(data, create_only=create_only)
+    except ProfileAlreadyExists as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     ctx.log_bus.info(
         f"保存窗口配置: {profile['name'] or profile['browser_id']}",
         browser_id=profile["browser_id"],

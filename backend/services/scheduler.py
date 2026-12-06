@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import random
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -18,16 +19,20 @@ from backend.services.dedup_engine import (
     kill_all_active_ffmpeg,
     normalize_dedup_options,
     run_dedup,
-    verify_video_integrity,
 )
 from backend.services.log_bus import LogBus
 from backend.services.tiktok_service import (
     download_watermark_free_video,
+    expected_download_path,
     fetch_creator_videos,
+    has_verified_local_download,
+    hold_media_lease,
     open_bitbrowser_cdp_session,
+    try_unlink_unleased_media,
 )
 from backend.services.youtube_uploader import (
     YouTubePublishConfirmationUnknown,
+    YouTubeUploadError,
     prepare_publish_metadata,
     upload_youtube_short,
 )
@@ -107,6 +112,11 @@ class AutomationScheduler:
         self._publish_limit_log_day = ""
         self._publish_limited_browsers: set[str] = set()
         self._last_backlog_dispatch: dict[str, datetime] = {}
+        self._local_file_min_age_seconds = 3.0
+
+    def has_submitting_tasks(self) -> bool:
+        with self._task_state_lock:
+            return bool(self._submitting_tasks)
 
     @staticmethod
     def _default_browser_adapter(settings: dict[str, Any]) -> BrowserAdapter:
@@ -180,11 +190,11 @@ class AutomationScheduler:
                 self.log_bus.broadcast_event("task_progress", updated)
             return updated
 
-    def retry_task_execution(self, task_id: int) -> dict[str, Any] | None:
+    def retry_task_execution(self, task_id: int, *, confirm_uncertain: bool = False) -> dict[str, Any] | None:
         with self._task_state_lock:
             if task_id in self._submitting_tasks:
                 return None
-            updated = self.db.retry_publish_task(task_id)
+            updated = self.db.retry_publish_task(task_id, confirm_uncertain=confirm_uncertain)
             if updated:
                 if event := self._cancel_events.get(task_id):
                     event.set()
@@ -274,22 +284,16 @@ class AutomationScheduler:
         if not videos:
             return 0, 0
 
-        # Sort newest first
+        # Sort newest first and atomically decide inside BEGIN IMMEDIATE whether to initialize baseline or enqueue new videos
         videos.sort(key=lambda v: int(v.get("create_time") or 0), reverse=True)
-        latest = videos[0]
-        latest_vid = str(latest["video_id"])
-        latest_ts = int(latest.get("create_time") or 0)
-
-        # Baseline check: first time monitoring this creator -> record baseline only!
-        if not creator.get("baseline_video_id") and int(creator.get("baseline_create_time") or 0) == 0:
-            self.db.update_creator_baseline(creator["id"], latest_vid, latest_ts)
-            self.db.upsert_videos(
-                videos,
-                default_target_browser_id=creator["browser_id"],
-                creator_id=creator["id"],
-                source_mode="backlog",
-                default_selection_status="unselected",
-            )
+        latest_vid = str(videos[0]["video_id"])
+        initialized, created_list = self.db.commit_creator_poll(
+            creator_id=creator["id"],
+            browser_id=creator["browser_id"],
+            videos=videos,
+            max_retries=int(settings.get("max_retries", 3)),
+        )
+        if initialized:
             baselines_set += 1
             self.log_bus.info(
                 f"已为博主 @{creator['username'] or creator['sec_uid'][:12]} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
@@ -299,48 +303,16 @@ class AutomationScheduler:
             )
             return new_enqueued, baselines_set
 
-        baseline_vid = str(creator.get("baseline_video_id") or "")
-        baseline_ts = int(creator.get("baseline_create_time") or 0)
-
-        fresh_videos: list[dict[str, Any]] = []
-        for v in videos:
-            vid = str(v["video_id"])
-            ts = int(v.get("create_time") or 0)
-            if vid == baseline_vid:
-                break
-            if baseline_ts > 0 and ts > 0 and ts <= baseline_ts:
-                continue
-            fresh_videos.append(v)
-
-        if fresh_videos:
-            self.db.update_creator_baseline(creator["id"], latest_vid, max(latest_ts, baseline_ts))
-            self.db.upsert_videos(
-                fresh_videos,
-                default_target_browser_id=creator["browser_id"],
-                creator_id=creator["id"],
-                source_mode="realtime",
-                default_selection_status="queued",
+        for created in created_list:
+            new_enqueued += 1
+            self.log_bus.broadcast_event("task_progress", created)
+            self.log_bus.success(
+                f"发现新作品 [{created['tiktok_video_id']}] {str(created.get('title', ''))[:40]} -> 已高优先级入队",
+                browser_id=creator["browser_id"],
+                profile_name=creator["profile_name"],
+                task_id=created["id"],
+                module="monitor",
             )
-            for fv in reversed(fresh_videos):
-                created = self.db.create_publish_task(
-                    target_browser_id=creator["browser_id"],
-                    tiktok_video_id=str(fv["video_id"]),
-                    source_mode="realtime",
-                    title=str(fv.get("title") or ""),
-                    video_url=str(fv.get("video_url") or ""),
-                    priority=100,
-                    max_retries=int(settings.get("max_retries", 3)),
-                )
-                if created:
-                    new_enqueued += 1
-                    self.log_bus.broadcast_event("task_progress", created)
-                    self.log_bus.success(
-                        f"发现新作品 [{fv['video_id']}] {str(fv.get('title', ''))[:40]} -> 已高优先级入队",
-                        browser_id=creator["browser_id"],
-                        profile_name=creator["profile_name"],
-                        task_id=created["id"],
-                        module="monitor",
-                    )
         return new_enqueued, baselines_set
 
     # ------------------------------------------------------------------
@@ -382,9 +354,20 @@ class AutomationScheduler:
             # Check interval against both last published and last dispatched
             last_ref = profile.get("last_published_at")
             if bid in self._last_backlog_dispatch:
-                disp_iso = self._last_backlog_dispatch[bid].isoformat()
-                if not last_ref or disp_iso > last_ref:
-                    last_ref = disp_iso
+                disp_dt = self._last_backlog_dispatch[bid]
+                if disp_dt.tzinfo is None:
+                    disp_dt = disp_dt.replace(tzinfo=timezone.utc)
+                use_disp = not last_ref
+                if last_ref:
+                    try:
+                        ref_dt = datetime.fromisoformat(last_ref)
+                        if ref_dt.tzinfo is None:
+                            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+                        use_disp = disp_dt > ref_dt
+                    except ValueError:
+                        use_disp = True
+                if use_disp:
+                    last_ref = disp_dt.isoformat()
 
             if not interval_satisfied(
                 last_ref,
@@ -425,29 +408,43 @@ class AutomationScheduler:
                         )
                         continue
 
-            # 2) Optional local video folder watcher
+            # 2) Optional local video folder watcher (skip dirs, empty files, and actively-copying files)
             if profile.get("local_upload_enabled") and profile.get("local_upload_dir"):
                 local_dir = Path(profile["local_upload_dir"])
+                enforce_age = now_local is None and self._local_file_min_age_seconds > 0
+                wall_now = time.time()
                 if local_dir.is_dir():
                     for fpath in sorted(local_dir.iterdir()):
                         if fpath.suffix.lower() not in (".mp4", ".mov", ".mkv"):
                             continue
-                        file_key = "local:" + hashlib.sha1(
-                            f"{fpath.name}:{fpath.stat().st_size}".encode("utf-8")
-                        ).hexdigest()[:16]
-                        task = self.db.create_publish_task(
-                            target_browser_id=bid,
-                            tiktok_video_id=file_key,
-                            source_mode="local",
-                            title=fpath.stem,
-                            local_source_path=str(fpath),
-                            priority=30,
-                            max_retries=max_retries,
-                            local_date=today_str,
-                        )
+                        with hold_media_lease(fpath):
+                            if not fpath.is_file():
+                                continue
+                            try:
+                                st = fpath.stat()
+                            except OSError:
+                                continue
+                            if st.st_size <= 0:
+                                continue
+                            if enforce_age and (wall_now - st.st_mtime) < self._local_file_min_age_seconds:
+                                continue
+                            file_key = "local:" + hashlib.sha1(
+                                f"{fpath.name}:{st.st_size}".encode("utf-8")
+                            ).hexdigest()[:16]
+                            task = self.db.create_publish_task(
+                                target_browser_id=bid,
+                                tiktok_video_id=file_key,
+                                source_mode="local",
+                                title=fpath.stem,
+                                local_source_path=str(fpath),
+                                priority=30,
+                                max_retries=max_retries,
+                                local_date=today_str,
+                            )
                         if task:
                             self._last_backlog_dispatch[bid] = utc_now
                             created_tasks.append(task)
+                            self.log_bus.broadcast_event("task_progress", task)
                             self.log_bus.info(
                                 f"本地文件夹视频入队: {fpath.name}",
                                 browser_id=bid,
@@ -502,8 +499,33 @@ class AutomationScheduler:
                     self._publish_limited_browsers.clear()
                 while len(self._active_workers) < max_conc:
                     quota_blocked: list[dict[str, Any]] = []
+                    now_local = datetime.now()
+                    now_utc = datetime.now(timezone.utc)
+
+                    def _auto_backlog_allowed(
+                        prof: dict[str, Any], backlog_used: int, _cand: dict[str, Any]
+                    ) -> bool:
+                        quota = int(prof.get("daily_backlog_quota", 0))
+                        if quota <= 0 or backlog_used >= quota:
+                            return False
+                        if not is_within_publish_window(
+                            now_local,
+                            prof.get("publish_window_start", "08:00"),
+                            prof.get("publish_window_end", "23:00"),
+                        ):
+                            return False
+                        return interval_satisfied(
+                            prof.get("last_published_at"),
+                            now_utc,
+                            int(prof.get("min_interval_minutes", 90)),
+                            int(prof.get("interval_jitter_minutes", 15)),
+                        )
+
                     next_task = self.db.pick_next_pending_task(
-                        self._busy_browsers, local_date=today, quota_blocked=quota_blocked
+                        self._busy_browsers,
+                        local_date=today,
+                        quota_blocked=quota_blocked,
+                        auto_backlog_allowed_fn=_auto_backlog_allowed,
                     )
                     for profile in quota_blocked:
                         bid = profile["browser_id"]
@@ -580,16 +602,23 @@ class AutomationScheduler:
                 else:
                     cancel_ev.set()
 
+        submitted = False
+
         def _begin_submission() -> bool:
+            nonlocal submitted
             with self._task_state_lock:
-                current = self.db.get_task(task_id)
-                if cancel_ev.is_set() or not current or current["status"] != "uploading":
+                if cancel_ev.is_set():
                     return False
+                # Atomically verify enabled profile + uploading status and persist submission_uncertain=1
+                if not self.db.begin_task_submission(task_id, bid):
+                    return False
+                submitted = True
                 self._submitting_tasks.add(task_id)
                 return True
 
         downloaded_path: Path | None = None
         processed_path: Path | None = None
+        local_fingerprint: tuple[int, int] | None = None
 
         try:
             # 1. Acquire source video (download TikTok watermark-free MP4 or use local file)
@@ -597,6 +626,8 @@ class AutomationScheduler:
                 source_path = Path(task["local_source_path"])
                 if not source_path.is_file():
                     raise FileNotFoundError(f"本地视频文件不存在: {source_path}")
+                st_local = source_path.stat()
+                local_fingerprint = (st_local.st_size, st_local.st_mtime_ns)
                 _update_progress("downloading", 100.0, "使用本地视频文件")
             else:
                 _update_progress("downloading", 2.0, "开始下载 TikTok 无水印视频...")
@@ -614,40 +645,17 @@ class AutomationScheduler:
                     "progress_cb": lambda pct, msg: _update_progress("downloading", pct, msg),
                     "cancel_event": cancel_ev,
                 }
-                if self._download_fn is download_watermark_free_video:
-                    import re as _re
-                    safe_vid_id = _re.sub(r"[^a-zA-Z0-9_-]", "_", task["tiktok_video_id"] or "video")
-                    cached_mp4 = self.data_dirs["downloads"] / f"tt_{safe_vid_id}.mp4"
-                    use_local_cache = False
-                    if cached_mp4.is_file() and cached_mp4.stat().st_size >= 16 * 1024:
-                        try:
-                            verify_video_integrity(cached_mp4, custom_ffmpeg_path=settings.get("ffmpeg_path", ""))
-                            use_local_cache = True
-                        except Exception:
-                            use_local_cache = False
-
-                    if use_local_cache:
-                        dl_res = await asyncio.to_thread(
-                            self._download_fn,
-                            task["video_url"],
-                            task["tiktok_video_id"],
+                expected_dl = expected_download_path(self.data_dirs["downloads"], task["tiktok_video_id"])
+                with hold_media_lease(expected_dl):
+                    if self._download_fn is download_watermark_free_video:
+                        use_local_cache = await asyncio.to_thread(
+                            has_verified_local_download,
                             self.data_dirs["downloads"],
-                            **dl_kwargs,
+                            task["tiktok_video_id"],
+                            custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
                         )
-                    else:
-                        async with open_bitbrowser_cdp_session(
-                            self.get_browser_adapter(),
-                            candidate_profile_ids=[bid],
-                            on_error=lambda msg: self.log_bus.warn(
-                                f"下载阶段无法接入比特浏览器通道: {msg}",
-                                browser_id=bid,
-                                profile_name=profile_name,
-                                task_id=task_id,
-                                module="download",
-                            ),
-                        ) as cdp_ws:
-                            if cdp_ws:
-                                dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+
+                        if use_local_cache:
                             dl_res = await asyncio.to_thread(
                                 self._download_fn,
                                 task["video_url"],
@@ -655,17 +663,41 @@ class AutomationScheduler:
                                 self.data_dirs["downloads"],
                                 **dl_kwargs,
                             )
-                else:
-                    dl_res = await asyncio.to_thread(
-                        self._download_fn,
-                        task["video_url"],
-                        task["tiktok_video_id"],
-                        self.data_dirs["downloads"],
-                        **dl_kwargs,
-                    )
-                source_path = Path(dl_res["file_path"])
-                downloaded_path = source_path
-                self.db.update_task(task_id, expected_statuses=RUNNING_TASK_STATUSES, downloaded_path=str(source_path))
+                        else:
+                            async with open_bitbrowser_cdp_session(
+                                self.get_browser_adapter(),
+                                candidate_profile_ids=[bid],
+                                on_error=lambda msg: self.log_bus.warn(
+                                    f"下载阶段无法接入比特浏览器通道: {msg}",
+                                    browser_id=bid,
+                                    profile_name=profile_name,
+                                    task_id=task_id,
+                                    module="download",
+                                ),
+                            ) as cdp_ws:
+                                if cdp_ws:
+                                    dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                                dl_res = await asyncio.to_thread(
+                                    self._download_fn,
+                                    task["video_url"],
+                                    task["tiktok_video_id"],
+                                    self.data_dirs["downloads"],
+                                    **dl_kwargs,
+                                )
+                    else:
+                        dl_res = await asyncio.to_thread(
+                            self._download_fn,
+                            task["video_url"],
+                            task["tiktok_video_id"],
+                            self.data_dirs["downloads"],
+                            **dl_kwargs,
+                        )
+                    source_path = Path(dl_res["file_path"])
+                    downloaded_path = source_path
+                    with hold_media_lease(source_path):
+                        self.db.update_task(
+                            task_id, expected_statuses=RUNNING_TASK_STATUSES, downloaded_path=str(source_path)
+                        )
 
             if cancel_ev.is_set():
                 return
@@ -692,26 +724,28 @@ class AutomationScheduler:
                     task_id=task_id,
                     module="dedup",
                 )
-                dedup_res = await asyncio.to_thread(
-                    self._dedup_fn,
-                    source_path,
-                    out_file,
-                    dedup_opts,
-                    assets_dir=self.data_dirs["assets"],
-                    custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
-                    progress_cb=lambda pct, msg: _update_progress("deduping", pct, msg),
-                    cancel_event=cancel_ev,
-                )
-                upload_path = Path(dedup_res["output_path"])
-                processed_path = upload_path
-                applied_stages_str = " / ".join(dedup_res.get("applied_stages") or [])
-                self.db.update_task(
-                    task_id,
-                    expected_statuses=RUNNING_TASK_STATUSES,
-                    processed_path=str(upload_path),
-                    dedup_used=True,
-                    dedup_applied_stages=applied_stages_str,
-                )
+                with hold_media_lease(source_path), hold_media_lease(out_file):
+                    dedup_res = await asyncio.to_thread(
+                        self._dedup_fn,
+                        source_path,
+                        out_file,
+                        dedup_opts,
+                        assets_dir=self.data_dirs["assets"],
+                        custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
+                        progress_cb=lambda pct, msg: _update_progress("deduping", pct, msg),
+                        cancel_event=cancel_ev,
+                    )
+                    upload_path = Path(dedup_res["output_path"])
+                    processed_path = upload_path
+                    applied_stages_str = " / ".join(dedup_res.get("applied_stages") or [])
+                    with hold_media_lease(upload_path):
+                        self.db.update_task(
+                            task_id,
+                            expected_statuses=RUNNING_TASK_STATUSES,
+                            processed_path=str(upload_path),
+                            dedup_used=True,
+                            dedup_applied_stages=applied_stages_str,
+                        )
                 self.log_bus.success(
                     f"去重完成 ({dedup_res.get('encoder')} | {applied_stages_str})",
                     browser_id=bid,
@@ -800,13 +834,27 @@ class AutomationScheduler:
                 module="upload",
             )
 
-            # 6. Optional temp/local file cleanup
+            # 6. Optional temp/local file cleanup (atomic lease + active-task reference check under lock)
             if settings.get("auto_cleanup_after_upload") or pub_opts.get("cleanup_temp_files"):
                 for p in (downloaded_path, processed_path):
                     if p and p.is_file():
-                        p.unlink(missing_ok=True)
+                        vid_ref = str(task.get("tiktok_video_id") or "") if p == downloaded_path else ""
+                        try_unlink_unleased_media(
+                            p,
+                            is_referenced_fn=lambda _p=str(p), _v=vid_ref: self.db.is_media_file_referenced_by_active_tasks(
+                                _p, tiktok_video_id=_v, exclude_task_id=task_id
+                            ),
+                        )
             if task.get("local_source_path") and profile and profile.get("local_delete_after_upload"):
-                Path(task["local_source_path"]).unlink(missing_ok=True)
+                lp = Path(task["local_source_path"])
+                if lp.is_file():
+                    try_unlink_unleased_media(
+                        lp,
+                        is_referenced_fn=lambda _p=str(lp): self.db.is_media_file_referenced_by_active_tasks(
+                            _p, exclude_task_id=task_id
+                        ),
+                        fingerprint=local_fingerprint,
+                    )
 
         except Exception as exc:
             shot = getattr(exc, "screenshot_path", "")
@@ -814,7 +862,9 @@ class AutomationScheduler:
             raw_max = task.get("max_retries")
             max_retries = max(0, int(settings.get("max_retries", 3) if raw_max is None else raw_max))
             retry_count = max(0, min(int(task.get("retry_count") or 0), max_retries))
-            submission_uncertain = isinstance(exc, YouTubePublishConfirmationUnknown)
+            # Once Publish/Done submission has begun, NEVER auto-clear submission_uncertain or auto-retry
+            # on any post-submit error; require explicit human verification before retrying.
+            submission_uncertain = isinstance(exc, YouTubePublishConfirmationUnknown) or submitted
             can_retry = retry_count < max_retries and not submission_uncertain
             if can_retry:
                 retry_count += 1

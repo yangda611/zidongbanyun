@@ -1,24 +1,76 @@
 /** Centralized API client and WebSocket helper for zidongbanyun. */
 
 const BASE = '';
+const AUTH_STORAGE_KEY = 't2y_instance_token';
+
+export function getAuthToken() {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(AUTH_STORAGE_KEY) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    if (token) sessionStorage.setItem(AUTH_STORAGE_KEY, token);
+    else sessionStorage.removeItem(AUTH_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function authHeaders() {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function formatApiErrorDetail(body, fallback) {
+  const detail = body?.detail ?? body?.message;
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  if (Array.isArray(detail) && detail.length > 0) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((seg) => seg !== 'body' && seg !== 'query').join('.')
+            : '';
+          const msg = item.msg || item.message || JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('；');
+  }
+  if (detail && typeof detail === 'object') {
+    return detail.message || JSON.stringify(detail);
+  }
+  return fallback;
+}
 
 async function request(path, options = {}) {
   const res = await fetch(`${BASE}${path}`, {
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders(),
       ...(options.headers || {}),
     },
-    ...options,
   });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
       const body = await res.json();
-      detail = body.detail || body.message || detail;
+      detail = formatApiErrorDetail(body, detail);
     } catch {
       // ignore non-json error
     }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   const ct = res.headers.get('content-type') || '';
   if (ct.includes('application/json')) {
@@ -41,7 +93,11 @@ export const api = {
 
   // Profiles
   listProfiles: () => request('/api/profiles'),
-  saveProfile: (payload) => request('/api/profiles', { method: 'POST', body: JSON.stringify(payload) }),
+  saveProfile: (payload, { createOnly = false } = {}) =>
+    request(`/api/profiles${createOnly ? '?create_only=true' : ''}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   patchProfile: (id, payload) =>
     request(`/api/profiles/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteProfile: (id) => request(`/api/profiles/${id}`, { method: 'DELETE' }),
@@ -86,7 +142,11 @@ export const api = {
     request(`/api/tasks/queue${targetBrowserId ? `?target_browser_id=${encodeURIComponent(targetBrowserId)}` : ''}`),
   getHistory: (targetBrowserId = '') =>
     request(`/api/tasks/history${targetBrowserId ? `?target_browser_id=${encodeURIComponent(targetBrowserId)}` : ''}`),
-  retryTask: (id) => request(`/api/tasks/${id}/retry`, { method: 'POST' }),
+  retryTask: (id, confirmUncertain = false) =>
+    request(`/api/tasks/${id}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ confirm_uncertain: Boolean(confirmUncertain) }),
+    }),
   cancelTask: (id) => request(`/api/tasks/${id}/cancel`, { method: 'POST' }),
   prioritizeTask: (id) => request(`/api/tasks/${id}/prioritize`, { method: 'POST' }),
   screenshotUrl: (path) => {
@@ -124,18 +184,38 @@ export const api = {
   uploadCustomPip: async (file) => {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch(`${BASE}/api/settings/upload-pip`, { method: 'POST', body: fd });
+    const res = await fetch(`${BASE}/api/settings/upload-pip`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: fd,
+    });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
         const body = await res.json();
-        detail = body.detail || body.message || detail;
+        detail = formatApiErrorDetail(body, detail);
       } catch {
         // ignore
       }
-      throw new Error(detail);
+      const err = new Error(detail);
+      err.status = res.status;
+      throw err;
     }
     return res.json();
+  },
+  fetchBlobUrl: async (path) => {
+    const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+  pairSession: async (code) => {
+    const res = await request('/api/auth/pair', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    if (res?.token) setAuthToken(res.token);
+    return res;
   },
   openDataDir: (target = 'data') =>
     request('/api/settings/open-data-dir', {
@@ -150,22 +230,43 @@ export const api = {
     const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
     return request(`/api/settings/update/check${qs}`);
   },
+  issueWsTicket: () => request('/api/auth/ws-ticket', { method: 'POST' }),
   applyUpdate: (payload = {}) =>
     request('/api/settings/update/apply', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ repo: payload?.repo || '' }),
     }),
 };
 
 export function createEventsSocket(onEvent) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${window.location.host}/ws/events`;
+  const baseUrl = `${proto}//${window.location.host}/ws/events`;
   let ws = null;
   let closed = false;
   let retryTimer = null;
 
-  function connect() {
+  function scheduleReconnect() {
+    if (!closed && !retryTimer) {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, 2500);
+    }
+  }
+
+  async function connect() {
     if (closed) return;
+    let url = baseUrl;
+    try {
+      const ticketRes = await api.issueWsTicket();
+      if (closed) return;
+      if (ticketRes?.ticket) {
+        url = `${baseUrl}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+      }
+    } catch {
+      scheduleReconnect();
+      return;
+    }
     ws = new WebSocket(url);
     ws.onmessage = (ev) => {
       try {
@@ -176,9 +277,7 @@ export function createEventsSocket(onEvent) {
       }
     };
     ws.onclose = () => {
-      if (!closed) {
-        retryTimer = setTimeout(connect, 2500);
-      }
+      scheduleReconnect();
     };
     ws.onerror = () => {
       try {
@@ -192,7 +291,10 @@ export function createEventsSocket(onEvent) {
   connect();
   return () => {
     closed = true;
-    if (retryTimer) clearTimeout(retryTimer);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (ws) ws.close();
   };
 }

@@ -19,7 +19,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { api, createEventsSocket } from './api';
+import { api, createEventsSocket, getAuthToken, setAuthToken } from './api';
 import DashboardView from './components/DashboardView';
 import ProfilesView from './components/ProfilesView';
 import BacklogView from './components/BacklogView';
@@ -53,8 +53,9 @@ export default function App() {
   const [settings, setSettings] = useState(null);
   const [logs, setLogs] = useState([]);
   const [liveTaskUpdate, setLiveTaskUpdate] = useState(null);
+  const [wsInitSeq, setWsInitSeq] = useState(0);
   const [ffmpegInstallProgress, setFfmpegInstallProgress] = useState(null);
-  const [appVersion, setAppVersion] = useState('1.0.0');
+  const [appVersion, setAppVersion] = useState('1.0.1');
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateProgress, setUpdateProgress] = useState(null);
@@ -63,6 +64,10 @@ export default function App() {
   const autoCheckedRef = useRef(false);
   const [backlogBrowserFilter, setBacklogBrowserFilter] = useState('');
   const [toasts, setToasts] = useState([]);
+  const [authStatus, setAuthStatus] = useState('checking'); // checking | ready | pairing
+  const [pairCodeInput, setPairCodeInput] = useState('');
+  const [pairError, setPairError] = useState('');
+  const [pairing, setPairing] = useState(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -99,12 +104,57 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    async function bootstrapAuth() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const bootCode = params.get('boot');
+        if (bootCode) {
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          try {
+            await api.pairSession(bootCode);
+            if (!cancelled) setAuthStatus('ready');
+            return;
+          } catch (err) {
+            if (!cancelled) {
+              setPairError(err.message || '一次性启动码已失效，请输入终端配对码');
+              setAuthStatus('pairing');
+            }
+            return;
+          }
+        }
+        const health = await api.getHealth();
+        if (cancelled) return;
+        if (health?.version) setAppVersion(health.version);
+        if (!health?.auth_required) {
+          setAuthStatus('ready');
+          return;
+        }
+        if (getAuthToken() && health?.data_dir) {
+          setAuthStatus('ready');
+          return;
+        }
+        setAuthToken('');
+        setAuthStatus('pairing');
+      } catch {
+        if (!cancelled) setAuthStatus('ready');
+      }
+    }
+    bootstrapAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authStatus !== 'ready') return;
     refreshAll();
     const closeSocket = createEventsSocket((msg) => {
       if (msg.type === 'init') {
         setLogs(msg.data?.logs || []);
         if (msg.data?.stats) setStats(msg.data.stats);
         if (msg.data?.scheduler) setScheduler(msg.data.scheduler);
+        setWsInitSeq((seq) => seq + 1);
       } else if (msg.type === 'log') {
         setLogs((prev) => [...prev.slice(-1500), msg.data]);
       } else if (msg.type === 'stats_update') {
@@ -120,13 +170,31 @@ export default function App() {
       }
     });
     return closeSocket;
-  }, [refreshAll]);
+  }, [authStatus, refreshAll]);
 
   useEffect(() => {
+    if (authStatus !== 'ready') return;
     if (activeTab === 'dashboard' || activeTab === 'profiles') {
       refreshAll();
     }
-  }, [activeTab, refreshAll]);
+  }, [authStatus, activeTab, refreshAll]);
+
+  const handlePairSubmit = async (e) => {
+    e.preventDefault();
+    const code = pairCodeInput.trim();
+    if (!code) return;
+    setPairing(true);
+    setPairError('');
+    try {
+      await api.pairSession(code);
+      setPairCodeInput('');
+      setAuthStatus('ready');
+    } catch (err) {
+      setPairError(err.message || '配对码无效');
+    } finally {
+      setPairing(false);
+    }
+  };
 
   const handleCheckUpdate = useCallback(
     async ({ silent = false, repo = '' } = {}) => {
@@ -151,31 +219,29 @@ export default function App() {
     [appVersion, notify]
   );
 
+  const hasSettings = settings !== null;
+  const autoCheckEnabled = settings?.auto_check_update !== false;
+
   useEffect(() => {
-    if (!settings || autoCheckedRef.current) return;
-    if (settings.auto_check_update === false) {
+    if (!hasSettings || autoCheckedRef.current) return;
+    if (!autoCheckEnabled) {
       autoCheckedRef.current = true;
       return;
     }
-    autoCheckedRef.current = true;
     const timer = setTimeout(() => {
+      autoCheckedRef.current = true;
       handleCheckUpdate({ silent: true });
     }, 1800);
     return () => clearTimeout(timer);
-  }, [settings, handleCheckUpdate]);
+  }, [hasSettings, autoCheckEnabled, handleCheckUpdate]);
 
   const handleApplyUpdate = async () => {
     if (!updateInfo) return;
     setApplyingUpdate(true);
-    setUpdateProgress({ stage: 'downloading', progress: 2, message: '正在准备下载更新包...' });
+    setUpdateProgress({ stage: 'checking', progress: 1, message: '正在核验官方 Release 与校验文件...' });
     try {
-      await api.applyUpdate({
-        download_url: updateInfo.download_url || '',
-        asset_name: updateInfo.asset_name || '',
-        sha256_url: updateInfo.sha256_url || '',
-        repo: updateInfo.repo || '',
-      });
-      notify('更新包已就绪，T2Y 即将自动关闭并重启至新版本…', 'success');
+      await api.applyUpdate({ repo: updateInfo.repo || '' });
+      notify('更新包已校验就绪，T2Y 即将自动关闭并重启至新版本…', 'success');
     } catch (err) {
       notify(err.message, 'error');
       setApplyingUpdate(false);
@@ -232,6 +298,38 @@ export default function App() {
   }, []);
 
   const showOnboardingCard = !onboardingCompleted || wizardOpenManual;
+
+  if (authStatus !== 'ready') {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[var(--sidebar)] text-[var(--text)] p-4">
+        {authStatus === 'checking' ? (
+          <div className="text-[13px] text-[var(--muted)]">正在验证本地实例会话…</div>
+        ) : (
+          <form onSubmit={handlePairSubmit} className="panel p-6 w-full max-w-sm space-y-4 shadow-md">
+            <div className="space-y-1">
+              <h1 className="text-[17px] font-bold">T2Y 本地控制台配对</h1>
+              <p className="text-[12.5px] text-[var(--muted)] leading-relaxed">
+                为防止本机其他端口或进程越权调用，请输入启动终端中显示的配对码（按当前端口 Origin 独立隔离）。
+              </p>
+            </div>
+            <input
+              type="password"
+              value={pairCodeInput}
+              onChange={(e) => setPairCodeInput(e.target.value)}
+              placeholder="粘贴配对码…"
+              autoComplete="off"
+              required
+              className="input-field t2y-mono"
+            />
+            {pairError && <div className="text-[12px] text-[var(--red)]">{pairError}</div>}
+            <button type="submit" disabled={pairing} className="btn-primary w-full">
+              {pairing ? '验证中…' : '验证并进入'}
+            </button>
+          </form>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="h-screen grid grid-cols-[60px_minmax(0,1fr)] lg:grid-cols-[216px_minmax(0,1fr)] bg-[var(--canvas)] text-[var(--text)] overflow-hidden">
@@ -413,6 +511,7 @@ export default function App() {
                 scheduler={scheduler}
                 onRefresh={refreshAll}
                 liveTaskUpdates={liveTaskUpdate}
+                wsInitSeq={wsInitSeq}
                 notify={notify}
               />
             </div>

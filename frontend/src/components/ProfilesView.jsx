@@ -26,8 +26,9 @@ function StatusChip({ profile, onShowDetail }) {
       ? { label: '异常', cls: 'chip-red' }
       : { label: '未检测', cls: '' };
 
+  const channelName = profile.account_channel_name || profile.channel_name || '';
   const tip = [
-    profile.channel_name ? `频道：${profile.channel_name}` : null,
+    channelName ? `频道：${channelName}` : null,
     profile.account_status_detail || '点击查看详情',
   ]
     .filter(Boolean)
@@ -96,7 +97,7 @@ export default function ProfilesView({
   const [pipPresets, setPipPresets] = useState(['auto', 'meadow_sky', 'ocean_sunset', 'alpine_mist']);
   const fileInputRef = useRef(null);
 
-  useEffect(() => {
+  const refreshPipPresets = () => {
     api
       .getFfmpegStatus()
       .then((info) => {
@@ -105,16 +106,40 @@ export default function ProfilesView({
         }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshPipPresets();
   }, []);
 
   const openEditModal = (profile = null) => {
+    refreshPipPresets();
+    const globalPub = {
+      ...EMPTY_PROFILE.publish_options,
+      ...(settings?.publish_options || {}),
+    };
     if (!profile) {
-      setEditing({ ...EMPTY_PROFILE });
+      setEditing({
+        ...EMPTY_PROFILE,
+        publish_options: { ...globalPub },
+        _publish_overrides: {},
+        _orig_creators_text: '',
+        _orig_creators_map: {},
+      });
       return;
     }
-    const lines = (profile.creators || []).map((c) =>
+    const existingCreators = profile.creators || [];
+    const lines = existingCreators.map((c) =>
       c.username ? `${c.sec_uid} | ${c.username}` : c.sec_uid
     );
+    const creatorsText = lines.join('\n');
+    const creatorsMap = {};
+    for (const c of existingCreators) {
+      if (c.sec_uid) creatorsMap[c.sec_uid] = c;
+    }
+    const existingOverrides = profile.publish_options && typeof profile.publish_options === 'object'
+      ? { ...profile.publish_options }
+      : {};
     const rawLimit = Number(profile.daily_total_limit || 0);
     setEditing({
       ...EMPTY_PROFILE,
@@ -128,12 +153,22 @@ export default function ProfilesView({
           : 'off',
       dedup_options: profile.dedup_options || settings?.dedup_options || DEFAULT_DEDUP_OPTS,
       publish_options: {
-        ...EMPTY_PROFILE.publish_options,
-        ...(settings?.publish_options || {}),
-        ...(profile.publish_options || {}),
+        ...globalPub,
+        ...existingOverrides,
       },
-      creators_text: lines.join('\n'),
+      _publish_overrides: existingOverrides,
+      creators_text: creatorsText,
+      _orig_creators_text: creatorsText,
+      _orig_creators_map: creatorsMap,
     });
+  };
+
+  const updateEditingPub = (patch) => {
+    setEditing((cur) => ({
+      ...cur,
+      publish_options: { ...cur.publish_options, ...patch },
+      _publish_overrides: { ...(cur._publish_overrides || {}), ...patch },
+    }));
   };
 
   const handleSave = async (e) => {
@@ -142,13 +177,23 @@ export default function ProfilesView({
       notify('请填写比特浏览器窗口 ID', 'warn');
       return;
     }
+    const creatorsChanged = !editing.id || editing.creators_text !== editing._orig_creators_text;
+    const origMap = editing._orig_creators_map || {};
     const creators = editing.creators_text
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean)
       .map((line) => {
         const [sec, uname] = line.split('|').map((s) => s.trim());
-        return { sec_uid: sec, username: uname || '' };
+        const prev = origMap[sec];
+        return {
+          sec_uid: sec,
+          username: uname || prev?.username || '',
+          display_name: prev?.display_name || '',
+          avatar_url: prev?.avatar_url || '',
+          video_count: Number(prev?.video_count || 0),
+          enabled: prev ? Boolean(prev.enabled) : true,
+        };
       });
 
     const parsedLimit =
@@ -156,32 +201,54 @@ export default function ProfilesView({
         ? 0
         : Math.max(0, Number(editing.daily_total_limit) || 0);
 
+    const overrides = { ...(editing._publish_overrides || {}) };
+    if ('schedule_delay_minutes' in overrides) {
+      const rawDelay = String(overrides.schedule_delay_minutes ?? '').trim();
+      if (rawDelay === '') {
+        delete overrides.schedule_delay_minutes;
+      } else {
+        overrides.schedule_delay_minutes = Math.max(15, Math.min(43200, Math.round(Number(rawDelay) || 60)));
+      }
+    }
+    const pubPayload = Object.keys(overrides).length > 0 ? overrides : null;
+
     const payload = {
-      browser_id: editing.browser_id.trim(),
       name: editing.name,
       group_name: editing.group_name,
       remark: editing.remark,
       proxy_info: editing.proxy_info,
       enabled: editing.enabled,
-      daily_backlog_quota: Number(editing.daily_backlog_quota || 0),
+      daily_backlog_quota: Math.max(0, Number(editing.daily_backlog_quota || 0)),
       daily_total_limit: parsedLimit,
       publish_window_start: editing.publish_window_start,
       publish_window_end: editing.publish_window_end,
-      min_interval_minutes: Number(editing.min_interval_minutes || 0),
-      interval_jitter_minutes: Number(editing.interval_jitter_minutes || 0),
+      min_interval_minutes: Math.max(0, Number(editing.min_interval_minutes || 0)),
+      interval_jitter_minutes: Math.max(0, Number(editing.interval_jitter_minutes || 0)),
       backlog_sort_order: editing.backlog_sort_order,
       dedup_enabled: editing.dedup_mode === 'inherit' ? null : editing.dedup_mode === 'on',
       dedup_options: editing.dedup_mode === 'on' ? editing.dedup_options : null,
-      publish_options: editing.publish_options,
+      publish_options: pubPayload,
       local_upload_enabled: editing.local_upload_enabled,
       local_upload_dir: editing.local_upload_dir,
       local_delete_after_upload: editing.local_delete_after_upload,
-      creators,
     };
+    if (editing.dedup_mode === 'inherit' && editing.id) {
+      payload.clear_dedup_override = true;
+    }
+    if (creatorsChanged) {
+      payload.creators = creators;
+    }
 
     setBusy(true);
     try {
-      await api.saveProfile(payload);
+      if (editing.id) {
+        await api.patchProfile(editing.id, payload);
+      } else {
+        await api.saveProfile(
+          { browser_id: editing.browser_id.trim(), ...payload },
+          { createOnly: true }
+        );
+      }
       notify('窗口配置已保存', 'success');
       setEditing(null);
       await onRefresh();
@@ -388,7 +455,9 @@ export default function ProfilesView({
                         <div className="font-semibold">{p.name || '未命名窗口'}</div>
                         <div className="t2y-mono text-[11px] text-[var(--muted)]">
                           {p.browser_id}
-                          {p.channel_name ? ` · ${p.channel_name}` : ''}
+                          {p.account_channel_name || p.channel_name
+                            ? ` · ${p.account_channel_name || p.channel_name}`
+                            : ''}
                         </div>
                       </td>
                       <td className="t2y-mono text-[11.5px] text-[var(--muted)]">
@@ -530,7 +599,9 @@ export default function ProfilesView({
               </div>
               <div className="flex justify-between">
                 <span className="text-[var(--muted)]">频道名称</span>
-                <span className="font-medium">{detailProfile.channel_name || '—'}</span>
+                <span className="font-medium">
+                  {detailProfile.account_channel_name || detailProfile.channel_name || '—'}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[var(--muted)]">最近检测</span>
@@ -590,12 +661,15 @@ export default function ProfilesView({
               {/* Basic Info */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[12px] font-semibold">比特浏览器窗口 ID *</label>
+                  <label className="text-[12px] font-semibold">
+                    比特浏览器窗口 ID *{editing.id ? '（已锁定）' : ''}
+                  </label>
                   <input
                     required
+                    disabled={Boolean(editing.id)}
                     value={editing.browser_id}
                     onChange={(e) => setEditing({ ...editing, browser_id: e.target.value })}
-                    className="input-field t2y-mono"
+                    className={`input-field t2y-mono ${editing.id ? 'opacity-60 cursor-not-allowed' : ''}`}
                     placeholder="例如 02053cbfcca44ab..."
                   />
                 </div>
@@ -792,18 +866,34 @@ export default function ProfilesView({
                   <div className="space-y-1">
                     <label className="text-[12px] font-semibold">可见性</label>
                     <select
-                      value={editing.publish_options.visibility}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          publish_options: {
-                            ...editing.publish_options,
-                            visibility: e.target.value,
-                          },
-                        })
+                      value={
+                        'visibility' in (editing._publish_overrides || {})
+                          ? editing.publish_options.visibility
+                          : '__inherit__'
                       }
+                      onChange={(e) => {
+                        if (e.target.value === '__inherit__') {
+                          setEditing((cur) => {
+                            const nextOv = { ...(cur._publish_overrides || {}) };
+                            delete nextOv.visibility;
+                            return {
+                              ...cur,
+                              _publish_overrides: nextOv,
+                              publish_options: {
+                                ...cur.publish_options,
+                                visibility: settings?.publish_options?.visibility || 'public',
+                              },
+                            };
+                          });
+                        } else {
+                          updateEditingPub({ visibility: e.target.value });
+                        }
+                      }}
                       className="input-field"
                     >
+                      <option value="__inherit__">
+                        继承全局（{settings?.publish_options?.visibility || 'public'}）
+                      </option>
                       <option value="public">公开 (Public)</option>
                       <option value="unlisted">不公开列出 (Unlisted)</option>
                       <option value="private">私享 (Private)</option>
@@ -814,15 +904,7 @@ export default function ProfilesView({
                     <label className="text-[12px] font-semibold">标题前缀</label>
                     <input
                       value={editing.publish_options.title_prefix || ''}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          publish_options: {
-                            ...editing.publish_options,
-                            title_prefix: e.target.value,
-                          },
-                        })
-                      }
+                      onChange={(e) => updateEditingPub({ title_prefix: e.target.value })}
                       className="input-field"
                     />
                   </div>
@@ -830,19 +912,34 @@ export default function ProfilesView({
                     <label className="text-[12px] font-semibold">标题后缀</label>
                     <input
                       value={editing.publish_options.title_suffix || ''}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          publish_options: {
-                            ...editing.publish_options,
-                            title_suffix: e.target.value,
-                          },
-                        })
-                      }
+                      onChange={(e) => updateEditingPub({ title_suffix: e.target.value })}
                       className="input-field"
                     />
                   </div>
                 </div>
+
+                {editing.publish_options.visibility === 'schedule' && (
+                  <div className="max-w-xs space-y-1">
+                    <label className="text-[12px] font-semibold">
+                      定时发布延迟（分钟，最少 15）
+                    </label>
+                    <input
+                      type="number"
+                      min="15"
+                      max="43200"
+                      value={
+                        'schedule_delay_minutes' in (editing._publish_overrides || {})
+                          ? editing._publish_overrides.schedule_delay_minutes ?? ''
+                          : ''
+                      }
+                      onChange={(e) =>
+                        updateEditingPub({ schedule_delay_minutes: e.target.value })
+                      }
+                      placeholder={`继承全局（${settings?.publish_options?.schedule_delay_minutes ?? 60} 分钟）`}
+                      className="input-field t2y-mono"
+                    />
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-4 text-[12px]">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -850,13 +947,7 @@ export default function ProfilesView({
                       type="checkbox"
                       checked={Boolean(editing.publish_options.auto_close_window)}
                       onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          publish_options: {
-                            ...editing.publish_options,
-                            auto_close_window: e.target.checked,
-                          },
-                        })
+                        updateEditingPub({ auto_close_window: e.target.checked })
                       }
                     />
                     发布后自动关闭窗口
@@ -866,13 +957,7 @@ export default function ProfilesView({
                       type="checkbox"
                       checked={Boolean(editing.publish_options.append_shorts_tag)}
                       onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          publish_options: {
-                            ...editing.publish_options,
-                            append_shorts_tag: e.target.checked,
-                          },
-                        })
+                        updateEditingPub({ append_shorts_tag: e.target.checked })
                       }
                     />
                     标题追加 #Shorts

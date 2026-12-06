@@ -314,6 +314,7 @@ async def test_worker_pipeline_original_upload_and_failure_screenshot(tmp_path: 
 async def test_worker_stops_incrementing_retry_count_at_limit(tmp_path: Path):
     dirs = ensure_data_subdirs(tmp_path)
     db = Database(dirs["data"] / "app.db")
+    db.upsert_profile({"browser_id": "win", "name": "Win", "enabled": True})
     log_bus = LogBus(dirs["logs"])
     source = tmp_path / "clip.mp4"
     source.write_bytes(b"video")
@@ -413,6 +414,7 @@ async def test_cancelled_local_file_stays_out_of_scan_until_manual_retry(tmp_pat
 async def test_cancelled_upload_rejects_late_updates_even_when_retried(tmp_path: Path):
     dirs = ensure_data_subdirs(tmp_path)
     db = Database(dirs["data"] / "app.db")
+    db.upsert_profile({"browser_id": "win", "name": "Win", "enabled": True})
     log_bus = LogBus(dirs["logs"])
     source = tmp_path / "clip.mp4"
     source.write_bytes(b"video")
@@ -453,6 +455,7 @@ async def test_cancelled_upload_rejects_late_updates_even_when_retried(tmp_path:
 async def test_cancel_after_final_submission_cannot_hide_published_video(tmp_path: Path):
     dirs = ensure_data_subdirs(tmp_path)
     db = Database(dirs["data"] / "app.db")
+    db.upsert_profile({"browser_id": "win", "name": "Win", "enabled": True})
     log_bus = LogBus(dirs["logs"])
     source = tmp_path / "clip.mp4"
     source.write_bytes(b"video")
@@ -524,7 +527,11 @@ async def test_uncertain_submission_stays_out_of_scan_until_manual_retry(tmp_pat
     assert not db.is_published("win", original["tiktok_video_id"])
     assert scheduler.dispatch_backlog_once(now_local=now + timedelta(days=1)) == []
     assert db.list_tasks()["total"] == 1
-    assert retry_task(original["id"], ctx)["task"]["status"] == "pending"
+    with pytest.raises(HTTPException, match="待核实") as uncertain_conflict:
+        retry_task(original["id"], ctx)
+    assert uncertain_conflict.value.status_code == 409
+    assert db.get_task(original["id"])["submission_uncertain"] is True
+    assert retry_task(original["id"], ctx, confirm_uncertain=True)["task"]["status"] == "pending"
 
 
 def test_retry_rejects_another_active_or_published_task_for_same_video(tmp_path: Path):

@@ -3,9 +3,20 @@ chcp 65001 >nul
 cd /d "%~dp0.."
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/3] 首次运行，正在创建 Python 虚拟环境并安装依赖（使用阿里云镜像）...
+    echo [1/3] 首次运行，正在创建 Python 虚拟环境...
     python -m venv .venv
+    if %ERRORLEVEL% neq 0 ( pause & exit /b %ERRORLEVEL% )
+)
+
+if not exist ".venv\.deps_installed" (
+    echo [1/3] 正在安装 Python 依赖（使用阿里云镜像）...
     .venv\Scripts\python.exe -m pip install -i https://mirrors.aliyun.com/pypi/simple -r requirements.txt
+    if %ERRORLEVEL% neq 0 (
+        echo [错误] 依赖安装失败，请检查网络后重试。
+        pause
+        exit /b %ERRORLEVEL%
+    )
+    echo ok > ".venv\.deps_installed"
 )
 
 if not exist "frontend\dist\index.html" (

@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 class YouTubeUploadError(Exception):
     """Raised when YouTube Shorts upload fails; optionally carries error screenshot path."""
 
-    def __init__(self, message: str, screenshot_path: str = ""):
+    def __init__(self, message: str, screenshot_path: str = "", *, explicit_studio_error: bool = False):
         super().__init__(message)
         self.screenshot_path = screenshot_path
+        self.explicit_studio_error = explicit_studio_error
 
 
 class YouTubeUploadCancelled(YouTubeUploadError):
@@ -514,7 +515,10 @@ async def check_youtube_account_status(
     except Exception as exc:
         return AccountCheckResult(status="abnormal", detail=f"CDP 接管或检测异常: {exc}")
     finally:
-        keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
+        if hasattr(browser_adapter, "is_profile_headless"):
+            keep_headless_warm = bool(browser_adapter.is_profile_headless(browser_id))
+        else:
+            keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
         if close_after and not was_already_open and not keep_headless_warm:
             await browser_adapter.close_profile(browser_id)
 
@@ -624,7 +628,8 @@ async def upload_youtube_short(
                 _check_upload_cancelled(cancel_event)
                 done_btn = page.locator("#done-button").first
                 await done_btn.click(trial=True, timeout=10000)
-                _raise_upload_notice_error(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+                pre_submit_notices = set(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+                _raise_upload_notice_error(list(pre_submit_notices))
                 if not await _is_visibility_selected(_visibility_radio(page, visibility)):
                     raise YouTubeUploadError(f"YouTube 可见性选项 {visibility} 已失去选中状态，已停止提交")
                 if not await _is_upload_button_ready(done_btn):
@@ -634,7 +639,9 @@ async def upload_youtube_short(
                     raise YouTubeUploadCancelled("发布任务已取消")
                 try:
                     await done_btn.click(timeout=10000)
-                    final_url = await _wait_for_publish_confirmation(page, video_url=video_url)
+                    final_url = await _wait_for_publish_confirmation(
+                        page, video_url=video_url, pre_submit_notices=pre_submit_notices
+                    )
                 except YouTubeUploadError:
                     raise
                 except Exception as exc:
@@ -671,7 +678,10 @@ async def upload_youtube_short(
                 except Exception:
                     pass
     finally:
-        keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
+        if hasattr(browser_adapter, "is_profile_headless"):
+            keep_headless_warm = bool(browser_adapter.is_profile_headless(browser_id))
+        else:
+            keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
         if auto_close and not was_already_open and not keep_headless_warm:
             await browser_adapter.close_profile(browser_id)
 
@@ -792,6 +802,24 @@ async def _fill_details(page: Any, *, title: str, description: str, opts: dict[s
     if await kid_radio.is_visible(timeout=5000):
         await kid_radio.click()
 
+    # Optional playlist selection (rendered above "Show more" in YouTube Studio; match exact name first)
+    playlist_name = str(opts.get("playlist") or "").strip()
+    if playlist_name:
+        try:
+            pl_trigger = page.locator("ytcp-video-metadata-playlists ytcp-dropdown-trigger, #playlist-dropdown").first
+            if await pl_trigger.is_visible(timeout=2000):
+                await pl_trigger.click()
+                await asyncio.sleep(0.5)
+                exact_pat = re.compile(rf"^\s*{re.escape(playlist_name)}\s*$")
+                item = page.locator("ytcp-checkbox-label").filter(has_text=exact_pat).first
+                if await item.is_visible(timeout=2000):
+                    await item.click()
+                    done_pl = page.locator("ytcp-button.done-button, button:has-text('Done'), button:has-text('完成')").first
+                    if await done_pl.is_visible(timeout=1500):
+                        await done_pl.click()
+        except Exception:
+            pass
+
     # Expand "Show more" only if advanced options are enabled
     need_more = bool(
         opts.get("altered_content")
@@ -819,23 +847,6 @@ async def _fill_details(page: Any, *, title: str, description: str, opts: dict[s
             if await tag_input.is_visible(timeout=2500):
                 await tag_input.fill(",".join(str(t).strip() for t in tags if str(t).strip()))
                 await tag_input.press("Enter")
-
-        # Optional playlist selection (best-effort)
-        playlist_name = str(opts.get("playlist") or "").strip()
-        if playlist_name:
-            try:
-                pl_trigger = page.locator("ytcp-video-metadata-playlists ytcp-dropdown-trigger, #playlist-dropdown").first
-                if await pl_trigger.is_visible(timeout=2000):
-                    await pl_trigger.click()
-                    await asyncio.sleep(0.5)
-                    item = page.locator(f"ytcp-checkbox-label:has-text('{playlist_name}')").first
-                    if await item.is_visible(timeout=2000):
-                        await item.click()
-                        done_pl = page.locator("ytcp-button.done-button, button:has-text('Done'), button:has-text('完成')").first
-                        if await done_pl.is_visible(timeout=1500):
-                            await done_pl.click()
-            except Exception:
-                pass
 
         # Optional comments policy (best-effort)
         comments_mode = str(opts.get("comments_mode") or "allow_all").strip()
@@ -1032,6 +1043,39 @@ PUBLISH_CONFIRMATION_TEXT = re.compile(
     r"\bvideo processing\b|\bwe(?:['’]re| are) still processing your video\b|\byour video will be live\b",
     re.IGNORECASE,
 )
+EXPLICIT_PUBLISHED_TEXT = re.compile(
+    r"\bvideo (?:(?:has been|was|is) )?(?:published|saved|scheduled)\b|"
+    r"视频已(?:发布|保存|安排|定时)|影片已(?:發布|發佈|發表|儲存|排程)|"
+    r"(?:^|\n)\s*(?:已发布|已保存|已安排发布时间|已儲存|已排程)\s*(?:$|\n)",
+    re.IGNORECASE,
+)
+_YT_URL_IN_TEXT = re.compile(r"https?://(?:youtu\.be/[^\s\"'<>]+|(?:www\.|m\.)?youtube\.com/[^\s\"'<>]+)", re.IGNORECASE)
+
+
+def _extract_youtube_video_id(url: str) -> str:
+    if not url:
+        return ""
+    host, path = _landing_site(url)
+    if host == "youtu.be":
+        seg = path.strip("/").split("/", 1)[0]
+        return seg
+    if host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+        if path.startswith("/shorts/"):
+            return path[len("/shorts/"):].strip("/").split("/", 1)[0]
+        if path == "/watch":
+            vals = parse_qs(urlsplit(url).query).get("v")
+            return (vals[0] if vals else "").strip()
+    return ""
+
+
+def _notice_targets_other_video(text: str, target_vid: str) -> bool:
+    if not target_vid or not text:
+        return False
+    found_ids = {_extract_youtube_video_id(m.group(0)) for m in _YT_URL_IN_TEXT.finditer(text)}
+    found_ids.discard("")
+    return bool(found_ids) and target_vid not in found_ids
+
+
 UPLOAD_COMPLETE_TEXT = (
     "checks complete", "check complete", "processing complete", "finished processing", "no issues found",
     "检查完毕", "检查完成", "处理完毕", "处理完成", "未发现问题", "檢查完畢", "處理完成", "未發現問題",
@@ -1075,12 +1119,24 @@ async def _visible_studio_texts(page: Any, selector: str) -> list[str]:
     return texts
 
 
-def _raise_upload_notice_error(notices: list[str]) -> None:
+def _raise_upload_notice_error(
+    notices: list[str],
+    *,
+    post_submit: bool = False,
+    target_vid: str = "",
+) -> None:
     for notice in notices:
+        if target_vid and _notice_targets_other_video(notice, target_vid):
+            continue
         match = UPLOAD_ERROR_TEXT.search(notice)
         if match:
             line = notice[notice.rfind("\n", 0, match.start()) + 1:].splitlines()[0].strip()
-            raise YouTubeUploadError(f"YouTube 提示上传或发布失败：{line[:160]}")
+            # Never auto-clear submission_uncertain once Publish/Done has been clicked: a page-level
+            # notice cannot reliably prove YouTube did not accept the commit.
+            raise YouTubeUploadError(
+                f"YouTube 提示上传或发布失败：{line[:160]}",
+                explicit_studio_error=not post_submit,
+            )
 
 
 async def _is_upload_button_ready(button: Any) -> bool:
@@ -1140,27 +1196,55 @@ async def _wait_for_upload_ready(
     raise YouTubeUploadError(f"等待 YouTube 上传与处理超时（超过 {timeout_seconds} 秒）")
 
 
-async def _wait_for_publish_confirmation(page: Any, *, video_url: str = "", timeout_seconds: float = 45) -> str:
+async def _wait_for_publish_confirmation(
+    page: Any,
+    *,
+    video_url: str = "",
+    timeout_seconds: float = 45,
+    pre_submit_notices: set[str] | None = None,
+) -> str:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     confirmed_since: float | None = None
-    closed_since: float | None = None
+    baseline_notices = pre_submit_notices or set()
+    target_vid = _extract_youtube_video_id(video_url)
     while loop.time() < deadline:
         if page.is_closed() or _landing_site(page.url)[0] != "studio.youtube.com":
             raise YouTubePublishConfirmationUnknown(
                 f"YouTube 确认发布前页面异常离开 Studio ({_landing_description(page.url)})"
             )
         notices = await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR)
-        _raise_upload_notice_error(notices)
+        done_visible = await _any_visible(page, "#done-button:visible")
+        upload_dialog_visible = await _any_visible(page, UPLOAD_DIALOG_SELECTOR)
+        publish_dialog_visible = await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
+        post_url = await _extract_studio_video_url(page, after_submission=True)
+        post_vid = _extract_youtube_video_id(post_url)
+        url_mismatch = bool(target_vid and post_vid and post_vid != target_vid)
+        _raise_upload_notice_error(
+            notices,
+            post_submit=True,
+            target_vid=target_vid,
+        )
 
         now = loop.time()
-        done_visible = await _any_visible(page, "#done-button:visible")
-        publish_dialog_visible = await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
-        # Dedicated post-submit modals (ytcp-video-share-dialog / ytcp-uploads-still-processing-dialog)
-        # render on top of the upload wizard while the underlying #done-button can remain mounted behind
-        # the backdrop. Generic notice text still requires #done-button to disappear first.
-        confirmed = publish_dialog_visible or (
-            not done_visible and any(PUBLISH_CONFIRMATION_TEXT.search(text) for text in notices)
+        # Require positive post-submit confirmation bound to this upload's video ID (never accept a mismatched video):
+        # 1) Dedicated post-submit modal (share / still-processing dialog) whose link does not belong to another video, OR
+        # 2) Active upload dialog transitioned past Done with a NEW confirmation notice, OR
+        # 3) Explicit post-publish notice (not generic background "Video processing") when not pointing to another video.
+        fresh_notices = [
+            text
+            for text in notices
+            if text not in baseline_notices and not _notice_targets_other_video(text, target_vid)
+        ]
+        confirmed = (not url_mismatch) and (
+            publish_dialog_visible
+            or (
+                not done_visible
+                and (
+                    (upload_dialog_visible and any(PUBLISH_CONFIRMATION_TEXT.search(text) for text in fresh_notices))
+                    or any(EXPLICIT_PUBLISHED_TEXT.search(text) for text in fresh_notices)
+                )
+            )
         )
         if not confirmed:
             confirmed_since = None
@@ -1169,20 +1253,20 @@ async def _wait_for_publish_confirmation(page: Any, *, video_url: str = "", time
         elif now - confirmed_since >= 1.0:
             break
 
-        if done_visible or (not publish_dialog_visible and await _any_visible(page, UPLOAD_DIALOG_SELECTOR)):
-            closed_since = None
-        elif closed_since is None:
-            closed_since = now
-        elif now - closed_since >= 3.0:
-            break
-
         await asyncio.sleep(min(0.5, max(0.0, deadline - loop.time())))
     else:
-        raise YouTubePublishConfirmationUnknown(f"未收到 YouTube 发布确认，上传弹窗未正常关闭（超过 {timeout_seconds} 秒）")
+        raise YouTubePublishConfirmationUnknown(f"未收到 YouTube 发布确认（缺少正向确认信号，超过 {timeout_seconds} 秒）")
 
     final_url = video_url
     try:
-        final_url = await _extract_studio_video_url(page, after_submission=True) or video_url
+        extracted_url = await _extract_studio_video_url(page, after_submission=True)
+        if extracted_url:
+            extracted_vid = _extract_youtube_video_id(extracted_url)
+            if target_vid and extracted_vid and extracted_vid != target_vid:
+                raise YouTubePublishConfirmationUnknown(
+                    f"YouTube 确认弹窗返回的视频 ID ({extracted_vid}) 与本次提交目标 ({target_vid}) 不一致，结果待核实"
+                )
+            final_url = extracted_url
         for proc_sel in (PROCESSING_DIALOG_SELECTOR, PROCESSING_DIALOG_ALL_SELECTOR):
             if await _any_visible(page, proc_sel):
                 for dlg in await page.locator(proc_sel).all():
@@ -1192,6 +1276,8 @@ async def _wait_for_publish_confirmation(page: Any, *, video_url: str = "", time
                         ).first.click(timeout=1000)
                         break
                 break
+    except YouTubePublishConfirmationUnknown:
+        raise
     except Exception:
         pass
     return final_url

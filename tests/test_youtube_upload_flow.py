@@ -262,9 +262,23 @@ def test_publish_waits_for_share_dialog_and_extracts_video_link(clock):
         ),
     })
 
-    link = asyncio.run(uploader._wait_for_publish_confirmation(page, video_url="https://youtu.be/preview"))
+    link = asyncio.run(
+        uploader._wait_for_publish_confirmation(page, video_url="https://youtube.com/shorts/confirmed")
+    )
     assert link == "https://youtu.be/confirmed"
     assert clock.seconds >= 4
+
+    # Mismatched post-submit dialog video ID MUST NOT confirm another video's submission
+    mismatched_page = StudioPage({
+        uploader.PUBLISH_DIALOG_SELECTOR: Control(),
+        "ytcp-video-share-dialog a#share-url[href]": Control(attrs={"href": "https://youtu.be/other_vid"}),
+    })
+    with pytest.raises(uploader.YouTubePublishConfirmationUnknown, match="未收到 YouTube 发布确认"):
+        asyncio.run(
+            uploader._wait_for_publish_confirmation(
+                mismatched_page, video_url="https://youtu.be/target_vid", timeout_seconds=2
+            )
+        )
 
 
 def test_extract_video_link_from_read_only_wizard_field():
@@ -311,12 +325,15 @@ def test_publish_dialog_confirms_even_when_background_done_button_stays_mounted(
     assert clock.seconds == 1
 
 
-def test_publish_waits_for_clean_dialog_closure(clock):
+def test_publish_requires_positive_confirmation_even_if_dialog_closes(clock):
     page = StudioPage({uploader.UPLOAD_DIALOG_SELECTOR: Control(visible=lambda: clock.seconds < 2)})
-    assert asyncio.run(uploader._wait_for_publish_confirmation(page, video_url="https://youtu.be/original")) == (
-        "https://youtu.be/original"
-    )
-    assert clock.seconds == 5
+    with pytest.raises(uploader.YouTubePublishConfirmationUnknown, match="未收到 YouTube 发布确认"):
+        asyncio.run(
+            uploader._wait_for_publish_confirmation(
+                page, video_url="https://youtu.be/original", timeout_seconds=5
+            )
+        )
+    assert clock.seconds >= 5
 
 
 def test_publish_rejects_stuck_dialog_redirect_and_delayed_error(clock):
@@ -386,7 +403,7 @@ def upload_flow(clock, monkeypatch, tmp_path):
 def test_upload_accepts_still_processing_dialog_and_returns_video_url(clock, upload_flow, confirmation_url):
     processing_selector = "ytcp-uploads-still-processing-dialog:visible"
     assert processing_selector in uploader.PUBLISH_DIALOG_SELECTOR.split(", ")
-    preview_url = "https://youtu.be/preview"
+    preview_url = "https://youtube.com/shorts/confirmed"
 
     def submitted():
         return False in upload_flow.done.clicks

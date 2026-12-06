@@ -11,7 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
-import { formatRetryCount } from '../taskPresentation.js';
+import { computeStageFills, formatRetryCount, shouldApplyTaskUpdate } from '../taskPresentation.js';
 import { Tooltip } from './Tooltip';
 
 const STATUS_META = {
@@ -46,26 +46,28 @@ function formatTaskTime(...values) {
   return '—';
 }
 
-function StageProgress({ status, progress }) {
-  const pct = Math.max(0, Math.min(100, Number(progress || 0)));
+function StageProgress({ status, progress, failedStage = '' }) {
+  const fills = computeStageFills(status, progress, failedStage);
   const stages = [
-    { key: 'downloading', label: '下载', start: 0, end: 35 },
-    { key: 'deduping', label: '去重', start: 35, end: 70 },
-    { key: 'uploading', label: '上传', start: 70, end: 100 },
+    { key: 'downloading', label: '下载' },
+    { key: 'deduping', label: '去重' },
+    { key: 'uploading', label: '上传' },
   ];
   return (
     <div className="grid grid-cols-3 gap-1.5 min-w-[160px]">
       {stages.map((st) => {
-        const fill =
-          status === 'published'
-            ? 100
-            : Math.max(0, Math.min(100, Math.round(((pct - st.start) * 100) / (st.end - st.start))));
+        const fill = fills[st.key] || 0;
         const active = status === st.key;
+        const failedHere = status === 'failed' && failedStage === st.key;
         return (
           <div key={st.key} className="space-y-1">
             <div
               className={`text-[10.5px] ${
-                active ? 'text-[var(--blue)] font-semibold' : 'text-[var(--muted)]'
+                failedHere
+                  ? 'text-[var(--red)] font-semibold'
+                  : active
+                  ? 'text-[var(--blue)] font-semibold'
+                  : 'text-[var(--muted)]'
               }`}
             >
               {st.label}
@@ -76,8 +78,10 @@ function StageProgress({ status, progress }) {
                 style={{
                   width: `${fill}%`,
                   background:
-                    status === 'failed'
-                      ? 'var(--red)'
+                    status === 'failed' && failedStage
+                      ? failedHere
+                        ? 'var(--red)'
+                        : 'var(--green)'
                       : active
                       ? 'var(--blue)'
                       : 'var(--green)',
@@ -96,6 +100,7 @@ export default function QueueHistoryView({
   scheduler = { running: false },
   onRefresh,
   liveTaskUpdates,
+  wsInitSeq = 0,
   notify,
 }) {
   const [tab, setTab] = useState('queue');
@@ -134,7 +139,7 @@ export default function QueueHistoryView({
 
   useEffect(() => {
     if (isActive) loadData();
-  }, [tab, isActive]);
+  }, [tab, isActive, wsInitSeq]);
 
   useEffect(() => {
     if (!liveTaskUpdates) return;
@@ -145,18 +150,40 @@ export default function QueueHistoryView({
     setQueueItems((prev) => {
       const idx = prev.findIndex((t) => t.id === liveTaskUpdates.id);
       if (idx === -1) return [liveTaskUpdates, ...prev];
+      if (!shouldApplyTaskUpdate(prev[idx], liveTaskUpdates)) return prev;
       const copy = [...prev];
       copy[idx] = { ...copy[idx], ...liveTaskUpdates };
       return copy;
     });
   }, [liveTaskUpdates]);
 
-  const handleRetry = async (id) => {
+  const handleRetry = async (task) => {
+    const confirmMsg = `任务 #${task.id} 已点击发布但结果待核实。请先在 YouTube Studio 确认未重复发布后再继续重试？`;
+    let confirmUncertain = false;
+    if (task.submission_uncertain) {
+      if (!window.confirm(confirmMsg)) return;
+      confirmUncertain = true;
+    }
     try {
-      await api.retryTask(id);
-      notify(`任务 #${id} 已重新加入队列`, 'success');
+      await api.retryTask(task.id, confirmUncertain);
+      notify(`任务 #${task.id} 已重新加入队列`, 'success');
       await loadData();
     } catch (err) {
+      if (!confirmUncertain && err.status === 409 && /待核实/.test(err.message || '')) {
+        if (!window.confirm(confirmMsg)) {
+          await loadData();
+          return;
+        }
+        try {
+          await api.retryTask(task.id, true);
+          notify(`任务 #${task.id} 已重新加入队列`, 'success');
+          await loadData();
+          return;
+        } catch (retryErr) {
+          notify(retryErr.message, 'error');
+          return;
+        }
+      }
       notify(err.message, 'error');
     }
   };
@@ -179,6 +206,39 @@ export default function QueueHistoryView({
     } catch (err) {
       notify(err.message, 'error');
     }
+  };
+
+  const openScreenshotPreview = async (task, url) => {
+    setPreviewShot((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return {
+        url,
+        blobUrl: '',
+        loading: true,
+        failed: false,
+        title: `任务 #${task.id} 失败截图`,
+        error: task.error_message,
+      };
+    });
+    try {
+      const blobUrl = await api.fetchBlobUrl(url);
+      setPreviewShot((cur) => {
+        if (!cur || cur.url !== url) {
+          URL.revokeObjectURL(blobUrl);
+          return cur;
+        }
+        return { ...cur, blobUrl, loading: false, failed: false };
+      });
+    } catch {
+      setPreviewShot((cur) => (cur && cur.url === url ? { ...cur, loading: false, failed: true } : cur));
+    }
+  };
+
+  const closeScreenshotPreview = () => {
+    setPreviewShot((prev) => {
+      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+      return null;
+    });
   };
 
   const rows = tab === 'queue' ? queueItems : historyItems;
@@ -304,7 +364,11 @@ export default function QueueHistoryView({
                       <td>
                         {tab === 'queue' ? (
                           <div className="space-y-1">
-                            <StageProgress status={t.status} progress={t.progress} />
+                            <StageProgress
+                              status={t.status}
+                              progress={t.progress}
+                              failedStage={t.failed_stage || ''}
+                            />
                             {t.stage_message && (
                               <div className="text-[11px] text-[var(--muted)] truncate max-w-[200px]">
                                 {t.stage_message}
@@ -332,7 +396,7 @@ export default function QueueHistoryView({
                           {['failed', 'cancelled'].includes(t.status) && (
                             <button
                               type="button"
-                              onClick={() => handleRetry(t.id)}
+                              onClick={() => handleRetry(t)}
                               className="btn-secondary btn-compact"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
@@ -342,13 +406,7 @@ export default function QueueHistoryView({
                           {screenshotUrl && (
                             <button
                               type="button"
-                              onClick={() =>
-                                setPreviewShot({
-                                  url: screenshotUrl,
-                                  title: `任务 #${t.id} 失败截图`,
-                                  error: t.error_message,
-                                })
-                              }
+                              onClick={() => openScreenshotPreview(t, screenshotUrl)}
                               className="btn-secondary btn-compact"
                             >
                               <ImageIcon className="w-3.5 h-3.5" />
@@ -388,7 +446,7 @@ export default function QueueHistoryView({
       </section>
 
       {previewShot && (
-        <div className="t2y-backdrop" onClick={() => setPreviewShot(null)}>
+        <div className="t2y-backdrop" onClick={closeScreenshotPreview}>
           <div
             className="t2y-modal w-full max-w-3xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
@@ -397,7 +455,7 @@ export default function QueueHistoryView({
               <h3 className="text-[14px] font-semibold">{previewShot.title}</h3>
               <button
                 type="button"
-                onClick={() => setPreviewShot(null)}
+                onClick={closeScreenshotPreview}
                 className="icon-btn"
                 aria-label="关闭"
               >
@@ -410,13 +468,17 @@ export default function QueueHistoryView({
                   {previewShot.error}
                 </div>
               )}
-              {previewShot.failed ? (
+              {previewShot.loading ? (
+                <p role="status" className="py-8 text-center text-[13px] text-[var(--muted)]">
+                  正在加载截图…
+                </p>
+              ) : previewShot.failed || !previewShot.blobUrl ? (
                 <p role="status" className="py-8 text-center text-[13px] text-[var(--muted)]">
                   截图无法加载，文件可能已被清理。
                 </p>
               ) : (
                 <img
-                  src={previewShot.url}
+                  src={previewShot.blobUrl}
                   alt="失败现场截图"
                   className="w-full rounded-[8px] border border-[var(--line)]"
                   onError={() =>

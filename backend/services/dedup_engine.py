@@ -724,26 +724,53 @@ def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_
     }
 
 
+def _run_ffmpeg_decode_probe(ff: str, args: list[str], *, timeout: float = 30.0) -> tuple[bool, int, str]:
+    res = subprocess.run(
+        [ff, "-v", "error", "-xerror", "-nostdin", *args, "-progress", "pipe:1", "-f", "null", "-"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    stdout_txt = res.stdout.decode("utf-8", errors="ignore")
+    frames = 0
+    for line in stdout_txt.splitlines():
+        if line.startswith("frame="):
+            val = line.split("=", 1)[1].strip()
+            if val.isdigit():
+                frames = max(frames, int(val))
+    err_txt = res.stderr.decode("utf-8", errors="ignore").strip()
+    return res.returncode == 0, frames, err_txt
+
+
 def verify_video_integrity(
     video_path: Path,
     ffmpeg_exe: str | None = None,
     ffprobe_exe: str | None = None,
     custom_ffmpeg_path: str = "",
 ) -> dict[str, Any]:
-    """Run ffprobe metadata check + lightweight FFmpeg decode check."""
+    """Run ffprobe metadata check + strict head & tail FFmpeg decode verification (-xerror + decoded frames)."""
     meta = probe_video(video_path, ffprobe_exe=ffprobe_exe, custom_ffmpeg_path=custom_ffmpeg_path)
     ff = ffmpeg_exe or find_ffmpeg_binary("ffmpeg", custom_ffmpeg_path)
     if ff:
-        res = subprocess.run(
-            [ff, "-v", "error", "-nostdin", "-i", str(video_path), "-t", "1", "-f", "null", "-"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if res.returncode != 0:
-            raise MediaError(f"视频解码校验失败: {res.stderr.decode(errors='ignore')[:200]}")
+        dur = float(meta.get("duration") or 0.0)
+        if dur <= 2.0:
+            ok, frames, err = _run_ffmpeg_decode_probe(ff, ["-i", str(video_path), "-map", "0:v:0"])
+            if not ok or frames <= 0:
+                raise MediaError(f"视频解码校验失败: {err[:200] or '未解出有效视频帧'}")
+        else:
+            ok_h, frames_h, err_h = _run_ffmpeg_decode_probe(
+                ff, ["-i", str(video_path), "-t", "1", "-map", "0:v:0"]
+            )
+            if not ok_h or frames_h <= 0:
+                raise MediaError(f"视频头部解码校验失败: {err_h[:200] or '未解出有效视频帧'}")
+            ok_t, frames_t, err_t = _run_ffmpeg_decode_probe(
+                ff, ["-sseof", "-1", "-i", str(video_path), "-t", "1", "-map", "0:v:0"]
+            )
+            if not ok_t or frames_t <= 0:
+                # If seeking near EOF failed or produced no frame (e.g. truncated tail), fail clearly
+                raise MediaError(f"视频尾部解码校验失败（文件可能截断或损坏）: {err_t[:200] or '尾部未解出有效视频帧'}")
     return meta
 
 
@@ -814,6 +841,8 @@ def run_dedup(
         tmp_out = output_path.with_suffix(".dedup_tmp.mp4")
 
         def _execute(use_nvenc: bool) -> None:
+            if cancel_event and cancel_event.is_set():
+                raise Cancelled("去重任务已取消")
             enc_args = h264_encode_args(
                 ffmpeg_exe, out_w, out_h, crf=20, preset="fast", allow_nvenc=use_nvenc
             )
@@ -857,45 +886,66 @@ def run_dedup(
                     for line in proc.stderr:  # type: ignore[union-attr]
                         stderr_lines.append(line.strip())
 
-                t_err = threading.Thread(target=_drain_stderr, daemon=True)
-                t_err.start()
+                def _drain_stdout() -> None:
+                    for raw_line in proc.stdout:  # type: ignore[union-attr]
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        line = raw_line.strip()
+                        if line.startswith("out_time_us="):
+                            val_str = line.split("=", 1)[1].strip()
+                            try:
+                                us = int(val_str)
+                                cur_sec = us / 1_000_000.0
+                                pct = min(99.0, max(0.0, (cur_sec / max(0.1, eff_duration)) * 100.0))
+                                if progress_cb:
+                                    progress_cb(round(pct, 1), f"去重处理中 ({', '.join(applied) or '基础重编码'})")
+                            except ValueError:
+                                pass
 
-                for raw_line in proc.stdout:
+                t_err = threading.Thread(target=_drain_stderr, daemon=True)
+                t_out = threading.Thread(target=_drain_stdout, daemon=True)
+                t_err.start()
+                t_out.start()
+
+                max_seconds = max(300.0, min(1800.0, eff_duration * 20.0))
+                deadline = time.monotonic() + max_seconds
+                while proc.poll() is None:
                     if cancel_event and cancel_event.is_set():
                         terminate_process_tree(proc)
                         raise Cancelled("去重任务已取消")
-                    line = raw_line.strip()
-                    if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                        val_str = line.split("=", 1)[1].strip()
-                        try:
-                            us = int(val_str)
-                            cur_sec = us / 1_000_000.0
-                            pct = min(99.0, max(0.0, (cur_sec / max(0.1, eff_duration)) * 100.0))
-                            if progress_cb:
-                                progress_cb(round(pct, 1), f"去重处理中 ({', '.join(applied) or '基础重编码'})")
-                        except ValueError:
-                            pass
+                    if time.monotonic() >= deadline:
+                        terminate_process_tree(proc)
+                        raise MediaError(f"FFmpeg 去重处理超时（超过 {int(max_seconds)} 秒）")
+                    time.sleep(0.15)
 
-                rc = proc.wait(timeout=300)
+                rc = proc.wait(timeout=5)
+                t_out.join(timeout=5)
                 t_err.join(timeout=5)
+                if cancel_event and cancel_event.is_set():
+                    raise Cancelled("去重任务已取消")
                 if rc != 0:
                     err_msg = " | ".join(stderr_lines[-5:]) or f"FFmpeg exited with code {rc}"
                     raise MediaError(err_msg)
 
         used_encoder = "h264_nvenc" if (allow_nvenc and out_w >= 256 and out_h >= 256 and nvenc_available(ffmpeg_exe)) else "libx264"
         try:
-            _execute(use_nvenc=(used_encoder == "h264_nvenc"))
-        except MediaError:
-            if used_encoder == "h264_nvenc":
-                # Runtime automatic fallback to libx264
-                tmp_out.unlink(missing_ok=True)
-                used_encoder = "libx264"
-                _execute(use_nvenc=False)
-            else:
+            try:
+                _execute(use_nvenc=(used_encoder == "h264_nvenc"))
+            except Cancelled:
                 raise
+            except MediaError:
+                if used_encoder == "h264_nvenc":
+                    # Runtime automatic fallback to libx264
+                    tmp_out.unlink(missing_ok=True)
+                    used_encoder = "libx264"
+                    _execute(use_nvenc=False)
+                else:
+                    raise
 
-        os.replace(tmp_out, output_path)
-        out_meta = verify_video_integrity(output_path, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe)
+            out_meta = verify_video_integrity(tmp_out, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe)
+            os.replace(tmp_out, output_path)
+        finally:
+            tmp_out.unlink(missing_ok=True)
         if progress_cb:
             progress_cb(100.0, "去重完成")
 

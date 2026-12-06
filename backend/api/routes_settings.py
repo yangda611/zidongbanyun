@@ -27,7 +27,7 @@ from backend.services.dedup_engine import (
 )
 from backend.services.ffmpeg_installer import FFmpegInstallError, install_portable_ffmpeg
 from backend.services.llm_rewriter import LLMRewriteError, rewrite_title_description
-from backend.services.tiktok_service import test_proxy_connectivity
+from backend.services.tiktok_service import test_proxy_connectivity, try_unlink_unleased_media
 from backend.services.updater import UpdaterError, check_for_update, download_and_apply_update
 from backend.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
@@ -48,7 +48,8 @@ def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
                 if getattr(sys, "frozen", False):
                     cmd = f'"{Path(sys.executable).resolve()}"'
                 else:
-                    cmd = f'"{Path(sys.executable).resolve()}" -m backend.main'
+                    repo_root = Path(__file__).resolve().parent.parent.parent
+                    cmd = f'cmd /c "cd /d "{repo_root}" && "{Path(sys.executable).resolve()}" -m backend.main"'
                 winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
             else:
                 try:
@@ -80,6 +81,10 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.put("")
 def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    if "bitbrowser_host" in patch:
+        patch["bitbrowser_host"] = str(patch.get("bitbrowser_host") or "").strip() or "127.0.0.1"
+    if "update_repo" in patch:
+        patch["update_repo"] = str(patch.get("update_repo") or "").strip() or DEFAULT_UPDATE_REPO
     if "dedup_options" in patch and isinstance(patch["dedup_options"], dict):
         patch["dedup_options"] = normalize_dedup_options(patch["dedup_options"])
     if "ffmpeg_path" in patch:
@@ -92,11 +97,24 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
             patch["publish_options"] = pub_patch
         if "llm_rewrite_enabled" not in pub_patch:
             pub_patch["llm_rewrite_enabled"] = bool(patch["llm"]["enabled"])
+    autostart_result: dict[str, Any] | None = None
+    autostart_warning = ""
     if "auto_start" in patch:
-        _apply_windows_autostart(bool(patch["auto_start"]))
+        requested = bool(patch["auto_start"])
+        autostart_result = _apply_windows_autostart(requested)
+        if not autostart_result.get("ok"):
+            autostart_warning = str(autostart_result.get("message") or "开机自启设置未能写入系统")
+            ctx.log_bus.warn(autostart_warning, module="settings")
+            # Keep persisted flag faithful to actual OS state when registry write failed
+            patch["auto_start"] = bool(ctx.db.get_settings().get("auto_start", False))
     updated = ctx.db.update_settings(patch)
     ctx.log_bus.success("系统设置已保存", module="settings")
-    return {"settings": updated}
+    resp: dict[str, Any] = {"settings": updated}
+    if autostart_result is not None:
+        resp["autostart_result"] = autostart_result
+    if autostart_warning:
+        resp["autostart_warning"] = autostart_warning
+    return resp
 
 
 @router.get("/preflight")
@@ -181,6 +199,7 @@ async def test_llm_rewrite(
             author="demo_creator",
             llm_config=llm_cfg,
             proxy_url=str(settings.get("proxy_url") or ""),
+            strict=True,
         )
         ctx.log_bus.success(f"AI 改写测试成功: {title[:50]}", module="settings")
         return {"ok": True, "title": title, "description": desc}
@@ -305,14 +324,24 @@ def cleanup_cache(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         for f in directory.iterdir():
             if not f.is_file():
                 continue
-            if days == 0 or f.stat().st_mtime < cutoff:
-                try:
-                    size = f.stat().st_size
-                    f.unlink()
+            low_name = f.name.lower()
+            if low_name.endswith((".downloading.mp4", ".dedup_tmp.mp4")) or (
+                low_name.startswith("apply_update")
+                and low_name.endswith((".ps1", ".json", ".ready", ".app_ready"))
+            ):
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            if days == 0 or mtime < cutoff:
+                deleted, size = try_unlink_unleased_media(
+                    f,
+                    is_referenced_fn=lambda _p=str(f): ctx.db.is_media_file_referenced_by_active_tasks(_p),
+                )
+                if deleted:
                     removed += 1
                     freed_bytes += size
-                except OSError:
-                    pass
     ctx.log_bus.info(
         f"缓存清理完成：删除 {removed} 个文件，释放 {round(freed_bytes / (1024 * 1024), 2)} MB",
         module="settings",
@@ -333,9 +362,7 @@ def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
 
 
 class ApplyUpdateRequest(BaseModel):
-    download_url: str = ""
-    asset_name: str = ""
-    sha256_url: str = ""
+    # Kept optional for backward compatibility; server ignores untrusted external URLs and resolves from official repo.
     repo: str = ""
 
 
@@ -367,21 +394,7 @@ async def apply_app_update(
 ) -> dict[str, Any]:
     settings = ctx.db.get_settings()
     proxy_url = str(settings.get("proxy_url") or "").strip()
-    download_url = payload.download_url.strip()
-    asset_name = payload.asset_name.strip()
-    sha256_url = payload.sha256_url.strip()
-
-    if not download_url:
-        target_repo = (payload.repo or settings.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
-        try:
-            latest = await check_for_update(target_repo, proxy_url=proxy_url, current_version=APP_VERSION)
-        except UpdaterError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        if not latest.get("has_update"):
-            raise HTTPException(status_code=400, detail=f"当前已是最新版本 v{APP_VERSION}")
-        download_url = latest.get("download_url") or ""
-        asset_name = latest.get("asset_name") or ""
-        sha256_url = latest.get("sha256_url") or ""
+    target_repo = (payload.repo or settings.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
 
     def _progress(stage: str, pct: float, msg: str) -> None:
         ctx.log_bus.broadcast_event(
@@ -390,18 +403,18 @@ async def apply_app_update(
         )
 
     shutdown_cb = getattr(request.app.state, "request_shutdown", None)
-    ctx.log_bus.info(f"开始下载并应用新版本更新 ({asset_name or download_url})...", module="updater")
+    ctx.log_bus.info(f"开始从受信任仓库 ({target_repo}) 核验并应用更新...", module="updater")
     try:
         result = await download_and_apply_update(
-            download_url=download_url,
-            asset_name=asset_name,
-            sha256_url=sha256_url,
+            repo=target_repo,
             temp_dir=ctx.data_dirs["temp"],
             proxy_url=proxy_url,
             progress_cb=_progress,
             shutdown_cb=shutdown_cb,
+            log_dir=ctx.data_dirs["logs"],
+            current_version=APP_VERSION,
         )
-        ctx.log_bus.success("更新包已准备就绪，应用即将重启完成升级", module="updater")
+        ctx.log_bus.success("更新包已校验并交接给更新助手，应用即将重启完成升级", module="updater")
         return result
     except UpdaterError as exc:
         ctx.log_bus.error(f"自动更新失败: {exc}", module="updater")

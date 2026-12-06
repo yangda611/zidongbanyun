@@ -40,6 +40,10 @@ class TaskRetryConflict(RuntimeError):
     pass
 
 
+class ProfileAlreadyExists(RuntimeError):
+    pass
+
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -150,6 +154,8 @@ CREATE TABLE IF NOT EXISTS publish_tasks (
     error_message TEXT NOT NULL DEFAULT '',
     error_screenshot_path TEXT NOT NULL DEFAULT '',
     submission_uncertain INTEGER NOT NULL DEFAULT 0,
+    manual_immediate INTEGER NOT NULL DEFAULT 0,
+    failed_stage TEXT NOT NULL DEFAULT '',
     local_date TEXT NOT NULL DEFAULT '',
     scheduled_at TEXT,
     started_at TEXT,
@@ -211,6 +217,14 @@ class Database:
             if "submission_uncertain" not in columns:
                 conn.execute(
                     "ALTER TABLE publish_tasks ADD COLUMN submission_uncertain INTEGER NOT NULL DEFAULT 0"
+                )
+            if "manual_immediate" not in columns:
+                conn.execute(
+                    "ALTER TABLE publish_tasks ADD COLUMN manual_immediate INTEGER NOT NULL DEFAULT 0"
+                )
+            if "failed_stage" not in columns:
+                conn.execute(
+                    "ALTER TABLE publish_tasks ADD COLUMN failed_stage TEXT NOT NULL DEFAULT ''"
                 )
 
     # ------------------------------------------------------------------
@@ -303,7 +317,7 @@ class Database:
             ]
             return self._row_to_profile(row, creators)
 
-    def upsert_profile(self, data: dict[str, Any]) -> dict[str, Any]:
+    def upsert_profile(self, data: dict[str, Any], *, create_only: bool = False) -> dict[str, Any]:
         now = utc_now_iso()
         browser_id = str(data["browser_id"]).strip()
         dedup_val = None if data.get("dedup_enabled") is None else (1 if data["dedup_enabled"] else 0)
@@ -311,9 +325,12 @@ class Database:
         pub_json = json.dumps(data["publish_options"], ensure_ascii=False) if data.get("publish_options") is not None else None
 
         with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT id FROM browser_profiles WHERE browser_id = ?", (browser_id,)
             ).fetchone()
+            if existing and create_only:
+                raise ProfileAlreadyExists(f"窗口 ID「{browser_id}」已存在，请勿重复新建")
             if existing:
                 pid = existing["id"]
                 conn.execute(
@@ -711,6 +728,491 @@ class Database:
                 (baseline_video_id, int(baseline_create_time), now, now, creator_id),
             )
 
+    def commit_creator_poll(
+        self,
+        *,
+        creator_id: int,
+        browser_id: str,
+        videos: list[dict[str, Any]],
+        max_retries: int = 3,
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Atomically re-read creator baseline inside BEGIN IMMEDIATE and either initialize baseline
+        (first poll -> record historical videos without auto-enqueue) or enqueue newly discovered
+        realtime videos while advancing the baseline monotonically forward."""
+        if not videos:
+            return False, []
+        ordered = sorted(videos, key=lambda v: int(v.get("create_time") or 0), reverse=True)
+        latest = ordered[0]
+        latest_vid = str(latest.get("video_id") or latest.get("tiktok_video_id") or "").strip()
+        latest_ts = int(latest.get("create_time") or 0)
+        if not latest_vid:
+            return False, []
+
+        now = utc_now_iso()
+        day = local_today_prefix()
+        with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur_creator = conn.execute(
+                "SELECT baseline_video_id, baseline_create_time FROM tiktok_creators WHERE id = ?",
+                (creator_id,),
+            ).fetchone()
+            cur_bvid = str(cur_creator["baseline_video_id"] or "") if cur_creator else ""
+            cur_bts = int(cur_creator["baseline_create_time"] or 0) if cur_creator else 0
+
+            if not cur_bvid and cur_bts == 0:
+                conn.execute(
+                    """
+                    UPDATE tiktok_creators
+                    SET baseline_video_id = ?, baseline_create_time = ?, last_polled_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (latest_vid, latest_ts, now, now, creator_id),
+                )
+                for v in ordered:
+                    vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                    if not vid:
+                        continue
+                    is_pub = conn.execute(
+                        "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                        (browser_id, vid),
+                    ).fetchone()
+                    sel_status = "published" if is_pub else "unselected"
+                    existing = conn.execute(
+                        "SELECT id, selection_status FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                        (browser_id, vid),
+                    ).fetchone()
+                    if existing:
+                        final_status = "published" if is_pub else existing["selection_status"]
+                        conn.execute(
+                            """
+                            UPDATE videos SET
+                                creator_id = COALESCE(?, creator_id),
+                                title = COALESCE(NULLIF(?, ''), title),
+                                description = COALESCE(NULLIF(?, ''), description),
+                                duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                                width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                                height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                                create_time = CASE WHEN ? > 0 THEN ? ELSE create_time END,
+                                play_count = MAX(play_count, ?),
+                                digg_count = MAX(digg_count, ?),
+                                cover_url = COALESCE(NULLIF(?, ''), cover_url),
+                                video_url = COALESCE(NULLIF(?, ''), video_url),
+                                selection_status = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                creator_id,
+                                v.get("title", ""),
+                                v.get("description", ""),
+                                float(v.get("duration") or 0),
+                                float(v.get("duration") or 0),
+                                int(v.get("width") or 0),
+                                int(v.get("width") or 0),
+                                int(v.get("height") or 0),
+                                int(v.get("height") or 0),
+                                int(v.get("create_time") or 0),
+                                int(v.get("create_time") or 0),
+                                int(v.get("play_count") or 0),
+                                int(v.get("digg_count") or 0),
+                                v.get("cover_url", ""),
+                                v.get("video_url", ""),
+                                final_status,
+                                now,
+                                existing["id"],
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO videos (
+                                creator_id, tiktok_video_id, sec_uid, author_username,
+                                title, description, duration, width, height, create_time,
+                                play_count, digg_count, cover_url, video_url,
+                                source_mode, selection_status, target_browser_id,
+                                created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?)
+                            """,
+                            (
+                                creator_id,
+                                vid,
+                                v.get("sec_uid", ""),
+                                v.get("author_username", ""),
+                                v.get("title", ""),
+                                v.get("description", ""),
+                                float(v.get("duration") or 0),
+                                int(v.get("width") or 0),
+                                int(v.get("height") or 0),
+                                int(v.get("create_time") or 0),
+                                int(v.get("play_count") or 0),
+                                int(v.get("digg_count") or 0),
+                                v.get("cover_url", ""),
+                                v.get("video_url", ""),
+                                sel_status,
+                                browser_id,
+                                now,
+                                now,
+                            ),
+                        )
+                return True, []
+
+            eligible_videos: list[dict[str, Any]] = []
+            for v in ordered:
+                vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                if not vid:
+                    continue
+                if cur_bvid and vid == cur_bvid:
+                    break
+                vts = int(v.get("create_time") or 0)
+                if cur_bts > 0 and vts > 0 and vts <= cur_bts:
+                    continue
+                eligible_videos.append(v)
+
+            created_tasks: list[dict[str, Any]] = []
+            for v in eligible_videos:
+                vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                is_pub = conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone()
+                sel_status = "published" if is_pub else "queued"
+                existing = conn.execute(
+                    "SELECT id, selection_status FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone()
+                if existing:
+                    final_status = "published" if is_pub else existing["selection_status"]
+                    conn.execute(
+                        """
+                        UPDATE videos SET
+                            creator_id = COALESCE(?, creator_id),
+                            title = COALESCE(NULLIF(?, ''), title),
+                            description = COALESCE(NULLIF(?, ''), description),
+                            duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                            width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                            height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                            create_time = CASE WHEN ? > 0 THEN ? ELSE create_time END,
+                            play_count = MAX(play_count, ?),
+                            digg_count = MAX(digg_count, ?),
+                            cover_url = COALESCE(NULLIF(?, ''), cover_url),
+                            video_url = COALESCE(NULLIF(?, ''), video_url),
+                            selection_status = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            creator_id,
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            final_status,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO videos (
+                            creator_id, tiktok_video_id, sec_uid, author_username,
+                            title, description, duration, width, height, create_time,
+                            play_count, digg_count, cover_url, video_url,
+                            source_mode, selection_status, target_browser_id,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'realtime', ?, ?, ?, ?)
+                        """,
+                        (
+                            creator_id,
+                            vid,
+                            v.get("sec_uid", ""),
+                            v.get("author_username", ""),
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            sel_status,
+                            browser_id,
+                            now,
+                            now,
+                        ),
+                    )
+
+            for fv in reversed(eligible_videos):
+                vid = str(fv.get("video_id") or fv.get("tiktok_video_id") or "").strip()
+                if not vid:
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone():
+                    continue
+                if conn.execute(
+                    """
+                    SELECT 1 FROM publish_tasks
+                    WHERE target_browser_id = ? AND tiktok_video_id = ?
+                      AND (status IN ('pending', 'downloading', 'deduping', 'uploading')
+                           OR submission_uncertain = 1)
+                    """,
+                    (browser_id, vid),
+                ).fetchone():
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO publish_tasks (
+                        video_id, tiktok_video_id, target_browser_id, source_mode,
+                        priority, status, progress, stage_message, max_retries,
+                        title, video_url, local_source_path, manual_immediate, local_date,
+                        scheduled_at, created_at, updated_at
+                    ) VALUES (
+                        (SELECT id FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ? LIMIT 1),
+                        ?, ?, 'realtime', 100, 'pending', 0, '排队中', ?, ?, ?, '', 0, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        browser_id,
+                        vid,
+                        vid,
+                        browser_id,
+                        max_retries,
+                        str(fv.get("title") or ""),
+                        str(fv.get("video_url") or ""),
+                        day,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                created = self._get_task(conn, int(cur.lastrowid))
+                if created:
+                    created_tasks.append(created)
+
+            should_advance = (latest_ts > cur_bts) or (
+                latest_ts == cur_bts and bool(eligible_videos) and latest_vid != cur_bvid
+            )
+            if should_advance:
+                conn.execute(
+                    """
+                    UPDATE tiktok_creators
+                    SET baseline_video_id = ?, baseline_create_time = ?, last_polled_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (latest_vid, max(latest_ts, cur_bts), now, now, creator_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tiktok_creators SET last_polled_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, creator_id),
+                )
+            return False, created_tasks
+
+    def commit_realtime_poll_results(
+        self,
+        *,
+        creator_id: int,
+        browser_id: str,
+        baseline_video_id: str,
+        baseline_create_time: int,
+        fresh_videos: list[dict[str, Any]],
+        max_retries: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Atomically advance creator baseline, upsert fresh videos, and enqueue realtime tasks."""
+        now = utc_now_iso()
+        day = local_today_prefix()
+        created_tasks: list[dict[str, Any]] = []
+        with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur_creator = conn.execute(
+                "SELECT baseline_video_id, baseline_create_time FROM tiktok_creators WHERE id = ?",
+                (creator_id,),
+            ).fetchone()
+            cur_bvid = str(cur_creator["baseline_video_id"] or "") if cur_creator else ""
+            cur_bts = int(cur_creator["baseline_create_time"] or 0) if cur_creator else 0
+
+            eligible_videos: list[dict[str, Any]] = []
+            for v in fresh_videos:
+                vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                if not vid:
+                    continue
+                if cur_bvid and vid == cur_bvid:
+                    break
+                vts = int(v.get("create_time") or 0)
+                if cur_bts > 0 and vts > 0 and vts <= cur_bts:
+                    continue
+                eligible_videos.append(v)
+
+            for v in eligible_videos:
+                vid = str(v.get("video_id") or v.get("tiktok_video_id") or "").strip()
+                is_pub = conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone()
+                sel_status = "published" if is_pub else "queued"
+                existing = conn.execute(
+                    "SELECT id, selection_status FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone()
+                if existing:
+                    final_status = "published" if is_pub else existing["selection_status"]
+                    conn.execute(
+                        """
+                        UPDATE videos SET
+                            creator_id = COALESCE(?, creator_id),
+                            title = COALESCE(NULLIF(?, ''), title),
+                            description = COALESCE(NULLIF(?, ''), description),
+                            duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                            width = CASE WHEN ? > 0 THEN ? ELSE width END,
+                            height = CASE WHEN ? > 0 THEN ? ELSE height END,
+                            create_time = CASE WHEN ? > 0 THEN ? ELSE create_time END,
+                            play_count = MAX(play_count, ?),
+                            digg_count = MAX(digg_count, ?),
+                            cover_url = COALESCE(NULLIF(?, ''), cover_url),
+                            video_url = COALESCE(NULLIF(?, ''), video_url),
+                            selection_status = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            creator_id,
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            final_status,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO videos (
+                            creator_id, tiktok_video_id, sec_uid, author_username,
+                            title, description, duration, width, height, create_time,
+                            play_count, digg_count, cover_url, video_url,
+                            source_mode, selection_status, target_browser_id,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'realtime', ?, ?, ?, ?)
+                        """,
+                        (
+                            creator_id,
+                            vid,
+                            v.get("sec_uid", ""),
+                            v.get("author_username", ""),
+                            v.get("title", ""),
+                            v.get("description", ""),
+                            float(v.get("duration") or 0),
+                            int(v.get("width") or 0),
+                            int(v.get("height") or 0),
+                            int(v.get("create_time") or 0),
+                            int(v.get("play_count") or 0),
+                            int(v.get("digg_count") or 0),
+                            v.get("cover_url", ""),
+                            v.get("video_url", ""),
+                            sel_status,
+                            browser_id,
+                            now,
+                            now,
+                        ),
+                    )
+
+            for fv in reversed(eligible_videos):
+                vid = str(fv.get("video_id") or fv.get("tiktok_video_id") or "").strip()
+                if not vid:
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
+                    (browser_id, vid),
+                ).fetchone():
+                    continue
+                if conn.execute(
+                    """
+                    SELECT 1 FROM publish_tasks
+                    WHERE target_browser_id = ? AND tiktok_video_id = ?
+                      AND (status IN ('pending', 'downloading', 'deduping', 'uploading')
+                           OR submission_uncertain = 1)
+                    """,
+                    (browser_id, vid),
+                ).fetchone():
+                    continue
+                cur = conn.execute(
+                    """
+                    INSERT INTO publish_tasks (
+                        video_id, tiktok_video_id, target_browser_id, source_mode,
+                        priority, status, progress, stage_message, max_retries,
+                        title, video_url, local_source_path, manual_immediate, local_date,
+                        scheduled_at, created_at, updated_at
+                    ) VALUES (
+                        (SELECT id FROM videos WHERE target_browser_id = ? AND tiktok_video_id = ? LIMIT 1),
+                        ?, ?, 'realtime', 100, 'pending', 0, '排队中', ?, ?, ?, '', 0, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        browser_id,
+                        vid,
+                        vid,
+                        browser_id,
+                        max_retries,
+                        str(fv.get("title") or ""),
+                        str(fv.get("video_url") or ""),
+                        day,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                created = self._get_task(conn, int(cur.lastrowid))
+                if created:
+                    created_tasks.append(created)
+
+            new_bts = int(baseline_create_time)
+            should_advance = (
+                (not cur_bvid and cur_bts == 0)
+                or (new_bts > cur_bts)
+                or (new_bts == cur_bts and bool(eligible_videos) and baseline_video_id != cur_bvid)
+            )
+            if should_advance:
+                conn.execute(
+                    """
+                    UPDATE tiktok_creators
+                    SET baseline_video_id = ?, baseline_create_time = ?, last_polled_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (baseline_video_id, max(new_bts, cur_bts), now, now, creator_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tiktok_creators SET last_polled_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, creator_id),
+                )
+        return created_tasks
+
     # ------------------------------------------------------------------
     # Config JSON Export / Import
     # ------------------------------------------------------------------
@@ -922,11 +1424,13 @@ class Database:
         target_browser_id: str | None = None,
     ) -> dict[str, int]:
         if not video_ids:
-            return {"updated": 0, "skipped_duplicates": 0}
+            return {"updated": 0, "skipped_duplicates": 0, "skipped_active": 0}
         now = utc_now_iso()
         updated = 0
         skipped_dups = 0
+        skipped_active = 0
         with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for vid_pk in video_ids:
                 row = conn.execute("SELECT * FROM videos WHERE id = ?", (vid_pk,)).fetchone()
                 if not row:
@@ -934,9 +1438,28 @@ class Database:
                 new_target = target_browser_id.strip() if target_browser_id else row["target_browser_id"]
                 new_status = selection_status if selection_status else row["selection_status"]
 
+                # Never reassign a video that currently has an active or uncertain publish task
+                if new_target != row["target_browser_id"]:
+                    has_active = conn.execute(
+                        """
+                        SELECT 1 FROM publish_tasks
+                        WHERE (video_id = ? OR (target_browser_id = ? AND tiktok_video_id = ?))
+                          AND (status IN ('pending', 'downloading', 'deduping', 'uploading')
+                               OR submission_uncertain = 1)
+                        LIMIT 1
+                        """,
+                        (vid_pk, row["target_browser_id"], row["tiktok_video_id"]),
+                    ).fetchone()
+                    if has_active:
+                        skipped_active += 1
+                        continue
+
                 # Never overwrite already-published unless changing to a different target account
-                if row["selection_status"] == "published" and new_target == row["target_browser_id"]:
-                    continue
+                if row["selection_status"] == "published":
+                    if new_target == row["target_browser_id"]:
+                        continue
+                    if selection_status is None:
+                        new_status = "unselected"
 
                 # Check if target already published this tiktok_video_id
                 already_pub = conn.execute(
@@ -959,7 +1482,7 @@ class Database:
                 except sqlite3.IntegrityError:
                     # Target browser already has a video row for this tiktok_video_id
                     skipped_dups += 1
-        return {"updated": updated, "skipped_duplicates": skipped_dups}
+        return {"updated": updated, "skipped_duplicates": skipped_dups, "skipped_active": skipped_active}
 
     def get_next_queued_backlog_video(
         self, target_browser_id: str, sort_order: str = "newest_first"
@@ -1046,6 +1569,12 @@ class Database:
         day = local_date or local_today_prefix()
         with self.session() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if video_id is not None:
+                vrow = conn.execute(
+                    "SELECT target_browser_id FROM videos WHERE id = ?", (video_id,)
+                ).fetchone()
+                if not vrow or str(vrow["target_browser_id"] or "").strip() != target_browser_id:
+                    return None
             if immediate:
                 profiles = self._profile_publish_limits(conn, day, browser_id=target_browser_id)
                 if profiles and profiles[0]["daily_used"] >= profiles[0]["daily_total_limit"]:
@@ -1077,7 +1606,7 @@ class Database:
                     """,
                     (target_browser_id, tiktok_video_id),
                 ).fetchone()
-                if latest and latest["status"] == "cancelled":
+                if latest and latest["status"] in ("cancelled", "failed"):
                     return None
 
             cur = conn.execute(
@@ -1085,9 +1614,9 @@ class Database:
                 INSERT INTO publish_tasks (
                     video_id, tiktok_video_id, target_browser_id, source_mode,
                     priority, status, progress, stage_message, max_retries,
-                    title, video_url, local_source_path, local_date,
+                    title, video_url, local_source_path, manual_immediate, local_date,
                     scheduled_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '排队中', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '排队中', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     video_id,
@@ -1099,6 +1628,7 @@ class Database:
                     title,
                     video_url,
                     local_source_path,
+                    1 if immediate else 0,
                     day,
                     now,
                     now,
@@ -1111,8 +1641,7 @@ class Database:
                     (now, video_id),
                 )
             tid = int(cur.lastrowid)
-            row = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (tid,)).fetchone()
-            return dict(row)
+            return self._get_task(conn, tid)
 
     def get_video_for_task(
         self,
@@ -1138,30 +1667,87 @@ class Database:
             return dict(row) if row else None
 
     def recover_interrupted_tasks(self, task_ids: list[int] | None = None) -> int:
-        """Requeue interrupted executions, optionally for the workers just drained by stop."""
+        """Requeue interrupted pre-submission executions; convert interrupted submissions to uncertain failure."""
         now = utc_now_iso()
-        where = "status IN ('downloading', 'deduping', 'uploading')"
-        stage_message = "上次运行异常中断，已自动恢复排队" if task_ids is None else "调度已停止，任务已恢复排队"
-        params: list[Any] = [stage_message, now]
+        base_where = "status IN ('downloading', 'deduping', 'uploading')"
+        extra_params: list[Any] = []
         if task_ids is not None:
             if not task_ids:
                 return 0
-            where += f" AND id IN ({','.join('?' for _ in task_ids)})"
-            params.extend(task_ids)
+            base_where += f" AND id IN ({','.join('?' for _ in task_ids)})"
+            extra_params.extend(task_ids)
+        stage_message = "上次运行异常中断，已自动恢复排队" if task_ids is None else "调度已停止，任务已恢复排队"
+        uncertain_msg = "上次运行在等待 YouTube 发布确认期间中断，请先在 YouTube Studio 核实视频状态，再决定是否手动重试"
         with self.session() as conn:
-            cur = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            cur_uncertain = conn.execute(
+                f"""
+                UPDATE publish_tasks
+                SET status = 'failed',
+                    failed_stage = status,
+                    stage_message = '待人工核实发布结果',
+                    error_message = COALESCE(NULLIF(error_message, ''), ?),
+                    submission_uncertain = 1,
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE {base_where} AND submission_uncertain = 1
+                """,
+                [uncertain_msg, now, now, *extra_params],
+            )
+            cur_requeue = conn.execute(
                 f"""
                 UPDATE publish_tasks
                 SET status = 'pending',
                     progress = 0,
+                    failed_stage = '',
                     stage_message = ?,
                     started_at = NULL,
                     updated_at = ?
-                WHERE {where}
+                WHERE {base_where} AND submission_uncertain = 0
                 """,
-                params,
+                [stage_message, now, *extra_params],
             )
-            return int(cur.rowcount or 0)
+            return int(cur_uncertain.rowcount or 0) + int(cur_requeue.rowcount or 0)
+
+    def is_media_file_referenced_by_active_tasks(
+        self,
+        file_path: str,
+        *,
+        tiktok_video_id: str = "",
+        exclude_task_id: int | None = None,
+    ) -> bool:
+        """Return True if any active (pending/running) task still needs file_path or its cached download."""
+        norm_path = str(Path(file_path).resolve()) if file_path else ""
+        fname = Path(file_path).name if file_path else ""
+        inferred_vid = ""
+        if not tiktok_video_id and fname.startswith("tt_") and fname.endswith(".mp4"):
+            stem = fname[3:-4]
+            if stem and "." not in stem:
+                inferred_vid = stem
+        vid_key = tiktok_video_id or inferred_vid
+        where = "status IN ('pending', 'downloading', 'deduping', 'uploading')"
+        params: list[Any] = []
+        if exclude_task_id is not None:
+            where += " AND id != ?"
+            params.append(exclude_task_id)
+        with self.session() as conn:
+            rows = conn.execute(
+                f"SELECT tiktok_video_id, downloaded_path, processed_path, local_source_path FROM publish_tasks WHERE {where}",
+                params,
+            ).fetchall()
+            for r in rows:
+                for col in ("downloaded_path", "processed_path", "local_source_path"):
+                    val = r[col]
+                    if val and norm_path:
+                        try:
+                            if str(Path(val).resolve()).lower() == norm_path.lower():
+                                return True
+                        except OSError:
+                            if val == file_path:
+                                return True
+                if vid_key and str(r["tiktok_video_id"] or "") == vid_key:
+                    return True
+        return False
 
     @staticmethod
     def _get_task(conn: sqlite3.Connection, task_id: int) -> dict[str, Any] | None:
@@ -1179,7 +1765,29 @@ class Database:
         task = dict(row)
         task["dedup_used"] = bool(task["dedup_used"])
         task["submission_uncertain"] = bool(task["submission_uncertain"])
+        task["manual_immediate"] = bool(task.get("manual_immediate", 0))
+        task["failed_stage"] = str(task.get("failed_stage") or "")
         return task
+
+    def begin_task_submission(self, task_id: int, browser_id: str) -> bool:
+        """Atomically verify profile is enabled & task is uploading, then persist submission_uncertain=1."""
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prof = conn.execute(
+                "SELECT enabled FROM browser_profiles WHERE browser_id = ?", (browser_id,)
+            ).fetchone()
+            if not prof or not prof["enabled"]:
+                return False
+            cur = conn.execute(
+                """
+                UPDATE publish_tasks
+                SET submission_uncertain = 1, updated_at = ?
+                WHERE id = ? AND target_browser_id = ? AND status = 'uploading'
+                """,
+                (now, task_id, browser_id),
+            )
+            return bool(cur.rowcount)
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
         with self.session() as conn:
@@ -1206,6 +1814,8 @@ class Database:
             "error_message",
             "error_screenshot_path",
             "submission_uncertain",
+            "manual_immediate",
+            "failed_stage",
             "started_at",
             "completed_at",
         }
@@ -1214,7 +1824,7 @@ class Database:
         for k, v in fields.items():
             if k not in allowed:
                 continue
-            if k in {"dedup_used", "submission_uncertain"}:
+            if k in {"dedup_used", "submission_uncertain", "manual_immediate"}:
                 v = 1 if v else 0
             sets.append(f"{k} = ?")
             vals.append(v)
@@ -1231,12 +1841,16 @@ class Database:
             cur = conn.execute(f"UPDATE publish_tasks SET {', '.join(sets)} WHERE {where}", vals)
             return self._get_task(conn, task_id) if cur.rowcount else None
 
-    def retry_publish_task(self, task_id: int) -> dict[str, Any] | None:
+    def retry_publish_task(self, task_id: int, *, confirm_uncertain: bool = False) -> dict[str, Any] | None:
         with self.session() as conn:
             conn.execute("BEGIN IMMEDIATE")
             task = self._get_task(conn, task_id)
             if not task or task["status"] == "published":
                 return None
+            if task.get("submission_uncertain") and not confirm_uncertain:
+                raise TaskRetryConflict(
+                    "该任务已提交至 YouTube 但结果待核实，请先在 YouTube Studio 核实未重复发布并明确确认后再重试"
+                )
             video_key = (task["target_browser_id"], task["tiktok_video_id"])
             if conn.execute(
                 "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?", video_key
@@ -1262,7 +1876,7 @@ class Database:
                 UPDATE publish_tasks
                 SET status = 'pending', progress = 0, stage_message = '人工重试排队中',
                     retry_count = 0, error_message = '', submission_uncertain = 0,
-                    started_at = NULL, completed_at = NULL, updated_at = ?
+                    failed_stage = '', started_at = NULL, completed_at = NULL, updated_at = ?
                 WHERE id = ?
                 """,
                 (utc_now_iso(), task_id),
@@ -1321,17 +1935,19 @@ class Database:
             )
             if task["video_id"]:
                 conn.execute(
-                    "UPDATE videos SET selection_status = 'published', updated_at = ? WHERE id = ?",
-                    (now, task["video_id"]),
-                )
-            else:
-                conn.execute(
                     """
                     UPDATE videos SET selection_status = 'published', updated_at = ?
-                    WHERE target_browser_id = ? AND tiktok_video_id = ?
+                    WHERE id = ? AND target_browser_id = ?
                     """,
-                    (now, task["target_browser_id"], task["tiktok_video_id"]),
+                    (now, task["video_id"], task["target_browser_id"]),
                 )
+            conn.execute(
+                """
+                UPDATE videos SET selection_status = 'published', updated_at = ?
+                WHERE target_browser_id = ? AND tiktok_video_id = ?
+                """,
+                (now, task["target_browser_id"], task["tiktok_video_id"]),
+            )
             conn.execute(
                 "UPDATE browser_profiles SET last_published_at = ?, updated_at = ? WHERE browser_id = ?",
                 (now, now, task["target_browser_id"]),
@@ -1346,25 +1962,54 @@ class Database:
         retry_count: int | None = None,
         requeue: bool = False,
         submission_uncertain: bool = False,
+        failed_stage: str | None = None,
     ) -> dict[str, Any] | None:
         """Mark task failed (or pending for retry). NEVER inserts into published_guard."""
         requeue = requeue and not submission_uncertain
         new_status = "pending" if requeue else "failed"
-        stage_msg = f"等待重试 ({error_message[:80]})" if requeue else "发布失败"
-        fields: dict[str, Any] = {
-            "status": new_status,
-            "stage_message": stage_msg,
-            "error_message": error_message,
-            "submission_uncertain": submission_uncertain,
-            "completed_at": None if requeue else utc_now_iso(),
-        }
-        if retry_count is not None:
-            fields["retry_count"] = retry_count
-        if error_screenshot_path:
-            fields["error_screenshot_path"] = error_screenshot_path
-        return self.update_task(
-            task_id, expected_statuses=("pending", *RUNNING_TASK_STATUSES), **fields
+        stage_msg = f"等待重试 ({error_message[:80]})" if requeue else (
+            "待人工核实发布结果" if submission_uncertain else "发布失败"
         )
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur_row = conn.execute(
+                "SELECT status FROM publish_tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if not cur_row or cur_row["status"] not in ("pending", *RUNNING_TASK_STATUSES):
+                return None
+            prev_stage = cur_row["status"] if cur_row["status"] in RUNNING_TASK_STATUSES else ""
+            resolved_stage = "" if requeue else (failed_stage if failed_stage is not None else prev_stage)
+            sets = [
+                "status = ?",
+                "stage_message = ?",
+                "error_message = ?",
+                "submission_uncertain = ?",
+                "failed_stage = ?",
+                "completed_at = ?",
+                "updated_at = ?",
+            ]
+            vals: list[Any] = [
+                new_status,
+                stage_msg,
+                error_message,
+                1 if submission_uncertain else 0,
+                resolved_stage,
+                None if requeue else now,
+                now,
+            ]
+            if retry_count is not None:
+                sets.append("retry_count = ?")
+                vals.append(retry_count)
+            if error_screenshot_path:
+                sets.append("error_screenshot_path = ?")
+                vals.append(error_screenshot_path)
+            vals.append(task_id)
+            cur = conn.execute(
+                f"UPDATE publish_tasks SET {', '.join(sets)} WHERE id = ?",
+                vals,
+            )
+            return self._get_task(conn, task_id) if cur.rowcount else None
 
     @staticmethod
     def _profile_publish_limits(
@@ -1397,8 +2042,9 @@ class Database:
         local_date: str | None = None,
         task_id: int | None = None,
         quota_blocked: list[dict[str, Any]] | None = None,
+        auto_backlog_allowed_fn: Any = None,
     ) -> dict[str, Any] | None:
-        """Atomically reserve a publish slot and claim one pending task, regardless of source."""
+        """Atomically reserve a publish slot and claim one eligible pending task."""
         day = local_date or local_today_prefix()
         now = utc_now_iso()
         with self.session() as conn:
@@ -1411,7 +2057,14 @@ class Database:
                         quota_blocked.append(dict(profile))
 
             where = [
-                "status = 'pending'",
+                "pending.status = 'pending'",
+                """
+                EXISTS (
+                    SELECT 1 FROM browser_profiles prof
+                    WHERE prof.browser_id = pending.target_browser_id
+                      AND prof.enabled = 1
+                )
+                """,
                 """
                 NOT EXISTS (
                     SELECT 1 FROM publish_tasks uncertain
@@ -1423,32 +2076,69 @@ class Database:
             ]
             params: list[Any] = []
             if excluded:
-                where.append(f"target_browser_id NOT IN ({','.join('?' for _ in excluded)})")
+                where.append(f"pending.target_browser_id NOT IN ({','.join('?' for _ in excluded)})")
                 params.extend(excluded)
             if task_id is not None:
-                where.append("id = ?")
+                where.append("pending.id = ?")
                 params.append(task_id)
-            row = conn.execute(
+            candidates = conn.execute(
                 f"""
-                SELECT id FROM publish_tasks pending
+                SELECT pending.id, pending.target_browser_id, pending.source_mode,
+                       pending.manual_immediate, pending.local_date
+                FROM publish_tasks pending
                 WHERE {' AND '.join(where)}
-                ORDER BY priority DESC, id ASC
-                LIMIT 1
+                ORDER BY pending.priority DESC, pending.id ASC
                 """,
                 params,
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            chosen_id: int | None = None
+            profile_cache: dict[str, dict[str, Any]] = {}
+            backlog_used_cache: dict[str, int] = {}
+            for cand in candidates:
+                if (
+                    auto_backlog_allowed_fn is not None
+                    and task_id is None
+                    and cand["source_mode"] == "backlog"
+                    and not cand["manual_immediate"]
+                ):
+                    bid = cand["target_browser_id"]
+                    if bid not in profile_cache:
+                        prow = conn.execute(
+                            "SELECT * FROM browser_profiles WHERE browser_id = ?", (bid,)
+                        ).fetchone()
+                        if not prow or not prow["enabled"]:
+                            continue
+                        profile_cache[bid] = self._row_to_profile(prow)
+                        u_row = conn.execute(
+                            f"""
+                            SELECT COUNT(*) AS cnt FROM publish_tasks
+                            WHERE target_browser_id = :browser_id
+                              AND source_mode = 'backlog'
+                              AND (
+                                  status IN ('downloading', 'deduping', 'uploading')
+                                  OR ((status = 'published' OR submission_uncertain = 1) AND {COMPLETED_LOCAL_DATE_SQL} = :day)
+                              )
+                            """,
+                            {"browser_id": bid, "day": day},
+                        ).fetchone()
+                        backlog_used_cache[bid] = int(u_row["cnt"] or 0)
+                    if not auto_backlog_allowed_fn(profile_cache[bid], backlog_used_cache[bid], dict(cand)):
+                        continue
+                chosen_id = int(cand["id"])
+                break
+            if chosen_id is None:
                 return None
             conn.execute(
                 """
                 UPDATE publish_tasks
-                SET status = 'downloading', progress = 0, stage_message = '开始执行',
-                    local_date = ?, started_at = ?, completed_at = NULL, updated_at = ?, error_message = ''
+                SET status = 'downloading', progress = 0, failed_stage = '',
+                    stage_message = '开始执行', local_date = ?, started_at = ?,
+                    completed_at = NULL, updated_at = ?, error_message = ''
                 WHERE id = ?
                 """,
-                (day, now, now, row["id"]),
+                (day, now, now, chosen_id),
             )
-            return self._get_task(conn, row["id"])
+            return self._get_task(conn, chosen_id)
 
     def count_profile_daily_usage(
         self, target_browser_id: str, local_date: str | None = None
@@ -1516,6 +2206,8 @@ class Database:
                 d = dict(r)
                 d["dedup_used"] = bool(d["dedup_used"])
                 d["submission_uncertain"] = bool(d["submission_uncertain"])
+                d["manual_immediate"] = bool(d.get("manual_immediate", 0))
+                d["failed_stage"] = str(d.get("failed_stage") or "")
                 items.append(d)
             return {"total": total, "items": items}
 
@@ -1533,7 +2225,14 @@ class Database:
                 FROM browser_profiles
                 """
             ).fetchone()
-            c_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM tiktok_creators WHERE enabled = 1").fetchone()["cnt"]
+            c_cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM tiktok_creators c
+                JOIN browser_profiles p ON p.id = c.profile_id
+                WHERE c.enabled = 1 AND p.enabled = 1
+                """
+            ).fetchone()["cnt"]
             t_stats = conn.execute(
                 f"""
                 SELECT

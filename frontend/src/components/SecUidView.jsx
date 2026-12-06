@@ -33,13 +33,18 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
       notify('请输入至少一个 TikTok 用户名或主页链接', 'warn');
       return;
     }
+    const parsedConc = Math.round(Number(concurrency));
+    const safeConc = Number.isFinite(parsedConc) && parsedConc >= 1 ? Math.min(20, parsedConc) : 5;
+    if (safeConc !== Number(concurrency)) {
+      setConcurrency(safeConc);
+    }
     setRunning(true);
     setLastBoundInfo(null);
     try {
       const res = await api.batchSecUid({
         inputs: lines,
         proxy_url: proxyOverride.trim() || null,
-        concurrency: Number(concurrency),
+        concurrency: safeConc,
       });
       setResults(res.items || []);
       notify(

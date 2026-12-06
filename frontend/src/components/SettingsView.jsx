@@ -113,8 +113,16 @@ export default function SettingsView({
   const handleSave = async () => {
     setSaving(true);
     try {
+      const nextPub = {
+        ...(form.publish_options || {}),
+        schedule_delay_minutes: Math.max(
+          15,
+          Math.min(43200, Math.round(numberOrDefault(form.publish_options?.schedule_delay_minutes, 60)))
+        ),
+      };
       const payload = {
         ...form,
+        publish_options: nextPub,
         poll_interval_minutes: Math.max(0, numberOrDefault(form.poll_interval_minutes, 30)),
         poll_jitter_minutes: Math.max(0, numberOrDefault(form.poll_jitter_minutes, 0)),
         bitbrowser_port: numberOrDefault(form.bitbrowser_port, 54345),
@@ -126,7 +134,11 @@ export default function SettingsView({
       const res = await api.updateSettings(payload);
       onSaved(res.settings);
       setForm((current) => (current === draft ? null : current));
-      notify('系统设置已保存生效', 'success');
+      if (res.autostart_warning) {
+        notify(`其余设置已保存，但${res.autostart_warning}`, 'warn');
+      } else {
+        notify('系统设置已保存生效', 'success');
+      }
       await loadFfmpeg();
     } catch (err) {
       notify(err.message, 'error');
@@ -170,8 +182,12 @@ export default function SettingsView({
         sample_title: 'Check @friend funny TikTok cat jump! #cats #viral',
         llm,
       });
-      setLlmPreview(res);
-      notify('LLM 标题改写测试成功', 'success');
+      if (res?.ok) {
+        setLlmPreview(res);
+        notify('LLM 标题改写测试成功', 'success');
+      } else {
+        notify(res?.message || 'LLM 标题改写测试失败', 'error');
+      }
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -253,8 +269,9 @@ export default function SettingsView({
               <div className="col-span-2 space-y-1">
                 <label className="text-[12px] font-semibold">比特浏览器地址</label>
                 <input
-                  value={form.bitbrowser_host || '127.0.0.1'}
+                  value={form.bitbrowser_host ?? '127.0.0.1'}
                   onChange={(e) => setForm({ ...form, bitbrowser_host: e.target.value })}
+                  placeholder="127.0.0.1"
                   className="input-field t2y-mono"
                 />
               </div>
@@ -274,14 +291,12 @@ export default function SettingsView({
                 <span>比特浏览器无头静默运行</span>
                 <InfoTip content="开启后，TikTok 解析/拉取、YouTube 账号检测与自动上传均在后台无头模式执行，不弹出浏览器窗口；点击「打开浏览器」手动登录时仍会正常弹出可见窗口" />
               </div>
-              <label className="t2y-switch">
-                <input
-                  type="checkbox"
-                  checked={form.bitbrowser_headless !== false}
-                  onChange={(e) => setForm({ ...form, bitbrowser_headless: e.target.checked })}
-                />
-                <span className="t2y-switch-track" />
-              </label>
+              <input
+                type="checkbox"
+                className="t2y-switch"
+                checked={form.bitbrowser_headless !== false}
+                onChange={(e) => setForm({ ...form, bitbrowser_headless: e.target.checked })}
+              />
             </div>
 
             <div className="space-y-1">
@@ -443,7 +458,14 @@ export default function SettingsView({
               />
               <button
                 type="button"
-                onClick={() => api.openDataDir('data')}
+                onClick={() =>
+                  api
+                    .openDataDir('data')
+                    .then((res) => {
+                      if (!res?.ok) notify(res?.message || `数据目录: ${res?.path || ''}`, 'info');
+                    })
+                    .catch((err) => notify(err.message, 'error'))
+                }
                 className="btn-ghost btn-compact"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
@@ -569,7 +591,7 @@ export default function SettingsView({
                   GitHub Release 仓库（owner/repo）
                 </label>
                 <input
-                  value={form.update_repo || 'yangda611/zidongbanyun'}
+                  value={form.update_repo ?? 'yangda611/zidongbanyun'}
                   onChange={(e) => setForm({ ...form, update_repo: e.target.value })}
                   placeholder="yangda611/zidongbanyun"
                   className="input-field t2y-mono text-[12px]"
@@ -654,6 +676,22 @@ export default function SettingsView({
                 />
               </div>
             </div>
+
+            {pub.visibility === 'schedule' && (
+              <div className="max-w-xs space-y-1">
+                <label className="text-[12px] font-semibold">
+                  默认定时发布延迟（分钟，最少 15）
+                </label>
+                <input
+                  type="number"
+                  min="15"
+                  max="43200"
+                  value={pub.schedule_delay_minutes ?? 60}
+                  onChange={(e) => updatePub({ schedule_delay_minutes: e.target.value })}
+                  className="input-field t2y-mono"
+                />
+              </div>
+            )}
 
             <div className="space-y-1">
               <div className="flex items-center gap-1.5 text-[12px] font-semibold">

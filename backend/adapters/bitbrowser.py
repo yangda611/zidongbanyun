@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -136,9 +137,12 @@ class BitBrowserAdapter(BrowserAdapter):
         use_headless = self.default_headless if headless is None else bool(headless)
         lifecycle = self._profile_lifecycle(browser_id)
         async with lifecycle.lock:
-            # Fast path: reuse an already-warm session of the same mode (0 extra /browser/open calls!)
+            # Fast path: reuse an already-warm session when compatible (0 extra /browser/open calls!)
+            # - Same mode (headless->headless, visible->visible): reuse
+            # - Visible already open when background task asks for headless: reuse visible without flipping is_headless!
+            # - Headless open when user manually asks for visible: close headless first, then open visible.
             if lifecycle.session is not None and not args:
-                if lifecycle.is_headless == use_headless:
+                if lifecycle.is_headless == use_headless or (not lifecycle.is_headless and use_headless):
                     if await self._is_session_alive(browser_id, lifecycle.session):
                         return lifecycle.session
                     lifecycle.session = None
@@ -157,9 +161,9 @@ class BitBrowserAdapter(BrowserAdapter):
             if close_requested_at is not None:
                 await self._wait_for_profile_shutdown(browser_id, close_requested_at)
             lifecycle.close_requested_at = None
-            session = await self._open_profile(browser_id, args, headless=use_headless)
+            session, actual_headless = await self._open_profile(browser_id, args, headless=use_headless)
             lifecycle.session = session
-            lifecycle.is_headless = use_headless
+            lifecycle.is_headless = actual_headless
             return session
 
     async def _is_session_alive(self, browser_id: str, session: BrowserSessionInfo) -> bool:
@@ -215,9 +219,10 @@ class BitBrowserAdapter(BrowserAdapter):
 
     async def _open_profile(
         self, browser_id: str, args: list[str] | None, *, headless: bool | None
-    ) -> BrowserSessionInfo:
+    ) -> tuple[BrowserSessionInfo, bool]:
         use_headless = self.default_headless if headless is None else bool(headless)
         base_args = list(args or [])
+        actual_headless = False
 
         async def _call_open(launch_args: list[str], ignore_default_urls: bool) -> dict[str, Any]:
             payload: dict[str, Any] = {
@@ -234,20 +239,21 @@ class BitBrowserAdapter(BrowserAdapter):
 
         if use_headless:
             has_headless_flag = any(str(a).startswith("--headless") for a in base_args)
-            attempts: list[tuple[list[str], bool]] = (
-                [(base_args, True)]
+            attempts: list[tuple[list[str], bool, bool]] = (
+                [(base_args, True, True)]
                 if has_headless_flag
                 else [
-                    (["--headless=new", *base_args], True),
-                    (["--headless", *base_args], True),
-                    (base_args, False),
+                    (["--headless=new", *base_args], True, True),
+                    (["--headless", *base_args], True, True),
+                    (base_args, False, False),
                 ]
             )
             data: dict[str, Any] | None = None
             last_exc: Exception | None = None
-            for launch_args, ignore_urls in attempts:
+            for launch_args, ignore_urls, attempt_is_headless in attempts:
                 try:
                     data = await _call_open(launch_args, ignore_urls)
+                    actual_headless = attempt_is_headless
                     break
                 except BrowserAdapterError as exc:
                     last_exc = exc
@@ -261,6 +267,7 @@ class BitBrowserAdapter(BrowserAdapter):
                 raise last_exc
         else:
             data = await _call_open(base_args, False)
+            actual_headless = any(str(a).startswith("--headless") for a in base_args)
 
         body = data.get("data") or {}
         ws = str(body.get("ws") or "").strip()
@@ -277,7 +284,7 @@ class BitBrowserAdapter(BrowserAdapter):
             pid=body.get("pid"),
             driver=str(body.get("driver") or ""),
             raw=body,
-        )
+        ), actual_headless
 
     async def _resolve_ws_from_http(self, http_addr: str) -> str:
         url = http_addr if http_addr.startswith("http") else f"http://{http_addr}"
@@ -301,6 +308,17 @@ class BitBrowserAdapter(BrowserAdapter):
             except BrowserAdapterError:
                 return False
 
+    def is_profile_headless(self, browser_id: str) -> bool:
+        """Return whether the currently tracked session for browser_id actually launched headless."""
+        try:
+            states = self._profile_lifecycles.get(asyncio.get_running_loop(), {})
+        except RuntimeError:
+            return False
+        lifecycle = states.get((self.base_url, browser_id))
+        if lifecycle is None or lifecycle.session is None:
+            return False
+        return bool(lifecycle.is_headless)
+
     @classmethod
     async def close_all_managed_headless_sessions(cls) -> None:
         """Close all warm headless BitBrowser sessions started by this app (called on shutdown)."""
@@ -312,10 +330,14 @@ class BitBrowserAdapter(BrowserAdapter):
         for (base_url, browser_id), lifecycle in states.items():
             if lifecycle.session is not None and lifecycle.is_headless:
                 try:
-                    # Parse host/port from base_url
-                    host_port = base_url.split("://", 1)[-1].rstrip("/")
-                    host, _, port_s = host_port.partition(":")
-                    adapter = cls(host=host or "127.0.0.1", port=int(port_s or 54345), timeout=5.0)
+                    parsed = urlsplit(base_url if "://" in base_url else f"http://{base_url}")
+                    host = parsed.hostname or "127.0.0.1"
+                    if ":" in host and not host.startswith("["):
+                        host = f"[{host}]"
+                    scheme = parsed.scheme or "http"
+                    port = parsed.port or (443 if scheme == "https" else 54345)
+                    host_arg = f"{scheme}://{host}" if scheme == "https" else host
+                    adapter = cls(host=host_arg, port=port, timeout=5.0)
                     await adapter.close_profile(browser_id)
                 except Exception:
                     lifecycle.session = None

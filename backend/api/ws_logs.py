@@ -12,6 +12,27 @@ router = APIRouter(tags=["websocket"])
 
 @router.websocket("/ws/events")
 async def websocket_events(websocket: WebSocket) -> None:
+    auth = getattr(websocket.app.state, "auth", None)
+    if auth is not None:
+        raw_headers = websocket.scope.get("headers") or ()
+        hdr_map = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+        req_host = hdr_map.get("host", "")
+        origin = hdr_map.get("origin", "")
+        raw_scheme = str(websocket.scope.get("scheme") or "ws").lower()
+        ws_scheme = "https" if raw_scheme == "wss" else "http"
+        if not auth.is_host_allowed(req_host) or (
+            origin and not auth.is_origin_allowed(origin, req_host, scheme=ws_scheme)
+        ):
+            await websocket.close(code=1008)
+            return
+        if auth.require_auth:
+            ticket = websocket.query_params.get("ticket", "") if "query_string" in websocket.scope else ""
+            auth_hdr = hdr_map.get("authorization", "")
+            bearer_ok = auth_hdr.lower().startswith("bearer ") and auth.is_token_valid(auth_hdr[7:])
+            if not (auth.consume_ws_ticket(ticket) or bearer_ok):
+                await websocket.close(code=1008)
+                return
+
     await websocket.accept()
     ctx = websocket.app.state.ctx
     loop = asyncio.get_running_loop()

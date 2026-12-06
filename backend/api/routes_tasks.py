@@ -5,13 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel
 
 from backend.api.state import AppContext, get_ctx
 from backend.db.database import TaskRetryConflict
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+
+
+class RetryTaskRequest(BaseModel):
+    confirm_uncertain: bool = False
 
 
 @router.get("/dashboard")
@@ -75,14 +80,22 @@ def get_publish_history(
 
 
 @router.post("/{task_id}/retry")
-def retry_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+def retry_task(
+    task_id: int,
+    ctx: AppContext = Depends(get_ctx),
+    payload: RetryTaskRequest | None = Body(default=None),
+    confirm_uncertain: bool = Query(default=False),
+) -> dict[str, Any]:
     task = ctx.db.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if task["status"] == "published":
         raise HTTPException(status_code=400, detail="已发布成功的任务无需重试")
+    confirmed = (confirm_uncertain is True) or (
+        isinstance(payload, RetryTaskRequest) and bool(payload.confirm_uncertain)
+    )
     try:
-        updated = ctx.scheduler.retry_task_execution(task_id)
+        updated = ctx.scheduler.retry_task_execution(task_id, confirm_uncertain=confirmed)
     except TaskRetryConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not updated:
@@ -118,7 +131,12 @@ def prioritize_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[st
     task = ctx.db.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    updated = ctx.db.update_task(task_id, priority=200, stage_message="已插队优先执行")
+    updated = ctx.db.update_task(
+        task_id, expected_statuses=("pending",), priority=200, stage_message="已插队优先执行"
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="仅排队中的任务支持插队")
+    ctx.log_bus.broadcast_event("task_progress", updated)
     ctx.log_bus.info(
         f"任务 #{task_id} 已设为最高优先级插队",
         browser_id=task["target_browser_id"],

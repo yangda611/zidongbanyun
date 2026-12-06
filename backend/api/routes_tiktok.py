@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +24,17 @@ from backend.db.models import (
 from backend.services.dedup_engine import normalize_dedup_options
 from backend.services.tiktok_service import (
     TikTokServiceError,
+    acquire_media_lease,
     batch_fetch_sec_uids,
     download_watermark_free_video,
+    expected_download_path,
+    extend_media_grace,
     fetch_creator_video_candidates,
     filter_shorts_videos,
+    has_verified_local_download,
+    hold_media_lease,
     open_bitbrowser_cdp_session,
+    release_media_lease,
 )
 from backend.services.youtube_uploader import prepare_publish_metadata
 
@@ -276,8 +283,11 @@ def enqueue_selected_videos_now(
             skipped += 1
             continue
         if not payload.immediate:
-            ctx.db.batch_update_videos([row["id"]], selection_status="queued")
-            created += 1
+            upd = ctx.db.batch_update_videos([row["id"]], selection_status="queued")
+            if upd.get("updated", 0) > 0:
+                created += 1
+            else:
+                skipped += 1
             continue
         try:
             t = ctx.db.create_publish_task(
@@ -350,14 +360,39 @@ async def dry_run_video_preview(
             "cookie": cookie,
             "custom_ffmpeg_path": custom_ffmpeg,
         }
-        if ctx.scheduler._download_fn is download_watermark_free_video:
-            async with open_bitbrowser_cdp_session(
-                ctx.get_browser_adapter(),
-                candidate_profile_ids=candidate_ids,
-                on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="dry_run"),
-            ) as cdp_ws:
-                if cdp_ws:
-                    dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+        expected_dl = expected_download_path(ctx.data_dirs["downloads"], video["tiktok_video_id"])
+        with hold_media_lease(expected_dl):
+            if ctx.scheduler._download_fn is download_watermark_free_video:
+                use_local_cache = await asyncio.to_thread(
+                    has_verified_local_download,
+                    ctx.data_dirs["downloads"],
+                    video["tiktok_video_id"],
+                    custom_ffmpeg_path=custom_ffmpeg,
+                )
+                if use_local_cache:
+                    dl_res = await asyncio.to_thread(
+                        ctx.scheduler._download_fn,
+                        video["video_url"],
+                        video["tiktok_video_id"],
+                        ctx.data_dirs["downloads"],
+                        **dl_kwargs,
+                    )
+                else:
+                    async with open_bitbrowser_cdp_session(
+                        ctx.get_browser_adapter(),
+                        candidate_profile_ids=candidate_ids,
+                        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="dry_run"),
+                    ) as cdp_ws:
+                        if cdp_ws:
+                            dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                        dl_res = await asyncio.to_thread(
+                            ctx.scheduler._download_fn,
+                            video["video_url"],
+                            video["tiktok_video_id"],
+                            ctx.data_dirs["downloads"],
+                            **dl_kwargs,
+                        )
+            else:
                 dl_res = await asyncio.to_thread(
                     ctx.scheduler._download_fn,
                     video["video_url"],
@@ -365,46 +400,44 @@ async def dry_run_video_preview(
                     ctx.data_dirs["downloads"],
                     **dl_kwargs,
                 )
-        else:
-            dl_res = await asyncio.to_thread(
-                ctx.scheduler._download_fn,
-                video["video_url"],
-                video["tiktok_video_id"],
-                ctx.data_dirs["downloads"],
-                **dl_kwargs,
-            )
-        source_path = Path(dl_res["file_path"])
+            source_path = Path(dl_res["file_path"])
 
-        dedup_enabled = bool(settings.get("dedup_enabled", False))
-        if profile and profile.get("dedup_enabled") is not None:
-            dedup_enabled = bool(profile["dedup_enabled"])
-        if payload and payload.force_dedup is not None:
-            dedup_enabled = bool(payload.force_dedup)
+            dedup_enabled = bool(settings.get("dedup_enabled", False))
+            if profile and profile.get("dedup_enabled") is not None:
+                dedup_enabled = bool(profile["dedup_enabled"])
+            if payload and payload.force_dedup is not None:
+                dedup_enabled = bool(payload.force_dedup)
 
-        final_path = source_path
-        applied_stages: list[str] = []
-        encoder = "original"
-        out_meta: dict[str, Any] = dl_res.get("meta") or {}
+            final_path = source_path
+            applied_stages: list[str] = []
+            encoder = "original"
+            out_meta: dict[str, Any] = dl_res.get("meta") or {}
 
-        if dedup_enabled:
-            raw_dedup_opts = deep_merge(
-                settings.get("dedup_options") or {},
-                (profile.get("dedup_options") or {}) if profile else {},
-            )
-            dedup_opts = normalize_dedup_options(raw_dedup_opts)
-            out_file = ctx.data_dirs["processed"] / f"dryrun_v{video_id}_{source_path.stem}.mp4"
-            dedup_res = await asyncio.to_thread(
-                ctx.scheduler._dedup_fn,
-                source_path,
-                out_file,
-                dedup_opts,
-                assets_dir=ctx.data_dirs["assets"],
-                custom_ffmpeg_path=custom_ffmpeg,
-            )
-            final_path = Path(dedup_res["output_path"])
-            applied_stages = list(dedup_res.get("applied_stages") or [])
-            encoder = str(dedup_res.get("encoder") or "libx264")
-            out_meta = dedup_res.get("output_meta") or out_meta
+            with hold_media_lease(source_path):
+                if dedup_enabled:
+                    raw_dedup_opts = deep_merge(
+                        settings.get("dedup_options") or {},
+                        (profile.get("dedup_options") or {}) if profile else {},
+                    )
+                    dedup_opts = normalize_dedup_options(raw_dedup_opts)
+                    out_file = ctx.data_dirs["processed"] / f"dryrun_v{video_id}_{uuid.uuid4().hex[:8]}_{source_path.stem}.mp4"
+                    with hold_media_lease(out_file):
+                        dedup_res = await asyncio.to_thread(
+                            ctx.scheduler._dedup_fn,
+                            source_path,
+                            out_file,
+                            dedup_opts,
+                            assets_dir=ctx.data_dirs["assets"],
+                            custom_ffmpeg_path=custom_ffmpeg,
+                        )
+                        final_path = Path(dedup_res["output_path"])
+                        applied_stages = list(dedup_res.get("applied_stages") or [])
+                        encoder = str(dedup_res.get("encoder") or "libx264")
+                        out_meta = dedup_res.get("output_meta") or out_meta
+                        # Keep preview file protected across the HTTP response -> browser video GET gap
+                        extend_media_grace(final_path, seconds=600.0)
+                else:
+                    extend_media_grace(final_path, seconds=600.0)
 
         pub_opts = deep_merge(
             DEFAULT_PUBLISH_OPTIONS,
@@ -452,6 +485,26 @@ async def dry_run_video_preview(
     }
 
 
+class _LeasedFileResponse(FileResponse):
+    """FileResponse holding a media lease until response streaming terminates (including aborts)."""
+
+    def __init__(self, path: Path, *args: Any, **kwargs: Any) -> None:
+        self._lease_path = path
+        self._lease_released = False
+        super().__init__(str(path), *args, **kwargs)
+
+    def _release(self) -> None:
+        if not self._lease_released:
+            self._lease_released = True
+            release_media_lease(self._lease_path)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+
 @router.get("/dry-run/file/{bucket}/{filename}")
 def serve_dry_run_video(
     bucket: str, filename: str, ctx: AppContext = Depends(get_ctx)
@@ -460,6 +513,13 @@ def serve_dry_run_video(
         raise HTTPException(status_code=400, detail="非法目录")
     base_dir = ctx.data_dirs[bucket].resolve()
     target = (base_dir / Path(filename).name).resolve()
-    if not target.is_relative_to(base_dir) or not target.is_file():
+    if not target.is_relative_to(base_dir):
         raise HTTPException(status_code=404, detail="预览视频文件不存在")
-    return FileResponse(str(target), media_type="video/mp4")
+    acquire_media_lease(target)
+    try:
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="预览视频文件不存在")
+        return _LeasedFileResponse(target, media_type="video/mp4")
+    except Exception:
+        release_media_lease(target)
+        raise

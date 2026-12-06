@@ -57,17 +57,23 @@ def ensure_data_subdirs(data_dir: Path | None = None) -> dict[str, Path]:
 
 def find_ffmpeg_binary(name: str = "ffmpeg", custom_path: str = "") -> str | None:
     """Locate ffmpeg or ffprobe executable checking custom path, bundled tools/, and PATH."""
-    if custom_path:
-        p = Path(custom_path)
+    exe_names = [f"{name}.exe", name] if os.name == "nt" else [name, f"{name}.exe"]
+    if custom_path and custom_path.strip():
+        p = Path(custom_path.strip())
         if p.is_file():
-            return str(p)
-        if p.is_dir():
-            for cand_name in (name, f"{name}.exe"):
+            # If user supplied ffmpeg.exe and we need ffprobe (or vice versa), resolve sibling binary in p.parent
+            if p.stem.lower() == name.lower() or p.name.lower() in {e.lower() for e in exe_names}:
+                return str(p)
+            for cand_name in exe_names:
+                sibling = p.parent / cand_name
+                if sibling.is_file():
+                    return str(sibling)
+        elif p.is_dir():
+            for cand_name in exe_names:
                 cand = p / cand_name
                 if cand.is_file():
                     return str(cand)
 
-    exe_names = [f"{name}.exe", name] if os.name == "nt" else [name, f"{name}.exe"]
     search_dirs = [
         get_app_root() / "tools" / "ffmpeg" / "bin",
         get_app_root() / "tools" / "ffmpeg",

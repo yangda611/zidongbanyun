@@ -25,30 +25,45 @@ _INSTALL_LOCK = threading.Lock()
 
 
 def extract_ffmpeg_from_zip(zip_path: Path, target_bin_dir: Path) -> dict[str, str]:
-    """Extract only ffmpeg.exe and ffprobe.exe from a downloaded FFmpeg ZIP archive."""
+    """Extract both ffmpeg.exe and ffprobe.exe to temp files first, verify both exist, then replace as a pair."""
     target_bin_dir.mkdir(parents=True, exist_ok=True)
-    extracted: dict[str, str] = {}
+    staged: dict[str, tuple[Path, Path]] = {}
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            fname = Path(member.filename).name.lower()
-            if fname in ("ffmpeg.exe", "ffprobe.exe"):
-                dest = target_bin_dir / fname
-                tmp_dest = target_bin_dir / f".{fname}.tmp"
-                with zf.open(member, "r") as src, tmp_dest.open("wb") as dst:
-                    while True:
-                        chunk = src.read(256 * 1024)
-                        if not chunk:
-                            break
-                        dst.write(chunk)
-                os.replace(tmp_dest, dest)
-                extracted[fname.removesuffix(".exe")] = str(dest)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                fname = Path(member.filename).name.lower()
+                if fname in ("ffmpeg.exe", "ffprobe.exe") and fname not in staged:
+                    dest = target_bin_dir / fname
+                    tmp_dest = target_bin_dir / f".{fname}.{os.getpid()}.tmp"
+                    with zf.open(member, "r") as src, tmp_dest.open("wb") as dst:
+                        while True:
+                            chunk = src.read(256 * 1024)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                    if tmp_dest.stat().st_size == 0:
+                        raise FFmpegInstallError(f"压缩包中的 {fname} 为空文件。")
+                    staged[fname] = (tmp_dest, dest)
 
-    if "ffmpeg" not in extracted or "ffprobe" not in extracted:
-        raise FFmpegInstallError("压缩包中未同时找到 ffmpeg.exe 和 ffprobe.exe。")
-    return extracted
+        if "ffmpeg.exe" not in staged or "ffprobe.exe" not in staged:
+            raise FFmpegInstallError("压缩包中未同时找到 ffmpeg.exe 和 ffprobe.exe。")
+
+        extracted: dict[str, str] = {}
+        for fname in ("ffmpeg.exe", "ffprobe.exe"):
+            tmp_dest, dest = staged[fname]
+            os.replace(tmp_dest, dest)
+            extracted[fname.removesuffix(".exe")] = str(dest)
+        return extracted
+    except FFmpegInstallError:
+        raise
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise FFmpegInstallError(f"FFmpeg 压缩包损坏或解压失败: {exc}") from exc
+    finally:
+        for tmp_dest, _ in staged.values():
+            tmp_dest.unlink(missing_ok=True)
 
 
 def install_portable_ffmpeg(
@@ -73,9 +88,9 @@ def install_portable_ffmpeg(
             client_kwargs["proxy"] = proxy_url.strip()
 
         last_err = ""
+        extracted: dict[str, str] | None = None
         with tempfile.TemporaryDirectory(prefix="zdb_ffmpeg_") as tmp_dir:
             zip_path = Path(tmp_dir) / "ffmpeg.zip"
-            downloaded_ok = False
 
             for idx, url in enumerate(candidate_urls, start=1):
                 if progress_cb:
@@ -85,6 +100,7 @@ def install_portable_ffmpeg(
                         with client.stream("GET", url) as resp:
                             resp.raise_for_status()
                             total = int(resp.headers.get("content-length") or 0)
+                            content_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
                             done = 0
                             with zip_path.open("wb") as fh:
                                 for chunk in resp.iter_bytes(chunk_size=256 * 1024):
@@ -100,21 +116,22 @@ def install_portable_ffmpeg(
                                             round(min(83.0, pct), 1),
                                             f"正在下载 FFmpeg ({mb_done:.1f} / {mb_tot:.1f} MB)...",
                                         )
-                    downloaded_ok = True
+                            if total > 0 and not content_encoding and done != total:
+                                raise FFmpegInstallError(f"下载不完整 ({done}/{total} bytes)")
+
+                    if progress_cb:
+                        progress_cb(88.0, "下载完成，正在校验并解压 ffmpeg.exe 与 ffprobe.exe...")
+                    extracted = extract_ffmpeg_from_zip(zip_path, target_bin_dir)
                     break
                 except Exception as exc:
                     last_err = f"{url}: {exc}"
                     zip_path.unlink(missing_ok=True)
+                    extracted = None
 
-            if not downloaded_ok:
+            if not extracted:
                 raise FFmpegInstallError(
-                    f"自动下载 FFmpeg 失败（建议先配置好全局代理后重试）: {last_err}"
+                    f"自动下载或解压 FFmpeg 失败（建议先配置好全局代理后重试）: {last_err}"
                 )
-
-            if progress_cb:
-                progress_cb(88.0, "下载完成，正在解压 ffmpeg.exe 与 ffprobe.exe...")
-
-            extracted = extract_ffmpeg_from_zip(zip_path, target_bin_dir)
 
             if progress_cb:
                 progress_cb(100.0, "FFmpeg & FFprobe 安装完成！")
