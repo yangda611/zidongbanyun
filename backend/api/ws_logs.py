@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from anyio import CancelScope
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 router = APIRouter(tags=["websocket"])
@@ -35,14 +36,23 @@ async def websocket_events(websocket: WebSocket) -> None:
                 if msg == "ping":
                     await websocket.send_json({"type": "pong"})
 
-        reader_task = asyncio.create_task(_reader())
-        try:
+        async def _writer() -> None:
             while True:
                 event = await queue.get()
                 await websocket.send_json(event)
+
+        tasks = {asyncio.create_task(_reader()), asyncio.create_task(_writer())}
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
         finally:
-            reader_task.cancel()
-    except (WebSocketDisconnect, Exception):
+            for task in tasks:
+                task.cancel()
+            # Finish stopping both tasks if an ASGI cancel scope is also closing the connection.
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except WebSocketDisconnect:
         pass
     finally:
         ctx.log_bus.unsubscribe(loop, queue)

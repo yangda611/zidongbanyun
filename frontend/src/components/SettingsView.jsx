@@ -6,6 +6,7 @@ import {
   Globe,
   Plus,
   Radar,
+  RefreshCw,
   Save,
   Sliders,
   Sparkles,
@@ -16,6 +17,12 @@ import {
 import { api } from '../api';
 import DedupForm, { DEFAULT_DEDUP_OPTS } from './DedupForm';
 import { InfoTip } from './Tooltip';
+
+function numberOrDefault(value, fallback) {
+  if (value === '' || value === null || value === undefined) return fallback;
+  const parsed = Number(value);
+  return Number.isNaN(parsed) ? fallback : parsed;
+}
 
 function previewPublishMetadata(pub) {
   const sampleTitle = 'Check @friend funny TikTok cat jump! #cats #viral';
@@ -54,8 +61,20 @@ function previewPublishMetadata(pub) {
   return { title, desc };
 }
 
-export default function SettingsView({ settings, onSaved, ffmpegInstallProgress, notify }) {
-  const [form, setForm] = useState(null);
+export default function SettingsView({
+  settings,
+  onSaved,
+  ffmpegInstallProgress,
+  appVersion = '1.0.0',
+  updateInfo = null,
+  checkingUpdate = false,
+  onCheckUpdate,
+  onOpenUpdateModal,
+  notify,
+}) {
+  const [draft, setForm] = useState(null);
+  const form = draft ?? settings;
+  const isDirty = draft !== null;
   const [ffmpegInfo, setFfmpegInfo] = useState(null);
   const [saving, setSaving] = useState(false);
   const [testingBit, setTestingBit] = useState(false);
@@ -65,12 +84,6 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
   const [uploadingPip, setUploadingPip] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const pipFileRef = useRef(null);
-
-  useEffect(() => {
-    if (settings) {
-      setForm(JSON.parse(JSON.stringify(settings)));
-    }
-  }, [settings]);
 
   const loadFfmpeg = async () => {
     try {
@@ -97,23 +110,22 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
     setForm({ ...form, llm: nextLlm, publish_options: nextPub });
   };
 
-  const isDirty = settings ? JSON.stringify(form) !== JSON.stringify(settings) : false;
-
   const handleSave = async () => {
     setSaving(true);
     try {
       const payload = {
         ...form,
-        poll_interval_minutes: Math.max(1, Number(form.poll_interval_minutes) || 30),
-        poll_jitter_minutes: Math.max(0, Number(form.poll_jitter_minutes) || 0),
-        bitbrowser_port: Number(form.bitbrowser_port) || 54345,
-        max_concurrent_browsers: Math.max(1, Math.min(10, Number(form.max_concurrent_browsers) || 2)),
-        max_retries: Math.max(0, Math.min(10, Number(form.max_retries) || 3)),
-        shorts_max_duration: Math.max(0, Number(form.shorts_max_duration) || 180),
-        cache_retention_days: Math.max(0, Number(form.cache_retention_days) || 7),
+        poll_interval_minutes: Math.max(0, numberOrDefault(form.poll_interval_minutes, 30)),
+        poll_jitter_minutes: Math.max(0, numberOrDefault(form.poll_jitter_minutes, 0)),
+        bitbrowser_port: numberOrDefault(form.bitbrowser_port, 54345),
+        max_concurrent_browsers: Math.max(0, Math.min(10, numberOrDefault(form.max_concurrent_browsers, 2))),
+        max_retries: Math.max(0, Math.min(10, numberOrDefault(form.max_retries, 3))),
+        shorts_max_duration: Math.max(0, numberOrDefault(form.shorts_max_duration, 180)),
+        cache_retention_days: Math.max(0, numberOrDefault(form.cache_retention_days, 7)),
       };
       const res = await api.updateSettings(payload);
       onSaved(res.settings);
+      setForm((current) => (current === draft ? null : current));
       notify('系统设置已保存生效', 'success');
       await loadFfmpeg();
     } catch (err) {
@@ -185,9 +197,12 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
     if (!file) return;
     setUploadingPip(true);
     try {
-      const res = await api.uploadPipPreset(file);
-      notify(`已上传画中画素材：${res.name}`, 'success');
+      const res = await api.uploadCustomPip(file);
+      if (Array.isArray(res.pip_presets)) {
+        setFfmpegInfo((current) => ({ ...current, pip_presets: res.pip_presets }));
+      }
       await loadFfmpeg();
+      notify(`已上传画中画素材：${res.filename || res.name || file.name}`, 'success');
     } catch (err) {
       notify(err.message, 'error');
     } finally {
@@ -247,8 +262,8 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                 <label className="text-[12px] font-semibold">端口</label>
                 <input
                   type="number"
-                  value={form.bitbrowser_port || 54345}
-                  onChange={(e) => setForm({ ...form, bitbrowser_port: Number(e.target.value) })}
+                  value={form.bitbrowser_port ?? 54345}
+                  onChange={(e) => setForm({ ...form, bitbrowser_port: e.target.value })}
                   className="input-field t2y-mono"
                 />
               </div>
@@ -300,11 +315,11 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                 </div>
                 <input
                   type="number"
-                  min="1"
+                  min="0"
                   max="1440"
                   value={form.poll_interval_minutes ?? 30}
                   onChange={(e) =>
-                    setForm({ ...form, poll_interval_minutes: Number(e.target.value) })
+                    setForm({ ...form, poll_interval_minutes: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -320,7 +335,7 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                   max="120"
                   value={form.poll_jitter_minutes ?? 5}
                   onChange={(e) =>
-                    setForm({ ...form, poll_jitter_minutes: Number(e.target.value) })
+                    setForm({ ...form, poll_jitter_minutes: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -332,11 +347,11 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                 <label className="text-[12px] font-semibold">最大并发窗口数</label>
                 <input
                   type="number"
-                  min="1"
+                  min="0"
                   max="10"
                   value={form.max_concurrent_browsers ?? 2}
                   onChange={(e) =>
-                    setForm({ ...form, max_concurrent_browsers: Number(e.target.value) })
+                    setForm({ ...form, max_concurrent_browsers: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -348,7 +363,7 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                   min="0"
                   max="10"
                   value={form.max_retries ?? 3}
-                  onChange={(e) => setForm({ ...form, max_retries: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, max_retries: e.target.value })}
                   className="input-field t2y-mono"
                 />
               </div>
@@ -376,7 +391,7 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
               <Terminal className="w-4 h-4 text-[var(--muted)]" />
               FFmpeg 与系统运行
             </h2>
-            {ffmpegInfo && (
+            {ffmpegInfo?.ffmpeg_found !== undefined && (
               <span className={`chip ${ffmpegInfo.ffmpeg_found ? 'chip-green' : 'chip-red'}`}>
                 <i className="live-dot" />
                 {ffmpegInfo.ffmpeg_found
@@ -445,7 +460,7 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                   max="600"
                   value={form.shorts_max_duration ?? 180}
                   onChange={(e) =>
-                    setForm({ ...form, shorts_max_duration: Number(e.target.value) })
+                    setForm({ ...form, shorts_max_duration: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -467,7 +482,7 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                   max="365"
                   value={form.cache_retention_days ?? 7}
                   onChange={(e) =>
-                    setForm({ ...form, cache_retention_days: Number(e.target.value) })
+                    setForm({ ...form, cache_retention_days: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -511,6 +526,53 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
                   className="t2y-switch"
                   checked={Boolean(form.auto_start)}
                   onChange={(e) => setForm({ ...form, auto_start: e.target.checked })}
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span>启动时自动检查 GitHub Release 新版本</span>
+                <input
+                  type="checkbox"
+                  className="t2y-switch"
+                  checked={form.auto_check_update !== false}
+                  onChange={(e) => setForm({ ...form, auto_check_update: e.target.checked })}
+                />
+              </div>
+            </div>
+
+            <div className="pt-2.5 border-t border-[var(--line)] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[12.5px]">
+                  <span className="font-semibold">软件版本</span>
+                  <span className="chip t2y-mono">v{appVersion}</span>
+                  {updateInfo?.has_update && (
+                    <button
+                      type="button"
+                      onClick={onOpenUpdateModal}
+                      className="chip chip-blue t2y-mono cursor-pointer hover:opacity-90"
+                    >
+                      可升级至 v{updateInfo.latest_version}
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onCheckUpdate && onCheckUpdate(form.update_repo || '')}
+                  disabled={checkingUpdate}
+                  className="btn-secondary btn-compact"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                  {checkingUpdate ? '检查中…' : '检查更新'}
+                </button>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11.5px] font-medium text-[var(--muted)]">
+                  GitHub Release 仓库（owner/repo）
+                </label>
+                <input
+                  value={form.update_repo || 'yangda611/zidongbanyun'}
+                  onChange={(e) => setForm({ ...form, update_repo: e.target.value })}
+                  placeholder="yangda611/zidongbanyun"
+                  className="input-field t2y-mono text-[12px]"
                 />
               </div>
             </div>
@@ -780,10 +842,11 @@ export default function SettingsView({ settings, onSaved, ffmpegInstallProgress,
           {isDirty && (
             <button
               type="button"
-              onClick={() => setForm(JSON.parse(JSON.stringify(settings)))}
+              onClick={() => setForm(null)}
+              disabled={saving}
               className="btn-ghost"
             >
-              撤销更改
+              放弃修改
             </button>
           )}
           <button type="button" onClick={handleSave} disabled={saving} className="btn-primary">

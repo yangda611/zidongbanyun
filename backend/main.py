@@ -154,6 +154,7 @@ def _start_system_tray(window, app):
         icon = pystray.Icon("T2Y", _load_tray_image(), "T2Y · 自动搬运控制台", menu)
         tray_holder["icon"] = icon
         window.events.closing += _on_closing
+        app.state.request_shutdown = _quit_app
         threading.Thread(target=icon.run, daemon=True, name="system_tray").start()
         return icon
     except Exception:
@@ -203,9 +204,10 @@ def main() -> None:
             url=url,
             width=1380,
             height=880,
-            min_size=(1100, 720),
+            min_size=(1024, 720),
             text_select=True,
         )
+        app.state.request_shutdown = lambda: window.destroy()
         tray_icon = _start_system_tray(window, app)
         webview.start(debug=False)
     except Exception as exc:

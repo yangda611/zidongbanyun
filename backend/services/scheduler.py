@@ -13,17 +13,21 @@ from typing import Any, Callable
 from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.adapters.browser_base import BrowserAdapter
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
-from backend.db.database import Database, local_today_prefix, utc_now_iso
-from backend.services.dedup_engine import kill_all_active_ffmpeg, normalize_dedup_options, run_dedup
+from backend.db.database import Database, RUNNING_TASK_STATUSES, local_today_prefix, utc_now_iso
+from backend.services.dedup_engine import (
+    kill_all_active_ffmpeg,
+    normalize_dedup_options,
+    run_dedup,
+    verify_video_integrity,
+)
 from backend.services.log_bus import LogBus
 from backend.services.tiktok_service import (
     download_watermark_free_video,
     fetch_creator_videos,
-    harvest_tiktok_guest_session,
     open_bitbrowser_cdp_session,
 )
 from backend.services.youtube_uploader import (
-    YouTubeUploadError,
+    YouTubePublishConfirmationUnknown,
     prepare_publish_metadata,
     upload_youtube_short,
 )
@@ -92,11 +96,16 @@ class AutomationScheduler:
         self._upload_fn = upload_fn
 
         self.running = False
+        self._lifecycle_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._loops: list[asyncio.Task[Any]] = []
         self._active_workers: dict[int, asyncio.Task[Any]] = {}
         self._cancel_events: dict[int, threading.Event] = {}
+        self._task_state_lock = threading.Lock()
+        self._submitting_tasks: set[int] = set()
         self._busy_browsers: set[str] = set()
+        self._publish_limit_log_day = ""
+        self._publish_limited_browsers: set[str] = set()
         self._last_backlog_dispatch: dict[str, datetime] = {}
 
     @staticmethod
@@ -118,47 +127,69 @@ class AutomationScheduler:
         }
 
     async def start(self) -> None:
-        if self.running:
-            return
-        self.running = True
-        self._stop_event.clear()
-        self._loops = [
-            asyncio.create_task(self._realtime_monitor_loop(), name="realtime_monitor"),
-            asyncio.create_task(self._backlog_scheduler_loop(), name="backlog_scheduler"),
-            asyncio.create_task(self._worker_dispatcher_loop(), name="worker_dispatcher"),
-        ]
-        self.log_bus.success("全自动监控与搬运引擎已启动", module="scheduler")
-        self.log_bus.broadcast_event("scheduler_status", self.status_dict())
+        async with self._lifecycle_lock:
+            if self.running:
+                return
+            self.running = True
+            self._stop_event.clear()
+            self._loops = [
+                asyncio.create_task(self._realtime_monitor_loop(), name="realtime_monitor"),
+                asyncio.create_task(self._backlog_scheduler_loop(), name="backlog_scheduler"),
+                asyncio.create_task(self._worker_dispatcher_loop(), name="worker_dispatcher"),
+            ]
+            self.log_bus.success("全自动监控与搬运引擎已启动", module="scheduler")
+            self.log_bus.broadcast_event("scheduler_status", self.status_dict())
 
     async def stop(self) -> None:
-        if not self.running:
-            return
-        self.running = False
-        self._stop_event.set()
-        for ev in self._cancel_events.values():
-            ev.set()
-        kill_all_active_ffmpeg()
-        for task in self._loops:
-            task.cancel()
-        await asyncio.gather(*self._loops, return_exceptions=True)
-        self._loops.clear()
+        async with self._lifecycle_lock:
+            if not self.running:
+                return
+            self.running = False
+            self._stop_event.set()
+            workers = self._active_workers.copy()
+            with self._task_state_lock:
+                interrupted = [task_id for task_id in workers if task_id not in self._submitting_tasks]
+                for task_id in interrupted:
+                    if event := self._cancel_events.get(task_id):
+                        event.set()
+            kill_all_active_ffmpeg()
+            for task in self._loops:
+                task.cancel()
+            await asyncio.gather(*self._loops, *workers.values(), return_exceptions=True)
+            self._loops.clear()
+            self.db.recover_interrupted_tasks(interrupted)
+            self._active_workers.clear()
 
-        active = list(self._active_workers.values())
-        for w in active:
-            w.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
-        self._active_workers.clear()
-        self._cancel_events.clear()
-        self._busy_browsers.clear()
+            self.log_bus.warn("全自动监控与搬运引擎已停止", module="scheduler")
+            self.log_bus.broadcast_event("scheduler_status", self.status_dict())
 
-        self.log_bus.warn("全自动监控与搬运引擎已停止", module="scheduler")
-        self.log_bus.broadcast_event("scheduler_status", self.status_dict())
+    def cancel_task_execution(self, task_id: int) -> dict[str, Any] | None:
+        with self._task_state_lock:
+            if task_id in self._submitting_tasks:
+                return None
+            updated = self.db.update_task(
+                task_id,
+                expected_statuses=("pending", *RUNNING_TASK_STATUSES, "failed", "cancelled"),
+                status="cancelled",
+                stage_message="已手动取消",
+                completed_at=utc_now_iso(),
+            )
+            if updated:
+                if event := self._cancel_events.get(task_id):
+                    event.set()
+                self.log_bus.broadcast_event("task_progress", updated)
+            return updated
 
-    def cancel_task_execution(self, task_id: int) -> None:
-        ev = self._cancel_events.get(task_id)
-        if ev:
-            ev.set()
+    def retry_task_execution(self, task_id: int) -> dict[str, Any] | None:
+        with self._task_state_lock:
+            if task_id in self._submitting_tasks:
+                return None
+            updated = self.db.retry_publish_task(task_id)
+            if updated:
+                if event := self._cancel_events.get(task_id):
+                    event.set()
+                self.log_bus.broadcast_event("task_progress", updated)
+            return updated
 
     # ------------------------------------------------------------------
     # Channel A: Realtime New Video Monitoring (with Baseline Protection)
@@ -175,7 +206,9 @@ class AutomationScheduler:
         if self._fetch_videos_fn is fetch_creator_videos and creators:
             candidate_ids = [c["browser_id"] for c in creators if c.get("browser_id")]
             async with open_bitbrowser_cdp_session(
-                self.get_browser_adapter(), candidate_profile_ids=candidate_ids
+                self.get_browser_adapter(),
+                candidate_profile_ids=candidate_ids,
+                on_error=lambda msg: self.log_bus.warn(f"定时监控无法接入比特浏览器通道: {msg}", module="monitor"),
             ) as cdp_ws:
                 for creator in creators:
                     try:
@@ -402,8 +435,6 @@ class AutomationScheduler:
                         file_key = "local:" + hashlib.sha1(
                             f"{fpath.name}:{fpath.stat().st_size}".encode("utf-8")
                         ).hexdigest()[:16]
-                        if self.db.is_published(bid, file_key) or self.db.has_active_task(bid, file_key):
-                            continue
                         task = self.db.create_publish_task(
                             target_browser_id=bid,
                             tiktok_video_id=file_key,
@@ -465,8 +496,25 @@ class AutomationScheduler:
             try:
                 settings = self.db.get_settings()
                 max_conc = max(1, min(10, int(settings.get("max_concurrent_browsers", 2))))
+                today = local_today_prefix()
+                if self._publish_limit_log_day != today:
+                    self._publish_limit_log_day = today
+                    self._publish_limited_browsers.clear()
                 while len(self._active_workers) < max_conc:
-                    next_task = self.db.pick_next_pending_task(self._busy_browsers)
+                    quota_blocked: list[dict[str, Any]] = []
+                    next_task = self.db.pick_next_pending_task(
+                        self._busy_browsers, local_date=today, quota_blocked=quota_blocked
+                    )
+                    for profile in quota_blocked:
+                        bid = profile["browser_id"]
+                        if bid not in self._publish_limited_browsers:
+                            self._publish_limited_browsers.add(bid)
+                            self.log_bus.info(
+                                f"已达今日发布总上限（{profile['daily_used']}/{profile['daily_total_limit']}），等待名额释放或次日恢复",
+                                browser_id=bid,
+                                profile_name=profile["name"],
+                                module="worker",
+                            )
                     if not next_task:
                         break
                     tid = next_task["id"]
@@ -484,7 +532,6 @@ class AutomationScheduler:
 
     def _on_worker_done(self, task_id: int, browser_id: str) -> None:
         self._active_workers.pop(task_id, None)
-        self._cancel_events.pop(task_id, None)
         self._busy_browsers.discard(browser_id)
         self.log_bus.broadcast_event("scheduler_status", self.status_dict())
         self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
@@ -494,10 +541,15 @@ class AutomationScheduler:
     # ------------------------------------------------------------------
     async def execute_task_now(self, task_id: int) -> dict[str, Any] | None:
         """Directly execute a task by ID (useful for tests or manual triggers)."""
-        task = self.db.get_task(task_id)
+        task = self.db.pick_next_pending_task(self._busy_browsers, task_id=task_id)
         if not task:
-            return None
-        await self._execute_task(task)
+            return self.db.get_task(task_id)
+        bid = task["target_browser_id"]
+        self._busy_browsers.add(bid)
+        try:
+            await self._execute_task(task)
+        finally:
+            self._busy_browsers.discard(bid)
         return self.db.get_task(task_id)
 
     async def _execute_task(self, task: dict[str, Any]) -> None:
@@ -507,14 +559,35 @@ class AutomationScheduler:
         profile_name = profile["name"] if profile else bid
         settings = self.db.get_settings()
         cancel_ev = threading.Event()
-        self._cancel_events[task_id] = cancel_ev
+        with self._task_state_lock:
+            current_task = self.db.get_task(task_id)
+            if self._stop_event.is_set() and task_id in self._active_workers:
+                return
+            if not current_task or current_task["status"] not in RUNNING_TASK_STATUSES:
+                return
+            self._cancel_events[task_id] = cancel_ev
 
         def _update_progress(status: str, pct: float, msg: str) -> None:
-            updated = self.db.update_task(task_id, status=status, progress=pct, stage_message=msg)
-            if updated:
-                self.log_bus.broadcast_event("task_progress", updated)
+            with self._task_state_lock:
+                if cancel_ev.is_set():
+                    return
+                updated = self.db.update_task(
+                    task_id, expected_statuses=RUNNING_TASK_STATUSES,
+                    status=status, progress=pct, stage_message=msg,
+                )
+                if updated:
+                    self.log_bus.broadcast_event("task_progress", updated)
+                else:
+                    cancel_ev.set()
 
-        self.db.update_task(task_id, started_at=utc_now_iso(), error_message="")
+        def _begin_submission() -> bool:
+            with self._task_state_lock:
+                current = self.db.get_task(task_id)
+                if cancel_ev.is_set() or not current or current["status"] != "uploading":
+                    return False
+                self._submitting_tasks.add(task_id)
+                return True
+
         downloaded_path: Path | None = None
         processed_path: Path | None = None
 
@@ -542,11 +615,18 @@ class AutomationScheduler:
                     "cancel_event": cancel_ev,
                 }
                 if self._download_fn is download_watermark_free_video:
-                    async with open_bitbrowser_cdp_session(
-                        self.get_browser_adapter(), candidate_profile_ids=[bid]
-                    ) as cdp_ws:
-                        if cdp_ws:
-                            dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                    import re as _re
+                    safe_vid_id = _re.sub(r"[^a-zA-Z0-9_-]", "_", task["tiktok_video_id"] or "video")
+                    cached_mp4 = self.data_dirs["downloads"] / f"tt_{safe_vid_id}.mp4"
+                    use_local_cache = False
+                    if cached_mp4.is_file() and cached_mp4.stat().st_size >= 16 * 1024:
+                        try:
+                            verify_video_integrity(cached_mp4, custom_ffmpeg_path=settings.get("ffmpeg_path", ""))
+                            use_local_cache = True
+                        except Exception:
+                            use_local_cache = False
+
+                    if use_local_cache:
                         dl_res = await asyncio.to_thread(
                             self._download_fn,
                             task["video_url"],
@@ -554,6 +634,27 @@ class AutomationScheduler:
                             self.data_dirs["downloads"],
                             **dl_kwargs,
                         )
+                    else:
+                        async with open_bitbrowser_cdp_session(
+                            self.get_browser_adapter(),
+                            candidate_profile_ids=[bid],
+                            on_error=lambda msg: self.log_bus.warn(
+                                f"下载阶段无法接入比特浏览器通道: {msg}",
+                                browser_id=bid,
+                                profile_name=profile_name,
+                                task_id=task_id,
+                                module="download",
+                            ),
+                        ) as cdp_ws:
+                            if cdp_ws:
+                                dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                            dl_res = await asyncio.to_thread(
+                                self._download_fn,
+                                task["video_url"],
+                                task["tiktok_video_id"],
+                                self.data_dirs["downloads"],
+                                **dl_kwargs,
+                            )
                 else:
                     dl_res = await asyncio.to_thread(
                         self._download_fn,
@@ -564,7 +665,10 @@ class AutomationScheduler:
                     )
                 source_path = Path(dl_res["file_path"])
                 downloaded_path = source_path
-                self.db.update_task(task_id, downloaded_path=str(source_path))
+                self.db.update_task(task_id, expected_statuses=RUNNING_TASK_STATUSES, downloaded_path=str(source_path))
+
+            if cancel_ev.is_set():
+                return
 
             # 2. Optional 6-stage FFmpeg deduplication (Default OFF unless enabled globally or per profile)
             dedup_enabled = bool(settings.get("dedup_enabled", False))
@@ -603,6 +707,7 @@ class AutomationScheduler:
                 applied_stages_str = " / ".join(dedup_res.get("applied_stages") or [])
                 self.db.update_task(
                     task_id,
+                    expected_statuses=RUNNING_TASK_STATUSES,
                     processed_path=str(upload_path),
                     dedup_used=True,
                     dedup_applied_stages=applied_stages_str,
@@ -614,6 +719,9 @@ class AutomationScheduler:
                     task_id=task_id,
                     module="dedup",
                 )
+
+            if cancel_ev.is_set():
+                return
 
             # 3. Prepare YouTube title & description (enrich with video author & description from DB)
             pub_opts = deep_merge(
@@ -639,10 +747,14 @@ class AutomationScheduler:
                 llm_config=settings.get("llm"),
                 proxy_url=settings.get("proxy_url", ""),
             )
-            self.db.update_task(task_id, final_title=final_title, final_description=final_desc)
+            self.db.update_task(
+                task_id, expected_statuses=RUNNING_TASK_STATUSES, final_title=final_title, final_description=final_desc
+            )
 
             # 4. Upload to YouTube Shorts via BitBrowser CDP
             _update_progress("uploading", 2.0, "开始上传 YouTube Shorts...")
+            if cancel_ev.is_set():
+                return
             self.log_bus.info(
                 f"开始上传 YouTube Shorts: {final_title[:45]}",
                 browser_id=bid,
@@ -660,19 +772,26 @@ class AutomationScheduler:
                 publish_options=pub_opts,
                 screenshot_dir=self.data_dirs["error_screenshots"],
                 progress_cb=lambda pct, msg: _update_progress("uploading", pct, msg),
+                cancel_event=cancel_ev,
+                begin_submission_cb=_begin_submission,
             )
             yt_url = str(up_res.get("youtube_url") or "")
 
             # 5. Atomically mark published & insert strict published_guard record
-            done_task = self.db.mark_task_published(
-                task_id,
-                youtube_url=yt_url,
-                final_title=final_title,
-                final_description=final_desc,
-                dedup_used=dedup_enabled,
-                dedup_applied_stages=applied_stages_str,
-            )
-            self.log_bus.broadcast_event("task_progress", done_task)
+            with self._task_state_lock:
+                if cancel_ev.is_set():
+                    return
+                done_task = self.db.mark_task_published(
+                    task_id,
+                    youtube_url=yt_url,
+                    final_title=final_title,
+                    final_description=final_desc,
+                    dedup_used=dedup_enabled,
+                    dedup_applied_stages=applied_stages_str,
+                )
+                if not done_task:
+                    return
+                self.log_bus.broadcast_event("task_progress", done_task)
             self.log_bus.success(
                 f"发布成功！标题: {final_title[:40]} | 链接: {yt_url or '(Studio已发布)'}",
                 browser_id=bid,
@@ -692,19 +811,27 @@ class AutomationScheduler:
         except Exception as exc:
             shot = getattr(exc, "screenshot_path", "")
             err_msg = str(exc)
-            retry_count = int(task.get("retry_count") or 0) + 1
             raw_max = task.get("max_retries")
-            max_retries = int(settings.get("max_retries", 3)) if raw_max is None else int(raw_max)
-            can_retry = retry_count <= max_retries and not cancel_ev.is_set()
+            max_retries = max(0, int(settings.get("max_retries", 3) if raw_max is None else raw_max))
+            retry_count = max(0, min(int(task.get("retry_count") or 0), max_retries))
+            submission_uncertain = isinstance(exc, YouTubePublishConfirmationUnknown)
+            can_retry = retry_count < max_retries and not submission_uncertain
+            if can_retry:
+                retry_count += 1
 
-            updated = self.db.mark_task_failed(
-                task_id,
-                error_message=err_msg,
-                error_screenshot_path=shot,
-                retry_count=retry_count,
-                requeue=can_retry,
-            )
-            if updated:
+            with self._task_state_lock:
+                if cancel_ev.is_set():
+                    return
+                updated = self.db.mark_task_failed(
+                    task_id,
+                    error_message=err_msg,
+                    error_screenshot_path=shot,
+                    retry_count=retry_count,
+                    requeue=can_retry,
+                    submission_uncertain=submission_uncertain,
+                )
+                if not updated:
+                    return
                 self.log_bus.broadcast_event("task_progress", updated)
 
             shot_hint = f" | 错误截图: {shot}" if shot else ""
@@ -724,3 +851,7 @@ class AutomationScheduler:
                     task_id=task_id,
                     module="worker",
                 )
+        finally:
+            with self._task_state_lock:
+                self._cancel_events.pop(task_id, None)
+                self._submitting_tasks.discard(task_id)

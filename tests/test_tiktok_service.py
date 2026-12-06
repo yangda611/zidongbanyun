@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -148,6 +150,253 @@ def test_fetch_creator_videos_playwright_cdp_fallback(monkeypatch):
     assert [v["video_id"] for v in out] == ["pw_1"]
 
 
+@pytest.fixture
+def install_cdp_page(monkeypatch):
+    from playwright import async_api
+
+    def install(page, *, request=None):
+        async def new_page():
+            return page
+
+        async def connect(*args, **kwargs):
+            return SimpleNamespace(
+                contexts=[SimpleNamespace(new_page=new_page, request=request)],
+                close=page.close,
+            )
+
+        @asynccontextmanager
+        async def playwright():
+            yield SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect))
+
+        monkeypatch.setattr(async_api, "async_playwright", playwright)
+
+    return install
+
+
+@pytest.mark.parametrize("cold_start", [False, True], ids=["warm", "cold"])
+def test_creator_cdp_waits_for_profile_then_scrolls_to_end(monkeypatch, install_cdp_page, cold_start):
+    from backend.services import tiktok_service
+
+    class ProfilePage:
+        def __init__(self):
+            self.url = "about:blank"
+            self.mouse = SimpleNamespace(wheel=self.wheel)
+            self.scrolls = 0
+            self.content_reads = 0
+            self.elapsed = 0.0
+
+        def on(self, event, callback):
+            assert event == "response"
+            self.on_response = callback
+
+        async def goto(self, url, *, wait_until, timeout):
+            assert wait_until == "domcontentloaded"
+            self.url = url
+            if not cold_start:
+                await self.send_page()
+
+        async def content(self):
+            self.content_reads += 1
+            if self.content_reads == 1:
+                raise RuntimeError("Unable to retrieve content because the page is navigating")
+            if self.content_reads == 2:
+                raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+            if self.elapsed >= 8.0:
+                await self.send_page()
+            return "<html></html>"
+
+        async def wheel(self, *args):
+            assert not cold_start or self.elapsed >= 8.0
+            self.scrolls += 1
+            await self.send_page()
+
+        async def send_page(self):
+            async def json_response():
+                start = self.scrolls * 25
+                return {
+                    "itemList": [{"id": str(i)} for i in range(start, start + 25)],
+                    "hasMore": self.scrolls < 8,
+                }
+
+            await self.on_response(
+                SimpleNamespace(url="https://www.tiktok.com/api/post/item_list/", json=json_response)
+            )
+
+        async def close(self):
+            pass
+
+    page = ProfilePage()
+
+    async def tick(seconds):
+        page.elapsed += seconds
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("A hydrated CDP page should provide the list without yt-dlp")
+
+    install_cdp_page(page)
+    monkeypatch.setattr(tiktok_service.asyncio, "sleep", tick)
+    monkeypatch.setattr(tiktok_service, "_extract_via_ytdlp", unexpected_fallback)
+    candidates = tiktok_service.fetch_creator_video_candidates(
+        username="creator", count=250, cdp_ws_endpoint="ws://localhost:9222",
+    )
+    assert len(candidates) == 225
+    assert len({candidate["video_id"] for candidate in candidates}) == 225
+    assert page.scrolls == 8
+    assert (page.content_reads > 2) is cold_start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hydration_id", ["__UNIVERSAL_DATA_FOR_REHYDRATION__", "SIGI_STATE"])
+async def test_resolve_sec_uid_cdp_parses_hydration_after_navigation(
+    monkeypatch, install_cdp_page, hydration_id,
+):
+    from backend.services import tiktok_service
+
+    user = {"secUid": "SEC_CREATOR", "uniqueId": "creator", "nickname": "Creator"}
+    stats = {"videoCount": 17}
+    if hydration_id == "SIGI_STATE":
+        blob = {"UserModule": {"users": {"creator": user}, "stats": {"creator": stats}}}
+    else:
+        blob = {"__DEFAULT_SCOPE__": {"webapp.user-detail": {"userInfo": {"user": user, "stats": stats}}}}
+
+    class ProfilePage:
+        content_reads = 0
+
+        def on(self, event, callback):
+            assert event == "response"
+
+        def remove_listener(self, event, callback):
+            assert event == "response"
+
+        async def goto(self, url, **kwargs):
+            self.url = url
+
+        async def content(self):
+            self.content_reads += 1
+            if self.content_reads == 1:
+                raise RuntimeError("Execution context was destroyed")
+            return f'<script id="{hydration_id}">{json.dumps(blob)}</script>'
+
+        async def close(self):
+            pass
+
+    async def tick(_):
+        pass
+
+    page = ProfilePage()
+    install_cdp_page(page)
+    monkeypatch.setattr(tiktok_service.asyncio, "sleep", tick)
+
+    [result] = await tiktok_service.batch_fetch_sec_uids(["creator"], cdp_ws_endpoint="ws://localhost:9222")
+
+    assert page.content_reads == 2
+    assert result["status"] == "success"
+    assert result["sec_uid"] == "SEC_CREATOR"
+    assert result["video_count"] == 17
+
+
+def test_download_cdp_waits_for_stream_response_after_navigation(monkeypatch, install_cdp_page, tmp_path):
+    from backend.services import tiktok_service
+
+    stream_url = "https://cdn.tiktok.com/ready.mp4"
+    video_bytes = b"v" * (16 * 1024)
+    elapsed = 0.0
+
+    class ProfilePage:
+        def on(self, event, callback):
+            assert event == "response"
+            self.on_response = callback
+
+        async def goto(self, url, **kwargs):
+            self.url = url
+
+        async def content(self):
+            if elapsed < 0.5:
+                raise RuntimeError("Unable to retrieve content because the page is navigating")
+            if elapsed >= 8.0:
+                async def json_response():
+                    return {"itemList": [{"id": "123", "video": {"playAddr": stream_url}}]}
+
+                await self.on_response(
+                    SimpleNamespace(url="https://www.tiktok.com/api/post/item_list/", json=json_response)
+                )
+            return "<html></html>"
+
+        async def close(self):
+            pass
+
+    async def tick(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    async def get(url, **kwargs):
+        assert url == stream_url
+
+        async def body():
+            return video_bytes
+
+        return SimpleNamespace(status=200, headers={"content-type": "video/mp4"}, body=body)
+
+    install_cdp_page(ProfilePage(), request=SimpleNamespace(get=get))
+    monkeypatch.setattr(tiktok_service.asyncio, "sleep", tick)
+    monkeypatch.setattr(tiktok_service, "_STREAM_URL_CACHE", {})
+
+    path = tmp_path / "captured.mp4"
+    source = tiktok_service._download_via_playwright_cdp(
+        "https://www.tiktok.com/@creator/video/123", "123", path, "ws://localhost:9222",
+    )
+
+    assert source == "cdp_play_addr"
+    assert path.read_bytes() == video_bytes
+
+
+@pytest.mark.parametrize("operation", ["list", "download"])
+@pytest.mark.parametrize(
+    ("page_path", "html", "message"),
+    [
+        ("/login", None, "跳转到登录页"),
+        ("/@creator", "<title>Access Denied</title>", "页面访问受限"),
+    ],
+)
+def test_cdp_blocked_page_returns_chinese_error_without_fallback(
+    monkeypatch, install_cdp_page, tmp_path, operation, page_path, html, message,
+):
+    from backend.services import tiktok_service
+
+    class BlockedPage:
+        def on(self, event, callback):
+            assert event == "response"
+
+        async def goto(self, url, **kwargs):
+            self.url = f"https://www.tiktok.com{page_path}"
+
+        async def content(self):
+            if html is None:
+                pytest.fail("The login URL should stop the readiness wait immediately")
+            return html
+
+        async def close(self):
+            pass
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("An explicit login or block page should be reported immediately")
+
+    install_cdp_page(BlockedPage())
+    monkeypatch.setattr(tiktok_service, "_extract_via_ytdlp", unexpected_fallback)
+    monkeypatch.setattr(tiktok_service.yt_dlp, "YoutubeDL", unexpected_fallback)
+    monkeypatch.setattr(tiktok_service, "_STREAM_URL_CACHE", {})
+    if operation == "list":
+        with pytest.raises(tiktok_service.TikTokServiceError, match=message):
+            tiktok_service.fetch_creator_video_candidates(
+                username="creator", cdp_ws_endpoint="ws://localhost:9222",
+            )
+    else:
+        with pytest.raises(MediaError, match=message):
+            tiktok_service.download_watermark_free_video(
+                "https://www.tiktok.com/@creator/video/123", "123", tmp_path, cdp_ws_endpoint="ws://localhost:9222",
+            )
+
+
 def test_tiktok_signer_browser_query_and_signature_order():
     import random
     from backend.services.tiktok_signer import (
@@ -210,3 +459,58 @@ def test_fetch_sec_uid_single_uses_dtk_signed_api_first(monkeypatch):
     assert res["sec_uid"] == "MS4wLjABAAAA_DTK_SIGNED_123"
     assert res["video_count"] == 637
     assert called["username"] == "ridhztempesto"
+
+
+def test_download_watermark_free_reuses_valid_local_cache(monkeypatch, tmp_path):
+    from backend.services import tiktok_service
+
+    cached = tmp_path / "tt_7715505661567667464.mp4"
+    cached.write_bytes(b"0" * (32 * 1024))
+    monkeypatch.setattr(
+        tiktok_service,
+        "verify_video_integrity",
+        lambda path, **_kw: {"duration": 25.0, "width": 1080, "height": 1920},
+    )
+    monkeypatch.setattr(
+        tiktok_service,
+        "_download_via_playwright_cdp",
+        lambda *_a, **_kw: pytest.fail("Should reuse valid local cache without hitting CDP"),
+    )
+
+    res = tiktok_service.download_watermark_free_video(
+        "https://www.tiktok.com/@4ltc1/video/7715505661567667464",
+        "7715505661567667464",
+        tmp_path,
+        cdp_ws_endpoint="ws://localhost:9222",
+    )
+    assert res["format_id"] == "local_cache"
+    assert res["file_path"] == str(cached)
+
+
+def test_failed_backlog_video_not_auto_redispatched(tmp_path):
+    from backend.db.database import Database
+
+    db = Database(tmp_path / "test.db")
+    db.upsert_profile({"browser_id": "acc_1", "name": "Test1"})
+    db.upsert_videos(
+        [
+            {"video_id": "v1", "title": "First", "create_time": 200},
+            {"video_id": "v2", "title": "Second", "create_time": 100},
+        ],
+        default_target_browser_id="acc_1",
+        default_selection_status="queued",
+    )
+    v_first = db.get_next_queued_backlog_video("acc_1")
+    assert v_first["tiktok_video_id"] == "v1"
+    task = db.create_publish_task(
+        target_browser_id="acc_1",
+        tiktok_video_id="v1",
+        source_mode="backlog",
+        title="First",
+        max_retries=0,
+    )
+    db.mark_task_failed(task["id"], error_message="boom", retry_count=0, requeue=False)
+
+    # Next backlog pick must skip failed v1 and pick v2 instead of looping duplicate tasks
+    v_next = db.get_next_queued_backlog_video("acc_1")
+    assert v_next["tiktok_video_id"] == "v2"

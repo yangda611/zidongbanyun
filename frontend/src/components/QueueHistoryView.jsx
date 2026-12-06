@@ -1,14 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpCircle,
   ExternalLink,
   Image as ImageIcon,
+  Play,
   RefreshCw,
   RotateCcw,
   X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { formatRetryCount } from '../taskPresentation.js';
 import { Tooltip } from './Tooltip';
 
 const STATUS_META = {
@@ -26,6 +29,22 @@ const SOURCE_META = {
   backlog: { label: '历史存量', cls: 'chip-amber' },
   local: { label: '本地目录', cls: '' },
 };
+
+function formatTaskTime(...values) {
+  for (const iso of values) {
+    if (typeof iso !== 'string' || !iso.trim()) continue;
+    const time = iso.trim().replace(' ', 'T');
+    const hasNoZone = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(time);
+    const date = new Date(hasNoZone ? `${time}Z` : time);
+    if (Number.isNaN(date.getTime())) continue;
+
+    const pad = (part) => String(part).padStart(2, '0');
+    const day = [String(date.getFullYear()).padStart(4, '0'), pad(date.getMonth() + 1), pad(date.getDate())];
+    const clock = [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad);
+    return `${day.join('-')} ${clock.join(':')}`;
+  }
+  return '—';
+}
 
 function StageProgress({ status, progress }) {
   const pct = Math.max(0, Math.min(100, Number(progress || 0)));
@@ -72,12 +91,33 @@ function StageProgress({ status, progress }) {
   );
 }
 
-export default function QueueHistoryView({ isActive = true, liveTaskUpdates, notify }) {
+export default function QueueHistoryView({
+  isActive = true,
+  scheduler = { running: false },
+  onRefresh,
+  liveTaskUpdates,
+  notify,
+}) {
   const [tab, setTab] = useState('queue');
   const [queueItems, setQueueItems] = useState([]);
   const [historyItems, setHistoryItems] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [startingEngine, setStartingEngine] = useState(false);
   const [previewShot, setPreviewShot] = useState(null);
+
+  const handleStartEngine = async () => {
+    setStartingEngine(true);
+    try {
+      await api.startScheduler();
+      notify('全自动搬运引擎已启动，排队任务将立刻开始执行', 'success');
+      if (onRefresh) await onRefresh();
+      await loadData();
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setStartingEngine(false);
+    }
+  };
 
   const loadData = async () => {
     setLoading(true);
@@ -143,6 +183,7 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
 
   const rows = tab === 'queue' ? queueItems : historyItems;
   const publishedCount = historyItems.filter((h) => h.status === 'published').length;
+  const pendingCount = queueItems.filter((t) => t.status === 'pending').length;
 
   return (
     <div className="space-y-5">
@@ -154,6 +195,26 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
           </p>
         </div>
       </div>
+
+      {!scheduler?.running && pendingCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-[10px] border border-[var(--amber)]/35 bg-[var(--amber-bg)] text-[13px]">
+          <div className="flex items-center gap-2 text-[var(--text)]">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-[var(--amber)]" />
+            <span>
+              搬运引擎当前<strong>未启动</strong>，队列中 {pendingCount} 条排队任务暂不会执行
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleStartEngine}
+            disabled={startingEngine}
+            className="btn-primary btn-compact"
+          >
+            <Play className="w-3.5 h-3.5" />
+            {startingEngine ? '启动中…' : '立即启动引擎'}
+          </button>
+        </div>
+      )}
 
       <section className="panel overflow-hidden">
         <div className="panel-head">
@@ -210,6 +271,7 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                 {rows.map((t) => {
                   const st = STATUS_META[t.status] || { label: t.status, cls: '' };
                   const src = SOURCE_META[t.source_mode] || { label: t.source_mode, cls: '' };
+                  const screenshotUrl = api.screenshotUrl(t.error_screenshot_path || t.error_screenshot);
                   return (
                     <tr key={t.id}>
                       <td className="max-w-[280px]">
@@ -217,7 +279,7 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                         <div className="t2y-mono text-[11px] text-[var(--muted)]">
                           #{t.id}
                           {t.priority >= 100 ? ' · 优先' : ''}
-                          {t.retry_count > 0 ? ` · 重试 ${t.retry_count}/${t.max_retries}` : ''}
+                          {formatRetryCount(t)}
                         </div>
                         {t.error_message && (
                           <div className="text-[11px] text-[var(--red)] mt-0.5 break-all">
@@ -251,7 +313,7 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                           </div>
                         ) : (
                           <span className="t2y-mono text-[11.5px] text-[var(--muted)]">
-                            {(t.updated_at || t.created_at || '').replace('T', ' ').slice(0, 19) || '—'}
+                            {formatTaskTime(t.completed_at, t.updated_at, t.created_at)}
                           </span>
                         )}
                       </td>
@@ -267,7 +329,7 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                               插队
                             </button>
                           )}
-                          {t.status === 'failed' && (
+                          {['failed', 'cancelled'].includes(t.status) && (
                             <button
                               type="button"
                               onClick={() => handleRetry(t.id)}
@@ -277,12 +339,12 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                               重试
                             </button>
                           )}
-                          {t.error_screenshot && (
+                          {screenshotUrl && (
                             <button
                               type="button"
                               onClick={() =>
                                 setPreviewShot({
-                                  url: api.screenshotUrl(t.error_screenshot),
+                                  url: screenshotUrl,
                                   title: `任务 #${t.id} 失败截图`,
                                   error: t.error_message,
                                 })
@@ -348,11 +410,22 @@ export default function QueueHistoryView({ isActive = true, liveTaskUpdates, not
                   {previewShot.error}
                 </div>
               )}
-              <img
-                src={previewShot.url}
-                alt="失败现场截图"
-                className="w-full rounded-[8px] border border-[var(--line)]"
-              />
+              {previewShot.failed ? (
+                <p role="status" className="py-8 text-center text-[13px] text-[var(--muted)]">
+                  截图无法加载，文件可能已被清理。
+                </p>
+              ) : (
+                <img
+                  src={previewShot.url}
+                  alt="失败现场截图"
+                  className="w-full rounded-[8px] border border-[var(--line)]"
+                  onError={() =>
+                    setPreviewShot((current) =>
+                      current === previewShot ? { ...current, failed: true } : current
+                    )
+                  }
+                />
+              )}
             </div>
           </div>
         </div>

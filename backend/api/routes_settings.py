@@ -12,7 +12,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
 from backend.adapters.bitbrowser import BitBrowserAdapter
@@ -28,6 +28,8 @@ from backend.services.dedup_engine import (
 from backend.services.ffmpeg_installer import FFmpegInstallError, install_portable_ffmpeg
 from backend.services.llm_rewriter import LLMRewriteError, rewrite_title_description
 from backend.services.tiktok_service import test_proxy_connectivity
+from backend.services.updater import UpdaterError, check_for_update, download_and_apply_update
+from backend.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -328,3 +330,80 @@ def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
         return {"ok": True, "url": url}
     except Exception as exc:
         return {"ok": False, "url": url, "message": str(exc)}
+
+
+class ApplyUpdateRequest(BaseModel):
+    download_url: str = ""
+    asset_name: str = ""
+    sha256_url: str = ""
+    repo: str = ""
+
+
+@router.get("/update/check")
+async def check_app_update(
+    repo: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    settings = ctx.db.get_settings()
+    target_repo = (repo or settings.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
+    proxy_url = str(settings.get("proxy_url") or "").strip()
+    try:
+        info = await check_for_update(target_repo, proxy_url=proxy_url, current_version=APP_VERSION)
+        if info.get("has_update"):
+            ctx.log_bus.info(
+                f"检测到新版本 v{info['latest_version']}（当前 v{info['current_version']}）",
+                module="updater",
+            )
+        return info
+    except UpdaterError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/update/apply")
+async def apply_app_update(
+    payload: ApplyUpdateRequest,
+    request: Request,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    settings = ctx.db.get_settings()
+    proxy_url = str(settings.get("proxy_url") or "").strip()
+    download_url = payload.download_url.strip()
+    asset_name = payload.asset_name.strip()
+    sha256_url = payload.sha256_url.strip()
+
+    if not download_url:
+        target_repo = (payload.repo or settings.get("update_repo") or DEFAULT_UPDATE_REPO).strip()
+        try:
+            latest = await check_for_update(target_repo, proxy_url=proxy_url, current_version=APP_VERSION)
+        except UpdaterError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if not latest.get("has_update"):
+            raise HTTPException(status_code=400, detail=f"当前已是最新版本 v{APP_VERSION}")
+        download_url = latest.get("download_url") or ""
+        asset_name = latest.get("asset_name") or ""
+        sha256_url = latest.get("sha256_url") or ""
+
+    def _progress(stage: str, pct: float, msg: str) -> None:
+        ctx.log_bus.broadcast_event(
+            "update_progress",
+            {"stage": stage, "progress": pct, "message": msg},
+        )
+
+    shutdown_cb = getattr(request.app.state, "request_shutdown", None)
+    ctx.log_bus.info(f"开始下载并应用新版本更新 ({asset_name or download_url})...", module="updater")
+    try:
+        result = await download_and_apply_update(
+            download_url=download_url,
+            asset_name=asset_name,
+            sha256_url=sha256_url,
+            temp_dir=ctx.data_dirs["temp"],
+            proxy_url=proxy_url,
+            progress_cb=_progress,
+            shutdown_cb=shutdown_cb,
+        )
+        ctx.log_bus.success("更新包已准备就绪，应用即将重启完成升级", module="updater")
+        return result
+    except UpdaterError as exc:
+        ctx.log_bus.error(f"自动更新失败: {exc}", module="updater")
+        _progress("error", 0.0, str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

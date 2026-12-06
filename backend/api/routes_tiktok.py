@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from backend.api.state import AppContext, get_ctx
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
+from backend.db.database import DailyPublishLimitReached
 from backend.db.models import (
     EnqueueVideosRequest,
     FetchHistoryRequest,
@@ -19,13 +20,13 @@ from backend.db.models import (
     SecUidBindRequest,
     VideoBatchUpdateRequest,
 )
-from backend.services.dedup_engine import normalize_dedup_options, run_dedup
+from backend.services.dedup_engine import normalize_dedup_options
 from backend.services.tiktok_service import (
     TikTokServiceError,
     batch_fetch_sec_uids,
     download_watermark_free_video,
-    fetch_creator_videos,
-    harvest_tiktok_guest_session,
+    fetch_creator_video_candidates,
+    filter_shorts_videos,
     open_bitbrowser_cdp_session,
 )
 from backend.services.youtube_uploader import prepare_publish_metadata
@@ -51,7 +52,9 @@ async def resolve_sec_uids(
         module="secuid",
     )
     async with open_bitbrowser_cdp_session(
-        ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+        ctx.get_browser_adapter(),
+        candidate_profile_ids=candidate_ids,
+        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"),
     ) as cdp_ws:
         if cdp_ws:
             ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
@@ -132,6 +135,8 @@ async def fetch_history_videos(
 
     total_inserted = 0
     total_updated = 0
+    total_fetched_raw = 0
+    total_filtered_out = 0
     errors: list[str] = []
 
     cookie = settings.get("tiktok_cookie", "") or ""
@@ -140,20 +145,25 @@ async def fetch_history_videos(
     ] or [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
 
     async with open_bitbrowser_cdp_session(
-        ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+        ctx.get_browser_adapter(),
+        candidate_profile_ids=candidate_ids,
+        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="backlog"),
     ) as cdp_ws:
         for creator in targets:
             try:
-                videos = await asyncio.to_thread(
-                    fetch_creator_videos,
+                candidates = await asyncio.to_thread(
+                    fetch_creator_video_candidates,
                     username=creator.get("username", ""),
                     sec_uid=creator.get("sec_uid", ""),
                     count=payload.count,
                     proxy_url=settings.get("proxy_url", ""),
                     cookie=cookie,
+                    cdp_ws_endpoint=cdp_ws,
+                )
+                videos = filter_shorts_videos(
+                    candidates,
                     max_duration=float(settings.get("shorts_max_duration", 180)),
                     vertical_only=bool(settings.get("shorts_vertical_only", False)),
-                    cdp_ws_endpoint=cdp_ws,
                 )
                 stats = ctx.db.upsert_videos(
                     videos,
@@ -164,6 +174,8 @@ async def fetch_history_videos(
                 )
                 total_inserted += stats["inserted"]
                 total_updated += stats["updated"]
+                total_fetched_raw += len(candidates)
+                total_filtered_out += len(candidates) - len(videos)
                 ctx.log_bus.success(
                     f"拉取历史视频完成 @{creator.get('username') or creator.get('sec_uid', '')[:12]}：新增 {stats['inserted']} 条，更新 {stats['updated']} 条",
                     browser_id=creator.get("browser_id", ""),
@@ -179,12 +191,14 @@ async def fetch_history_videos(
                     module="backlog",
                 )
 
-    if errors and total_inserted == 0 and total_updated == 0:
+    if len(errors) == len(targets):
         raise HTTPException(status_code=502, detail=" ; ".join(errors))
 
     return {
         "inserted": total_inserted,
         "updated": total_updated,
+        "fetched_raw": total_fetched_raw,
+        "filtered_out": total_filtered_out,
         "errors": errors,
     }
 
@@ -246,6 +260,7 @@ def enqueue_selected_videos_now(
     settings = ctx.db.get_settings()
     created = 0
     skipped = 0
+    limited_profiles: dict[str, str] = {}
     with ctx.db.session() as conn:
         rows = [
             dict(r)
@@ -256,31 +271,44 @@ def enqueue_selected_videos_now(
         ] if payload.video_ids else []
 
     for row in rows:
-        if not row.get("target_browser_id"):
+        browser_id = row.get("target_browser_id")
+        if not browser_id:
             skipped += 1
             continue
-        ctx.db.batch_update_videos([row["id"]], selection_status="queued")
-        if payload.immediate:
+        if not payload.immediate:
+            ctx.db.batch_update_videos([row["id"]], selection_status="queued")
+            created += 1
+            continue
+        try:
             t = ctx.db.create_publish_task(
                 video_id=row["id"],
-                target_browser_id=row["target_browser_id"],
+                target_browser_id=browser_id,
                 tiktok_video_id=row["tiktok_video_id"],
                 source_mode="backlog",
                 title=row["title"],
                 video_url=row["video_url"],
                 priority=80,
                 max_retries=int(settings.get("max_retries", 3)),
+                immediate=True,
             )
-            if t:
-                created += 1
-                ctx.log_bus.broadcast_event("task_progress", t)
-            else:
-                skipped += 1
-        else:
+        except DailyPublishLimitReached as exc:
+            limited_profiles[browser_id] = str(exc)
+            skipped += 1
+            continue
+        if t:
             created += 1
+            ctx.log_bus.broadcast_event("task_progress", t)
+        else:
+            skipped += 1
 
+    response: dict[str, Any] = {"created": created, "skipped": skipped}
+    if limited_profiles:
+        warning = "。".join(limited_profiles.values())
+        if not created:
+            raise HTTPException(status_code=400, detail=warning)
+        response["warning"] = warning
     ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
-    return {"created": created, "skipped": skipped}
+    return response
 
 
 @router.post("/videos/{video_id}/dry-run")
@@ -324,7 +352,9 @@ async def dry_run_video_preview(
         }
         if ctx.scheduler._download_fn is download_watermark_free_video:
             async with open_bitbrowser_cdp_session(
-                ctx.get_browser_adapter(), candidate_profile_ids=candidate_ids
+                ctx.get_browser_adapter(),
+                candidate_profile_ids=candidate_ids,
+                on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="dry_run"),
             ) as cdp_ws:
                 if cdp_ws:
                     dl_kwargs["cdp_ws_endpoint"] = cdp_ws

@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from backend.adapters.browser_base import BrowserAdapter, BrowserAdapterError
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
 from backend.services.llm_rewriter import rewrite_title_description
+
+
+logger = logging.getLogger(__name__)
 
 
 class YouTubeUploadError(Exception):
@@ -20,6 +26,17 @@ class YouTubeUploadError(Exception):
     def __init__(self, message: str, screenshot_path: str = ""):
         super().__init__(message)
         self.screenshot_path = screenshot_path
+
+
+class YouTubeUploadCancelled(YouTubeUploadError):
+    """The upload stopped before submitting to YouTube."""
+
+
+class YouTubePublishConfirmationUnknown(YouTubeUploadError):
+    """YouTube may have accepted the submission, but the result could not be verified."""
+
+    def __init__(self, message: str):
+        super().__init__(f"{message}。请先在 YouTube Studio 核实视频状态，再决定是否手动重试")
 
 
 @dataclass
@@ -146,49 +163,56 @@ ABNORMAL_PATTERNS = [
     ]),
 ]
 
-NOT_LOGGED_IN_URLS = (
-    "accounts.google.com/v3/signin",
-    "accounts.google.com/servicelogin",
-    "accounts.google.com/signin",
-    "accounts.google.com/interactive",
+VERIFY_CHALLENGE_PATHS = (
+    "/v3/signin/challenge",
+    "/signin/v2/challenge",
+    "/speedbump",
+    "/disabled",
 )
 
-VERIFY_CHALLENGE_URLS = (
-    "accounts.google.com/v3/signin/challenge",
-    "accounts.google.com/signin/v2/challenge",
-    "accounts.google.com/speedbump",
-    "accounts.google.com/disabled",
-)
+
+def _landing_site(url: str) -> tuple[str, str]:
+    try:
+        parts = urlsplit(url or "")
+        return parts.hostname or "", parts.path
+    except ValueError:
+        return "", ""
+
+
+def _landing_description(url: str) -> str:
+    host, path = _landing_site(url)
+    return f"{host}{path or '/'}"[:160] if host else "未检测到落地域名"
 
 
 def classify_studio_page(url: str, body_text: str, has_upload_entry: bool) -> AccountCheckResult:
     """Classify YouTube Studio page state into normal / not_logged_in / abnormal."""
-    url_low = (url or "").lower()
+    host, path = _landing_site(url)
     text_low = (body_text or "").lower()
 
-    if any(p in url_low for p in VERIFY_CHALLENGE_URLS):
-        return AccountCheckResult(
-            status="abnormal",
-            detail=f"触发 Google 安全验证或账号受限跳转 ({url[:120]})",
-        )
-
-    if any(p in url_low for p in NOT_LOGGED_IN_URLS) or "accounts.google.com" in url_low:
+    if host == "accounts.google.com":
+        if path.lower().startswith(VERIFY_CHALLENGE_PATHS) or any(
+            kw in text_low for kw in ABNORMAL_PATTERNS[1][1]
+        ):
+            return AccountCheckResult(
+                status="abnormal",
+                detail=f"触发 Google 安全验证或账号受限跳转 ({_landing_description(url)})",
+            )
         return AccountCheckResult(
             status="not_logged_in",
-            detail="未登录 Google/YouTube 账号（已重定向至登录页），请在比特浏览器中手动登录。",
+            detail=f"未登录 Google/YouTube 账号，请在比特浏览器中手动登录。({_landing_description(url)})",
         )
 
     for reason, keywords in ABNORMAL_PATTERNS:
         if any(kw in text_low for kw in keywords):
             return AccountCheckResult(status="abnormal", detail=reason)
 
-    if "studio.youtube.com" in url_low and has_upload_entry:
+    if host == "studio.youtube.com" and has_upload_entry:
         return AccountCheckResult(status="normal", detail="YouTube Studio 正常，可上传")
 
-    if "studio.youtube.com" in url_low and ("sign in" in text_low or "登录" in text_low) and not has_upload_entry:
+    if host == "studio.youtube.com" and ("sign in" in text_low or "登录" in text_low):
         return AccountCheckResult(status="not_logged_in", detail="YouTube Studio 提示需要登录")
 
-    if "studio.youtube.com" in url_low:
+    if host == "studio.youtube.com":
         return AccountCheckResult(
             status="abnormal",
             detail="已打开 YouTube Studio 但未检测到上传入口或频道仪表盘（可能页面加载异常或频道受限）",
@@ -196,7 +220,7 @@ def classify_studio_page(url: str, body_text: str, has_upload_entry: bool) -> Ac
 
     return AccountCheckResult(
         status="abnormal",
-        detail=f"访问 YouTube Studio 落入异常页面: {url[:120]}",
+        detail=f"访问 YouTube Studio 落入异常页面: {_landing_description(url)}",
     )
 
 
@@ -257,92 +281,165 @@ async def _has_visible_upload_entry(page: Any) -> bool:
     return False
 
 
-async def _inspect_studio_page(page: Any, *, ready_timeout_seconds: float = 25.0) -> AccountCheckResult:
+async def _studio_body_text(page: Any) -> str:
+    try:
+        return await page.inner_text("body", timeout=3000)
+    except Exception:
+        # A redirect can temporarily destroy the execution context.
+        return ""
+
+
+def _is_passive_google_redirect(url: str, path: str) -> bool:
+    query = parse_qs(urlsplit(url).query)
+    path = path.lower()
+    return (
+        any(value.lower() == "true" for value in query.get("passive", []))
+        or "/checkcookie" in path
+        or (path.startswith("/servicelogin") and any(
+            _landing_site(destination)[0] == "studio.youtube.com" for destination in query.get("continue", [])
+        ))
+    )
+
+
+async def _inspect_google_interaction(page: Any, url: str, path: str) -> AccountCheckResult | None:
+    try:
+        challenge = path.lower().startswith(VERIFY_CHALLENGE_PATHS) or await page.locator(
+            "input[name='captcha']:visible, input[name='ca']:visible, iframe[src*='recaptcha']:visible"
+        ).first.is_visible()
+        if challenge:
+            return AccountCheckResult(
+                status="abnormal",
+                detail=f"触发 Google 安全验证或账号受限跳转 ({_landing_description(url)})",
+            )
+        if await page.locator("input[type='email']:visible, input[type='password']:visible").first.is_visible():
+            return classify_studio_page(url, "", False)
+    except Exception:
+        pass
+    return None
+
+
+def _check_upload_cancelled(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise YouTubeUploadCancelled("发布任务已取消")
+
+
+async def _inspect_studio_page(
+    page: Any, *, ready_timeout_seconds: float = 25.0, cancel_event: Event | None = None
+) -> AccountCheckResult:
+    _check_upload_cancelled(cancel_event)
     try:
         try:
             await page.bring_to_front()
         except Exception:
             pass
+        _check_upload_cancelled(cancel_event)
         await page.goto("https://studio.youtube.com", wait_until="domcontentloaded", timeout=45000)
+    except YouTubeUploadCancelled:
+        raise
     except Exception as exc:
         msg = str(exc)
-        if "ERR_PROXY" in msg or "ERR_TUNNEL" in msg or "ERR_CONNECTION" in msg or "Timeout" in msg:
-            return AccountCheckResult(status="abnormal", detail=f"窗口代理不可达或网络超时: {msg[:160]}")
-        return AccountCheckResult(status="abnormal", detail=f"打开 YouTube Studio 失败: {msg[:160]}")
+        landing = _landing_description(page.url)
+        net_error = re.search(r"\bERR_[A-Z_]+\b", msg)
+        reason = net_error.group() if net_error else type(exc).__name__
+        if reason == "ERR_ABORTED" or "interrupted by another navigation" in msg.lower():
+            logger.info("YouTube Studio 初始导航被重定向打断 (%s)，继续检查落地页面 %s", reason, landing)
+        else:
+            logger.info("YouTube Studio 导航失败 (%s)，最终落地 %s", reason, landing)
+            if any(pattern in msg for pattern in ("ERR_PROXY", "ERR_TUNNEL", "ERR_CONNECTION", "Timeout")):
+                return AccountCheckResult(status="abnormal", detail=f"窗口代理不可达或网络超时 ({reason})，落地 {landing}")
+            return AccountCheckResult(status="abnormal", detail=f"打开 YouTube Studio 失败 ({reason})，落地 {landing}")
 
     # YouTube Studio is a heavy SPA that redirects to /channel/UC... and hydrates asynchronously
     # after domcontentloaded (often 4-15s over proxy). Poll until ready or an explicit login/error
     # state appears instead of doing a single fixed sleep + non-waiting is_visible() check.
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(3.0, float(ready_timeout_seconds))
+    google_deadline: float | None = None
+    interactive_key: tuple[str, str] | None = None
+    interactive_since = 0.0
+    result: AccountCheckResult | None = None
     url = page.url
     body_text = ""
     has_upload = False
 
-    while True:
+    while loop.time() < deadline:
+        _check_upload_cancelled(cancel_event)
         url = page.url
-        url_low = (url or "").lower()
-
-        if (
-            any(p in url_low for p in VERIFY_CHALLENGE_URLS)
-            or any(p in url_low for p in NOT_LOGGED_IN_URLS)
-            or "accounts.google.com" in url_low
-        ):
+        host, path = _landing_site(url)
+        body_text, has_upload = "", False
+        now = loop.time()
+        if host == "accounts.google.com":
+            if google_deadline is None:
+                google_deadline = now + 10.0
+                deadline = max(deadline, google_deadline + 3.0)
+            interaction = await _inspect_google_interaction(page, url, path)
+            if page.url != url:
+                continue
+            passive = _is_passive_google_redirect(url, path)
+            key = (path, interaction.status) if interaction else None
+            if key != interactive_key:
+                interactive_key = key
+                interactive_since = now
+            if interaction and now - interactive_since >= 2.0 and (not passive or now >= google_deadline):
+                result = interaction
+                break
+            # A Studio continue= URL can appear even on a real login form, so DOM evidence
+            # takes precedence. Give redirects without a form the full Google grace period.
+            if now >= google_deadline and not interaction:
+                break
             await asyncio.sleep(0.5)
-            try:
-                body_text = await page.inner_text("body", timeout=3000)
-            except Exception:
-                body_text = ""
-            url = page.url
-            break
+            continue
 
-        try:
-            body_text = await page.inner_text("body", timeout=3000)
-        except Exception:
-            # Navigation / SPA redirect can transiently destroy execution context
-            body_text = ""
-
-        has_upload = await _has_visible_upload_entry(page)
+        interactive_key = None
+        body_text = await _studio_body_text(page)
+        if page.url != url:
+            continue
+        has_upload = host == "studio.youtube.com" and await _has_visible_upload_entry(page)
         if has_upload:
             # Let channel sidebar & any warning banners finish hydrating briefly
             await asyncio.sleep(0.6)
-            url = page.url
-            try:
-                body_text = await page.inner_text("body", timeout=3000)
-            except Exception:
-                pass
+            if page.url != url:
+                continue
+            body_text = await _studio_body_text(page) or body_text
+            if page.url != url:
+                continue
             break
 
         text_low = (body_text or "").lower()
         if text_low.strip():
             if any(any(kw in text_low for kw in kws) for _, kws in ABNORMAL_PATTERNS):
                 await asyncio.sleep(0.5)
-                url = page.url
-                try:
-                    body_text = await page.inner_text("body", timeout=3000)
-                except Exception:
-                    pass
+                if page.url != url:
+                    continue
+                body_text = await _studio_body_text(page) or body_text
+                if page.url != url:
+                    continue
                 break
-            if "studio.youtube.com" in url_low and ("sign in" in text_low or "登录" in text_low):
+            if host == "studio.youtube.com" and ("sign in" in text_low or "登录" in text_low):
                 try:
                     ready_state = await page.evaluate("document.readyState")
                 except Exception:
                     ready_state = ""
-                if ready_state == "complete":
+                if ready_state == "complete" and page.url == url:
                     break
 
         if loop.time() >= deadline:
             break
         await asyncio.sleep(0.5)
 
-    result = classify_studio_page(url, body_text, has_upload)
-    if (
-        result.status == "abnormal"
-        and "studio.youtube.com" in (url or "").lower()
-        and not (body_text or "").strip()
-        and not has_upload
-    ):
-        result.detail = "已打开 YouTube Studio 但页面长时间空白未完成渲染（可能代理较慢或网络异常）"
+    if result is None:
+        if page.url != url:
+            url, body_text, has_upload = page.url, "", False
+        host, _ = _landing_site(url)
+        if host == "accounts.google.com":
+            result = AccountCheckResult(
+                status="abnormal",
+                detail=f"Google 登录跳转未在等待时间内返回 YouTube Studio ({_landing_description(url)})",
+            )
+        else:
+            result = classify_studio_page(url, body_text, has_upload)
+        if host == "studio.youtube.com" and not body_text.strip() and not has_upload:
+            result.detail = "已打开 YouTube Studio 但页面长时间空白未完成渲染（可能代理较慢或网络异常）"
 
     if result.status == "normal":
         # Try extracting channel name from Studio sidebar
@@ -357,6 +454,10 @@ async def _inspect_studio_page(page: Any, *, ready_timeout_seconds: float = 25.0
                         break
             except Exception:
                 continue
+    landing = _landing_description(url)
+    logger.info("YouTube Studio 状态 %s，最终落地 %s", result.status, landing)
+    if landing not in result.detail:
+        result.detail = f"{result.detail}（落地 {landing}）"
     return result
 
 
@@ -413,7 +514,8 @@ async def check_youtube_account_status(
     except Exception as exc:
         return AccountCheckResult(status="abnormal", detail=f"CDP 接管或检测异常: {exc}")
     finally:
-        if close_after and not was_already_open:
+        keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
+        if close_after and not was_already_open and not keep_headless_warm:
             await browser_adapter.close_profile(browser_id)
 
 
@@ -431,11 +533,15 @@ async def upload_youtube_short(
     publish_options: dict[str, Any] | None = None,
     screenshot_dir: Path,
     progress_cb: Callable[[float, str], None] | None = None,
+    cancel_event: Event | None = None,
+    begin_submission_cb: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Attach to BitBrowser profile over CDP and upload video to YouTube Studio as Shorts."""
     from playwright.async_api import async_playwright
 
+    _check_upload_cancelled(cancel_event)
     opts = deep_merge(DEFAULT_PUBLISH_OPTIONS, publish_options or {})
+    visibility = _publish_visibility(opts)
     if not Path(video_path).is_file():
         raise YouTubeUploadError(f"待上传视频文件不存在: {video_path}")
 
@@ -451,12 +557,14 @@ async def upload_youtube_short(
         except Exception:
             was_already_open = False
 
+    _check_upload_cancelled(cancel_event)
     try:
         session = await browser_adapter.open_profile(browser_id)
     except BrowserAdapterError as exc:
         raise YouTubeUploadError(f"比特浏览器窗口启动失败: {exc}") from exc
 
     try:
+        _check_upload_cancelled(cancel_event)
         async with async_playwright() as p:
             if progress_cb:
                 progress_cb(12.0, "正在通过 CDP 接管浏览器...")
@@ -468,7 +576,9 @@ async def upload_youtube_short(
 
                 if progress_cb:
                     progress_cb(18.0, "正在打开 YouTube Studio 并校验账号状态...")
-                status_res = await _inspect_studio_page(page)
+                _check_upload_cancelled(cancel_event)
+                status_res = await _inspect_studio_page(page, cancel_event=cancel_event)
+                _check_upload_cancelled(cancel_event)
                 if status_res.status != "normal":
                     shot = await _capture_error_screenshot(page, screenshot_dir, browser_id, tag="upload_auth")
                     raise YouTubeUploadError(
@@ -479,41 +589,56 @@ async def upload_youtube_short(
                 # Step 1: Open upload dialog & attach file
                 if progress_cb:
                     progress_cb(25.0, "正在打开上传弹窗并注入视频文件...")
-                await _trigger_upload_file(page, video_path)
+                _check_upload_cancelled(cancel_event)
+                await _trigger_upload_file(page, video_path, cancel_event=cancel_event)
 
                 # Step 2: Fill title & description
                 if progress_cb:
                     progress_cb(42.0, "正在填写标题与描述...")
+                _check_upload_cancelled(cancel_event)
                 await _fill_details(page, title=title, description=description, opts=opts)
 
                 # Step 3: Click Next through Video Elements & Checks to Visibility
                 if progress_cb:
                     progress_cb(60.0, "正在配置可见性与发布选项...")
                 for _ in range(3):
+                    _check_upload_cancelled(cancel_event)
                     next_btn = page.locator("#next-button").first
                     if await next_btn.is_visible(timeout=5000):
                         await next_btn.click()
                         await asyncio.sleep(1.2)
 
-                # Step 4: Set visibility (default Public) & schedule if requested
+                # Step 4: Set visibility & schedule if requested
+                _check_upload_cancelled(cancel_event)
                 await _configure_visibility(page, opts)
 
                 # Step 5: Wait for upload & processing checks to finish
                 if progress_cb:
                     progress_cb(75.0, "等待 YouTube 上传与校验完成...")
+                await _wait_for_upload_ready(page, progress_cb=progress_cb, cancel_event=cancel_event)
                 video_url = await _extract_studio_video_url(page)
-                await _wait_for_upload_ready(page, progress_cb=progress_cb)
 
                 # Step 6: Click Publish / Done
                 if progress_cb:
                     progress_cb(94.0, "正在点击发布按钮...")
+                _check_upload_cancelled(cancel_event)
                 done_btn = page.locator("#done-button").first
-                await done_btn.wait_for(state="visible", timeout=15000)
-                await done_btn.click()
-                await asyncio.sleep(3.5)
-
-                # Extract final link from confirmation dialog if available
-                final_url = await _extract_studio_video_url(page) or video_url
+                await done_btn.click(trial=True, timeout=10000)
+                _raise_upload_notice_error(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+                if not await _is_visibility_selected(_visibility_radio(page, visibility)):
+                    raise YouTubeUploadError(f"YouTube 可见性选项 {visibility} 已失去选中状态，已停止提交")
+                if not await _is_upload_button_ready(done_btn):
+                    raise YouTubeUploadError("YouTube 发布按钮当前不可用")
+                _check_upload_cancelled(cancel_event)
+                if begin_submission_cb is not None and not begin_submission_cb():
+                    raise YouTubeUploadCancelled("发布任务已取消")
+                try:
+                    await done_btn.click(timeout=10000)
+                    final_url = await _wait_for_publish_confirmation(page, video_url=video_url)
+                except YouTubeUploadError:
+                    raise
+                except Exception as exc:
+                    raise YouTubePublishConfirmationUnknown("提交后无法核实 YouTube 的发布结果") from exc
                 if progress_cb:
                     progress_cb(100.0, "YouTube Shorts 发布成功")
 
@@ -521,10 +646,14 @@ async def upload_youtube_short(
                     "youtube_url": final_url,
                     "channel_name": status_res.channel_name,
                     "title": title,
-                    "visibility": opts.get("visibility", "public"),
+                    "visibility": visibility,
                 }
 
-            except YouTubeUploadError:
+            except YouTubeUploadCancelled:
+                raise
+            except YouTubeUploadError as exc:
+                if page is not None and not exc.screenshot_path:
+                    exc.screenshot_path = await _capture_error_screenshot(page, screenshot_dir, browser_id, tag="upload_err")
                 raise
             except Exception as exc:
                 shot = ""
@@ -542,11 +671,57 @@ async def upload_youtube_short(
                 except Exception:
                     pass
     finally:
-        if auto_close and not was_already_open:
+        keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
+        if auto_close and not was_already_open and not keep_headless_warm:
             await browser_adapter.close_profile(browser_id)
 
 
-async def _trigger_upload_file(page: Any, video_path: Path) -> None:
+_CDP_FILE_UPLOAD_THRESHOLD_BYTES = 45 * 1024 * 1024
+
+
+async def _set_file_input_via_cdp(page: Any, video_path: Path) -> bool:
+    """Attach local file directly via CDP DOM.setFileInputFiles, bypassing Playwright's 50MB remote transfer cap."""
+    ctx = getattr(page, "context", None)
+    if ctx is None or not hasattr(ctx, "new_cdp_session"):
+        return False
+    abs_path = str(Path(video_path).resolve())
+    cdp = await ctx.new_cdp_session(page)
+    try:
+        eval_res = await cdp.send(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                    const findInput = (root) => {
+                        if (!root || !root.querySelector) return null;
+                        const direct = root.querySelector("input[type='file'][name='Filedata'], input[type='file']");
+                        if (direct) return direct;
+                        const all = root.querySelectorAll('*');
+                        for (const el of all) {
+                            if (el.shadowRoot) {
+                                const found = findInput(el.shadowRoot);
+                                if (found) return found;
+                            }
+                        }
+                        return null;
+                    };
+                    return findInput(document);
+                })()""",
+                "returnByValue": False,
+            },
+        )
+        obj_id = ((eval_res or {}).get("result") or {}).get("objectId")
+        if not obj_id:
+            return False
+        await cdp.send("DOM.setFileInputFiles", {"files": [abs_path], "objectId": obj_id})
+        return True
+    finally:
+        try:
+            await cdp.detach()
+        except Exception:
+            pass
+
+
+async def _trigger_upload_file(page: Any, video_path: Path, *, cancel_event: Event | None = None) -> None:
     file_input = page.locator("input[type='file'][name='Filedata'], input[type='file']").first
     if not await file_input.count():
         # Click direct Upload icon/button, or Create -> Upload Videos
@@ -573,7 +748,21 @@ async def _trigger_upload_file(page: Any, video_path: Path) -> None:
         file_input = page.locator("input[type='file'][name='Filedata'], input[type='file']").first
         await file_input.wait_for(state="attached", timeout=15000)
 
-    await file_input.set_input_files(str(video_path))
+    _check_upload_cancelled(cancel_event)
+    file_size = Path(video_path).stat().st_size if Path(video_path).is_file() else 0
+    attached_via_cdp = False
+    if file_size >= _CDP_FILE_UPLOAD_THRESHOLD_BYTES:
+        attached_via_cdp = await _set_file_input_via_cdp(page, video_path)
+    if not attached_via_cdp:
+        try:
+            await file_input.set_input_files(str(video_path))
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "50mb" in msg or "not co-located" in msg:
+                if not await _set_file_input_via_cdp(page, video_path):
+                    raise
+            else:
+                raise
     # Wait for details dialog title box to appear
     await page.locator("#textbox").first.wait_for(state="visible", timeout=45000)
     await asyncio.sleep(1.0)
@@ -668,91 +857,341 @@ async def _fill_details(page: Any, *, title: str, description: str, opts: dict[s
                 pass
 
 
+def _publish_visibility(opts: dict[str, Any]) -> str:
+    visibility = opts.get("visibility", "public")
+    if visibility not in ("public", "unlisted", "private", "schedule"):
+        raise YouTubeUploadError(f"无效的 YouTube 发布可见性：{visibility}")
+    return visibility
+
+
+async def _click_visibility_control(control: Any, label: str) -> None:
+    try:
+        await control.wait_for(state="visible", timeout=5000)
+        await control.click(timeout=5000)
+    except Exception as exc:
+        raise YouTubeUploadError(f"{label}缺失、不可见或无法点击") from exc
+
+
+async def _fill_schedule_input(field: Any, value: str, label: str) -> None:
+    try:
+        await field.wait_for(state="visible", timeout=5000)
+        await field.fill(value, timeout=5000)
+        if await field.input_value(timeout=1000) != value:
+            raise YouTubeUploadError(f"{label}未接受填写值")
+        await field.press("Enter", timeout=2000)
+        if await field.is_visible() and await field.get_attribute("aria-invalid", timeout=1000) == "true":
+            raise YouTubeUploadError(f"{label}未通过校验")
+    except YouTubeUploadError:
+        raise
+    except Exception as exc:
+        raise YouTubeUploadError(f"{label}输入框缺失、不可见或填写失败") from exc
+
+
+def _visibility_radio(page: Any, visibility: str) -> Any:
+    selector = (
+        "#schedule-radio-button" if visibility == "schedule"
+        else f"tp-yt-paper-radio-button[name='{visibility.upper()}']"
+    )
+    return page.locator(selector).first
+
+
+async def _is_visibility_selected(radio: Any) -> bool:
+    if not await radio.is_visible():
+        return False
+    aria_checked = await radio.get_attribute("aria-checked", timeout=1000)
+    checked = await radio.get_attribute("checked", timeout=1000)
+    return aria_checked == "true" or (aria_checked is None and checked not in (None, "false"))
+
+
 async def _configure_visibility(page: Any, opts: dict[str, Any]) -> None:
-    vis = str(opts.get("visibility") or "public").lower()
-    if vis == "schedule":
-        sched_radio = page.locator("#schedule-radio-button").first
-        if await sched_radio.is_visible(timeout=4000):
-            await sched_radio.click()
-            await asyncio.sleep(0.6)
-            delay_min = max(15, int(opts.get("schedule_delay_minutes") or 60))
-            target_dt = datetime.now() + timedelta(minutes=delay_min)
-            # Set target date first so cross-midnight schedules land on the right day
-            try:
-                date_trigger = page.locator("#datepicker-trigger").first
-                if await date_trigger.is_visible(timeout=2000):
-                    await date_trigger.click()
-                    await asyncio.sleep(0.4)
-                    date_input = page.locator("ytcp-date-picker input").first
-                    if await date_input.is_visible(timeout=2000):
-                        await date_input.fill(target_dt.strftime("%Y-%m-%d"))
-                        await date_input.press("Enter")
-                        await asyncio.sleep(0.4)
-            except Exception:
-                pass
-            time_input = page.locator("#time-of-day-trigger input, input[aria-label*='Time']").first
-            if await time_input.is_visible(timeout=2000):
-                await time_input.fill(target_dt.strftime("%H:%M"))
-                await time_input.press("Enter")
-            return
+    visibility = _publish_visibility(opts)
+    scheduled = visibility == "schedule"
+    label = "定时发布选项" if scheduled else f"可见性选项 {visibility}"
+    radio = _visibility_radio(page, visibility)
+    await _click_visibility_control(radio, label)
 
-    radio_map = {
-        "public": "PUBLIC",
-        "unlisted": "UNLISTED",
-        "private": "PRIVATE",
-    }
-    radio_name = radio_map.get(vis, "PUBLIC")
-    radio = page.locator(f"tp-yt-paper-radio-button[name='{radio_name}']").first
-    await radio.wait_for(state="visible", timeout=10000)
-    await radio.click()
-    await asyncio.sleep(0.5)
-
-
-async def _extract_studio_video_url(page: Any) -> str:
-    for sel in ("a.style-scope.ytcp-video-info[href*='youtu']", "a[href*='youtube.com/shorts']", "a[href*='youtu.be']"):
+    if scheduled:
         try:
-            loc = page.locator(sel).first
-            if await loc.is_visible(timeout=1500):
-                href = await loc.get_attribute("href")
-                if href and href.startswith("http"):
+            delay_minutes = max(15, int(opts.get("schedule_delay_minutes") or 60))
+            target = datetime.now() + timedelta(minutes=delay_minutes)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise YouTubeUploadError("定时发布延迟分钟数无效") from exc
+
+        # Set the date first so schedules after midnight use the next day.
+        await _click_visibility_control(page.locator("#datepicker-trigger").first, "定时发布日期选择器")
+        await _fill_schedule_input(
+            page.locator("ytcp-date-picker input:visible").first, target.strftime("%Y-%m-%d"), "定时发布日期"
+        )
+        await _fill_schedule_input(
+            page.locator("#time-of-day-trigger input:visible, input[aria-label*='Time']:visible").first,
+            target.strftime("%H:%M"),
+            "定时发布时间",
+        )
+
+    deadline = asyncio.get_running_loop().time() + 2.0
+    try:
+        while await radio.is_visible():
+            if await _is_visibility_selected(radio):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+    except Exception as exc:
+        raise YouTubeUploadError(f"无法确认{label}的选中状态") from exc
+    raise YouTubeUploadError(f"{label}未处于选中状态")
+
+
+async def _extract_studio_video_url(page: Any, *, after_submission: bool = False) -> str:
+    if not after_submission:
+        selectors = (
+            ("ytcp-video-info a[href], a.style-scope.ytcp-video-info[href]", "href"),
+            ("ytcp-video-info input[readonly]", "value"),
+            ("ytcp-uploads-dialog a[href], ytcp-video-upload-dialog a[href]", "href"),
+        )
+    elif await _any_visible(page, PUBLISH_DIALOG_SELECTOR):
+        selectors = (
+            ("ytcp-video-share-dialog a#share-url[href]", "href"),
+            ("ytcp-video-share-dialog input[readonly]", "value"),
+            ("ytcp-video-share-dialog a[href]", "href"),
+            (f"{PROCESSING_DIALOG_SELECTOR} a[href]", "href"),
+            (f"{PROCESSING_DIALOG_SELECTOR} input[readonly]", "value"),
+            ("ytcp-uploads-still-processing-dialog a[href]", "href"),
+            ("ytcp-uploads-still-processing-dialog input[readonly]", "value"),
+        )
+    else:
+        selectors = (
+            ("ytcp-dialog[open]:not(:has(#textbox)) a[href], ytcp-toast a[href], tp-yt-paper-toast a[href]", "href"),
+        )
+    for sel, attribute in selectors:
+        try:
+            for loc in await page.locator(sel).all():
+                if not await loc.is_visible():
+                    continue
+                href = (
+                    await loc.input_value(timeout=1000) if attribute == "value"
+                    else await loc.get_attribute("href", timeout=1000)
+                )
+                if not href or not href.startswith(("https://", "http://")):
+                    continue
+                host, path = _landing_site(href)
+                if (host == "youtu.be" and len(path) > 1) or (
+                    host in {"youtube.com", "www.youtube.com", "m.youtube.com"}
+                    and (path.startswith("/shorts/") or (path == "/watch" and parse_qs(urlsplit(href).query).get("v")))
+                ):
                     return href
         except Exception:
             continue
     return ""
 
 
+PROCESSING_DIALOG_SELECTOR = "ytcp-uploads-still-processing-dialog:visible"
+PROCESSING_DIALOG_ALL_SELECTOR = ", ".join((
+    PROCESSING_DIALOG_SELECTOR,
+    "ytcp-uploads-still-processing-dialog tp-yt-paper-dialog[opened]:visible",
+    "ytcp-uploads-still-processing-dialog #dialog:visible",
+))
+PUBLISH_DIALOG_SELECTOR = ", ".join((
+    "ytcp-video-share-dialog:visible",
+    "ytcp-video-share-dialog tp-yt-paper-dialog[opened]:visible",
+    "ytcp-video-share-dialog #dialog:visible",
+    PROCESSING_DIALOG_ALL_SELECTOR,
+))
+UPLOAD_DIALOG_SELECTOR = ", ".join((
+    "ytcp-uploads-dialog tp-yt-paper-dialog[opened]:visible",
+    "ytcp-video-upload-dialog tp-yt-paper-dialog[opened]:visible",
+    "ytcp-uploads-dialog:visible",
+    "ytcp-video-upload-dialog:visible",
+))
+UPLOAD_NOTICE_SELECTOR = ", ".join((
+    PUBLISH_DIALOG_SELECTOR,
+    "tp-yt-paper-dialog[opened]:not(:has(#textbox)):visible",
+    "ytcp-dialog[open]:not(:has(#textbox)):visible",
+    "[role='dialog']:not(:has(#textbox)):visible",
+    "[role='alert']:visible",
+    "[role='alertdialog']:visible",
+    "#error-message:visible, #error-text:visible, .error-message:visible",
+    "tp-yt-paper-toast:visible",
+    "ytcp-toast:visible",
+    ".progress-label:visible",
+))
+UPLOAD_ERROR_TEXT = re.compile(
+    r"upload(?:ing)? (?:failed|error|abandoned|aborted|cancelled|canceled)|processing (?:failed|error|abandoned)|"
+    r"(?:publish(?:ing)?|schedul(?:ing|e)|sav(?:ing|e)) (?:failed|error)|"
+    r"(?:could(?:n't| not)|cannot|can't|unable to) (?:upload|publish|schedule|save|process)|"
+    r"(?:error|problem) (?:uploading|publishing|scheduling|saving|processing)|"
+    r"something went wrong|an error occurred|daily upload limit|"
+    r"(?:上传|上傳|处理|處理|发布|發佈|發布|保存|储存|儲存|安排|定时|排程)(?:失败|失敗|出错|出錯|错误|錯誤)|"
+    r"(?:无法|無法|未能|不能)(?:上传|上傳|发布|發佈|發布|保存|儲存|安排|定时|排程)|达到每日上传上限",
+    re.IGNORECASE,
+)
+PUBLISH_CONFIRMATION_TEXT = re.compile(
+    r"\bvideo (?:(?:has been|was|is) )?(?:published|saved|scheduled)\b|"
+    r"视频已(?:发布|保存|安排|定时)|影片已(?:發布|發佈|發表|儲存|排程)|"
+    r"(?:^|\n)\s*(?:已发布|已保存|已安排发布时间|已儲存|已排程)\s*(?:$|\n)|"
+    r"正在处理视频|正在處理影片|(?:处理完毕后|處理完畢後|處理完成後)[\s\S]*?YouTube\s*上[线線]|"
+    r"\bvideo processing\b|\bwe(?:['’]re| are) still processing your video\b|\byour video will be live\b",
+    re.IGNORECASE,
+)
+UPLOAD_COMPLETE_TEXT = (
+    "checks complete", "check complete", "processing complete", "finished processing", "no issues found",
+    "检查完毕", "检查完成", "处理完毕", "处理完成", "未发现问题", "檢查完畢", "處理完成", "未發現問題",
+)
+UPLOAD_ACTIVE_TEXT = (
+    "uploading", "processing", "checking", "checks in progress", "checks will begin",
+    "正在上传", "正在处理", "正在检查", "正在上傳", "正在處理", "正在檢查",
+    "上传中", "处理中", "检查中", "上傳中", "處理中", "檢查中",
+)
+
+
+async def _any_visible(page: Any, selector: str) -> bool:
+    try:
+        for loc in await page.locator(selector).all():
+            try:
+                if await loc.is_visible():
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
+async def _visible_studio_texts(page: Any, selector: str) -> list[str]:
+    texts = []
+    try:
+        locs = await page.locator(selector).all()
+    except Exception:
+        return texts
+    for loc in locs:
+        try:
+            if not await loc.is_visible():
+                continue
+            text = (await loc.inner_text(timeout=750)).strip()
+            if text:
+                texts.append(text)
+        except Exception:
+            # The element can disappear while the next dialog is opening.
+            continue
+    return texts
+
+
+def _raise_upload_notice_error(notices: list[str]) -> None:
+    for notice in notices:
+        match = UPLOAD_ERROR_TEXT.search(notice)
+        if match:
+            line = notice[notice.rfind("\n", 0, match.start()) + 1:].splitlines()[0].strip()
+            raise YouTubeUploadError(f"YouTube 提示上传或发布失败：{line[:160]}")
+
+
+async def _is_upload_button_ready(button: Any) -> bool:
+    try:
+        return (
+            await button.is_visible()
+            and await button.get_attribute("disabled", timeout=1000) is None
+            and await button.get_attribute("aria-disabled", timeout=1000) != "true"
+            and await button.is_enabled(timeout=1000)
+        )
+    except Exception:
+        return False
+
+
 async def _wait_for_upload_ready(
     page: Any,
     *,
-    timeout_seconds: int = 300,
+    timeout_seconds: float = 300,
     progress_cb: Callable[[float, str], None] | None = None,
+    cancel_event: Event | None = None,
 ) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout_seconds
-    while asyncio.get_running_loop().time() < deadline:
-        try:
-            status_loc = page.locator(".progress-label, span.progress-label").first
-            status_text = (await status_loc.inner_text(timeout=1500)).strip() if await status_loc.count() else ""
-        except Exception:
-            status_text = ""
-
-        low = status_text.lower()
-        if any(
-            done_kw in low
-            for done_kw in ("checks complete", "check complete", "processing complete", "finished processing", "检查完毕", "处理完毕", "未发现问题")
-        ):
-            return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    enabled_since: float | None = None
+    while loop.time() < deadline:
+        _check_upload_cancelled(cancel_event)
+        _raise_upload_notice_error(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+        status_text = " ".join(await _visible_studio_texts(page, ".progress-label:visible"))
+        status = status_text.lower()
 
         if progress_cb and status_text:
             progress_cb(84.0, f"YouTube 处理状态: {status_text[:60]}")
 
-        # Check if Done button is enabled and upload percentage reached 100%
-        try:
-            done_btn = page.locator("#done-button").first
-            disabled = await done_btn.get_attribute("disabled")
-            if disabled is None and ("uploading" not in low and "正在上传" not in low):
+        done_btn = page.locator("#done-button").first
+        if await _is_upload_button_ready(done_btn):
+            _check_upload_cancelled(cancel_event)
+            incomplete_status = status
+            for text in UPLOAD_COMPLETE_TEXT:
+                incomplete_status = incomplete_status.replace(text, "")
+            active = any(text in incomplete_status for text in UPLOAD_ACTIVE_TEXT) or any(
+                int(percent) < 100 for percent in re.findall(r"\b(\d{1,3})\s*%", status)
+            )
+            if active:
+                enabled_since = None
+            elif incomplete_status != status:
                 return
-        except Exception:
-            pass
+            else:
+                now = loop.time()
+                if enabled_since is None:
+                    enabled_since = now
+                elif now - enabled_since >= 5.0:
+                    return
+        else:
+            enabled_since = None
 
-        await asyncio.sleep(2.5)
+        await asyncio.sleep(min(2.5, max(0.0, deadline - loop.time())))
     raise YouTubeUploadError(f"等待 YouTube 上传与处理超时（超过 {timeout_seconds} 秒）")
+
+
+async def _wait_for_publish_confirmation(page: Any, *, video_url: str = "", timeout_seconds: float = 45) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    confirmed_since: float | None = None
+    closed_since: float | None = None
+    while loop.time() < deadline:
+        if page.is_closed() or _landing_site(page.url)[0] != "studio.youtube.com":
+            raise YouTubePublishConfirmationUnknown(
+                f"YouTube 确认发布前页面异常离开 Studio ({_landing_description(page.url)})"
+            )
+        notices = await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR)
+        _raise_upload_notice_error(notices)
+
+        now = loop.time()
+        done_visible = await _any_visible(page, "#done-button:visible")
+        publish_dialog_visible = await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
+        # Dedicated post-submit modals (ytcp-video-share-dialog / ytcp-uploads-still-processing-dialog)
+        # render on top of the upload wizard while the underlying #done-button can remain mounted behind
+        # the backdrop. Generic notice text still requires #done-button to disappear first.
+        confirmed = publish_dialog_visible or (
+            not done_visible and any(PUBLISH_CONFIRMATION_TEXT.search(text) for text in notices)
+        )
+        if not confirmed:
+            confirmed_since = None
+        elif confirmed_since is None:
+            confirmed_since = now
+        elif now - confirmed_since >= 1.0:
+            break
+
+        if done_visible or (not publish_dialog_visible and await _any_visible(page, UPLOAD_DIALOG_SELECTOR)):
+            closed_since = None
+        elif closed_since is None:
+            closed_since = now
+        elif now - closed_since >= 3.0:
+            break
+
+        await asyncio.sleep(min(0.5, max(0.0, deadline - loop.time())))
+    else:
+        raise YouTubePublishConfirmationUnknown(f"未收到 YouTube 发布确认，上传弹窗未正常关闭（超过 {timeout_seconds} 秒）")
+
+    final_url = video_url
+    try:
+        final_url = await _extract_studio_video_url(page, after_submission=True) or video_url
+        for proc_sel in (PROCESSING_DIALOG_SELECTOR, PROCESSING_DIALOG_ALL_SELECTOR):
+            if await _any_visible(page, proc_sel):
+                for dlg in await page.locator(proc_sel).all():
+                    if await dlg.is_visible():
+                        await dlg.get_by_role(
+                            "button", name=re.compile(r"^(?:Close|关闭|關閉)$", re.IGNORECASE),
+                        ).first.click(timeout=1000)
+                        break
+                break
+    except Exception:
+        pass
+    return final_url

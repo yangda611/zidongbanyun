@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import json
 import random
 import re
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,20 +29,8 @@ from backend.services.tiktok_signer import (
 MAX_BYTES = 256 * 1024**2
 MAX_PIXELS = 2_211_840
 
-GUEST_COOKIE_NAMES: tuple[str, ...] = (
-    "ttwid",
-    "msToken",
-    "tt_chain_token",
-    "tt_csrf_token",
-    "odin_tt",
-    "s_v_web_id",
-    "tt_session_tlb_tag",
-)
-GUEST_SESSION_TTL_SECONDS = 1800.0
-_GUEST_SESSION_CACHE: dict[str, Any] = {}
-_GUEST_SESSION_LOCK = threading.Lock()
 _STREAM_URL_CACHE: dict[str, tuple[float, list[str]]] = {}
-_STREAM_URL_CACHE_TTL = 1200.0
+_STREAM_URL_CACHE_TTL = 2400.0
 _STREAM_URL_LOCK = threading.Lock()
 
 
@@ -89,14 +78,16 @@ async def open_bitbrowser_cdp_session(
     browser_adapter: Any | None,
     *,
     candidate_profile_ids: list[str] | None = None,
+    on_error: Callable[[str], None] | None = None,
 ):
-    """Yield a live BitBrowser CDP WebSocket URL, reusing an open window or temporarily opening one."""
+    """Yield a live BitBrowser CDP WebSocket URL, reusing an open/warm headless window to save daily opens."""
     if browser_adapter is None:
         yield ""
         return
 
     target_bid = ""
     opened_by_us = False
+    keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
     try:
         alive_ids: list[str] = []
         if hasattr(browser_adapter, "list_alive_profile_ids"):
@@ -112,7 +103,9 @@ async def open_bitbrowser_cdp_session(
             if profiles:
                 target_bid = profiles[0].browser_id
                 opened_by_us = True
-    except Exception:
+    except Exception as exc:
+        if on_error:
+            on_error(str(exc))
         yield ""
         return
 
@@ -124,13 +117,16 @@ async def open_bitbrowser_cdp_session(
     try:
         session = await browser_adapter.open_profile(target_bid)
         ws_endpoint = session.ws_endpoint
-    except Exception:
+    except Exception as exc:
+        if on_error:
+            on_error(str(exc))
         ws_endpoint = ""
 
     try:
         yield ws_endpoint
     finally:
-        if opened_by_us and target_bid:
+        # In headless silent mode, keep the invisible browser warm across tasks to avoid exhausting BitBrowser's daily open limit
+        if opened_by_us and target_bid and ws_endpoint and not keep_headless_warm:
             try:
                 await browser_adapter.close_profile(target_bid)
             except Exception:
@@ -149,6 +145,60 @@ DEFAULT_HEADERS = {
 
 class TikTokServiceError(Exception):
     pass
+
+
+class _TikTokPageBlocked(TikTokServiceError):
+    pass
+
+
+_TIKTOK_HYDRATION_SCRIPT = re.compile(
+    r'<script\b[^>]*\s+id="(?:__UNIVERSAL_DATA_FOR_REHYDRATION__|SIGI_STATE)"[^>]*>\s*\{'
+)
+_TIKTOK_BLOCKED_HEADING = re.compile(
+    r"<(?:title|h1)\b[^>]*>\s*(?:access denied|403 forbidden|account (?:banned|suspended)|账号已封禁|访问被拒绝)",
+    re.IGNORECASE,
+)
+
+
+async def _wait_for_tiktok_page_ready(
+    page: Any,
+    captured_signal: asyncio.Event,
+    timeout_seconds: float = 18.0,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """Wait for hydrated HTML or a captured API response, which needs no HTML."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise MediaError("下载任务已取消")
+                path = urlparse(page.url).path.lower().split("/")
+                if "login" in path:
+                    raise _TikTokPageBlocked("TikTok 跳转到登录页，请在比特浏览器中登录 TikTok 后重试。")
+                if {"blocked", "banned", "account-banned"}.intersection(path):
+                    raise _TikTokPageBlocked("TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。")
+                if captured_signal.is_set():
+                    return ""
+                try:
+                    html = await page.content()
+                except Exception as exc:
+                    if not any(message in str(exc).lower() for message in (
+                        "execution context was destroyed",
+                        "page is navigating",
+                        "cannot find context with specified id",
+                    )):
+                        raise
+                else:
+                    if _TIKTOK_BLOCKED_HEADING.search(html):
+                        raise _TikTokPageBlocked("TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。")
+                    if _TIKTOK_HYDRATION_SCRIPT.search(html):
+                        return html
+                    if captured_signal.is_set():
+                        continue
+                await asyncio.sleep(0.35)
+    except TimeoutError as exc:
+        raise TimeoutError("等待 TikTok 页面加载超时。") from exc
 
 
 # ============================================================
@@ -214,7 +264,7 @@ def normalize_tiktok_username(raw: str) -> str:
     return text.lstrip("@").split("?", 1)[0].split("/", 1)[0].strip()
 
 
-def _parse_user_from_html(html: str) -> dict[str, Any] | None:
+def _parse_user_from_html(html: str, *, structured_only: bool = False) -> dict[str, Any] | None:
     """Extract user secUid, nickname, videoCount from TikTok profile HTML JSON blobs."""
     patterns = [
         r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
@@ -232,6 +282,9 @@ def _parse_user_from_html(html: str) -> dict[str, Any] | None:
         # __UNIVERSAL_DATA_FOR_REHYDRATION__ layout
         default_scope = blob.get("__DEFAULT_SCOPE__") or {}
         user_detail = default_scope.get("webapp.user-detail") or {}
+        status_code = user_detail.get("statusCode")
+        if structured_only and status_code in (10202, 10221):
+            raise _TikTokPageBlocked(f"账号不存在或已被封禁 (statusCode={status_code})")
         user_info = user_detail.get("userInfo") or {}
         user_obj = user_info.get("user") or {}
         stats_obj = user_info.get("stats") or {}
@@ -259,6 +312,9 @@ def _parse_user_from_html(html: str) -> dict[str, Any] | None:
                     "video_count": int(st.get("videoCount") or 0),
                 }
 
+    if structured_only:
+        return None
+
     # Regex fallback inside raw HTML
     sec_match = re.search(r'"secUid"\s*:\s*"([^"]+)"', html)
     if sec_match:
@@ -272,171 +328,6 @@ def _parse_user_from_html(html: str) -> dict[str, Any] | None:
             "video_count": int(vc_match.group(1)) if vc_match else 0,
         }
     return None
-
-
-def clear_guest_session_cache() -> None:
-    with _GUEST_SESSION_LOCK:
-        _GUEST_SESSION_CACHE.clear()
-
-
-def get_cached_guest_session() -> dict[str, str] | None:
-    with _GUEST_SESSION_LOCK:
-        cached = dict(_GUEST_SESSION_CACHE)
-    if not cached:
-        return None
-    if time.monotonic() - float(cached.get("created_at") or 0.0) > GUEST_SESSION_TTL_SECONDS:
-        return None
-    if not cached.get("cookie"):
-        return None
-    return {
-        "cookie": str(cached["cookie"]),
-        "user_agent": str(cached.get("user_agent") or DEFAULT_HEADERS["User-Agent"]),
-        "device_id": str(cached.get("device_id") or ""),
-        "cdp_ws_endpoint": str(cached.get("cdp_ws_endpoint") or ""),
-    }
-
-
-async def harvest_tiktok_guest_session(
-    browser_adapter: Any | None,
-    *,
-    candidate_profile_ids: list[str] | None = None,
-    force_refresh: bool = False,
-) -> dict[str, str] | None:
-    """Borrow/mint guest-level TikTok cookies + UA from BitBrowser CDP (DTK browser-mint pattern).
-
-    - Prefers an already-open BitBrowser window (never pops up or closes it).
-    - Never touches logged-in auth cookies (only extracts guest tokens like ttwid/msToken/tt_chain_token).
-    - Caches the harvested guest session in memory for 30 minutes so subsequent batch calls run in ~0.7s/creator.
-    """
-    if not force_refresh:
-        cached = get_cached_guest_session()
-        if cached:
-            return cached
-    if browser_adapter is None:
-        return None
-
-    target_bid = ""
-    opened_by_us = False
-    try:
-        alive_ids: list[str] = []
-        if hasattr(browser_adapter, "list_alive_profile_ids"):
-            alive_ids = await browser_adapter.list_alive_profile_ids()
-        if alive_ids:
-            target_bid = alive_ids[0]
-            opened_by_us = False
-        elif candidate_profile_ids:
-            target_bid = next((str(b).strip() for b in candidate_profile_ids if str(b).strip()), "")
-            opened_by_us = bool(target_bid)
-        else:
-            profiles = await browser_adapter.list_profiles(page_size=5)
-            if profiles:
-                target_bid = profiles[0].browser_id
-                opened_by_us = True
-    except Exception:
-        return None
-
-    if not target_bid:
-        return None
-
-    try:
-        session = await browser_adapter.open_profile(target_bid)
-    except Exception:
-        return None
-
-    try:
-        from playwright.async_api import async_playwright
-
-        async with async_playwright() as p:
-            browser = await p.chromium.connect_over_cdp(session.ws_endpoint, timeout=20000)
-            try:
-                context = browser.contexts[0] if browser.contexts else await browser.new_context()
-                raw_cookies = await context.cookies(["https://www.tiktok.com"])
-                cookie_map = {str(c.get("name")): str(c.get("value") or "") for c in raw_cookies if c.get("name")}
-                ua = DEFAULT_HEADERS["User-Agent"]
-                wid = ""
-
-                if context.pages:
-                    try:
-                        ua = str(await context.pages[0].evaluate("navigator.userAgent")) or ua
-                    except Exception:
-                        pass
-
-                # If this profile has never visited TikTok yet, briefly visit /explore to mint guest cookies
-                has_core_guest = bool(cookie_map.get("ttwid")) and bool(
-                    cookie_map.get("msToken") or cookie_map.get("tt_chain_token")
-                )
-                if not has_core_guest:
-                    page = await context.new_page()
-                    try:
-                        try:
-                            ua = str(await page.evaluate("navigator.userAgent")) or ua
-                        except Exception:
-                            pass
-                        await page.goto("https://www.tiktok.com/explore", wait_until="domcontentloaded", timeout=25000)
-                        for _ in range(10):
-                            await asyncio.sleep(0.6)
-                            raw_cookies = await context.cookies(["https://www.tiktok.com"])
-                            cookie_map = {
-                                str(c.get("name")): str(c.get("value") or "")
-                                for c in raw_cookies
-                                if c.get("name")
-                            }
-                            if cookie_map.get("ttwid") and (
-                                cookie_map.get("msToken") or cookie_map.get("tt_chain_token")
-                            ):
-                                break
-                        try:
-                            wid = str(
-                                await page.evaluate(
-                                    "window.__$UNIVERSAL_DATA$__?.__DEFAULT_SCOPE__?.['webapp.app-context']?.wid || ''"
-                                )
-                                or ""
-                            )
-                        except Exception:
-                            wid = ""
-                    finally:
-                        try:
-                            await page.close()
-                        except Exception:
-                            pass
-
-                guest_pairs = [
-                    (k, cookie_map[k])
-                    for k in GUEST_COOKIE_NAMES
-                    if cookie_map.get(k)
-                ]
-                if not guest_pairs:
-                    return None
-
-                result = {
-                    "cookie": "; ".join(f"{k}={v}" for k, v in guest_pairs),
-                    "user_agent": ua,
-                    "device_id": wid if wid.isdigit() and len(wid) >= 15 else generate_device_id(),
-                    "cdp_ws_endpoint": "" if opened_by_us else session.ws_endpoint,
-                    "created_at": time.monotonic(),
-                }
-                with _GUEST_SESSION_LOCK:
-                    _GUEST_SESSION_CACHE.clear()
-                    _GUEST_SESSION_CACHE.update(result)
-                return {
-                    "cookie": result["cookie"],
-                    "user_agent": result["user_agent"],
-                    "device_id": result["device_id"],
-                    "cdp_ws_endpoint": result["cdp_ws_endpoint"],
-                }
-            finally:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
-    except Exception:
-        return None
-    finally:
-        if opened_by_us:
-            try:
-                await browser_adapter.close_profile(target_bid)
-            except Exception:
-                pass
 
 
 def _fetch_user_detail_signed_api(
@@ -535,25 +426,38 @@ async def _resolve_sec_uids_via_cdp(
             try:
                 for uname in usernames:
                     captured_user: dict[str, Any] = {}
+                    captured_signal = asyncio.Event()
 
-                    async def _on_resp(resp: Any) -> None:
+                    async def _on_resp(
+                        resp: Any,
+                        *,
+                        user: dict[str, Any] = captured_user,
+                        signal: asyncio.Event = captured_signal,
+                        username: str = uname,
+                    ) -> None:
                         if "/api/user/detail/" not in (resp.url or ""):
                             return
                         try:
                             data = await resp.json()
+                            status_code = data.get("statusCode")
+                            if status_code in (10202, 10221):
+                                user["error"] = f"账号不存在或已被封禁 (statusCode={status_code})"
+                                signal.set()
+                                return
                             ui = data.get("userInfo") or {}
                             u = ui.get("user") or {}
                             st = ui.get("stats") or {}
                             if u.get("secUid"):
-                                captured_user.update(
+                                user.update(
                                     {
                                         "sec_uid": str(u["secUid"]),
-                                        "username": str(u.get("uniqueId") or uname),
+                                        "username": str(u.get("uniqueId") or username),
                                         "display_name": str(u.get("nickname") or ""),
                                         "avatar_url": str(u.get("avatarThumb") or u.get("avatarMedium") or ""),
                                         "video_count": int(st.get("videoCount") or 0),
                                     }
                                 )
+                                signal.set()
                         except Exception:
                             pass
 
@@ -564,49 +468,12 @@ async def _resolve_sec_uids_via_cdp(
                             wait_until="domcontentloaded",
                             timeout=25000,
                         )
-                        deadline = asyncio.get_running_loop().time() + 10.0
-                        while asyncio.get_running_loop().time() < deadline:
-                            if captured_user.get("sec_uid"):
-                                resolved[uname] = dict(captured_user)
-                                break
-                            try:
-                                raw_ud = await page.evaluate(
-                                    """() => {
-                                        const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
-                                        if (!el) return null;
-                                        try {
-                                            const b = JSON.parse(el.textContent || '{}');
-                                            const ud = b?.__DEFAULT_SCOPE__?.['webapp.user-detail'];
-                                            const statusCode = ud?.statusCode;
-                                            if (statusCode === 10202 || statusCode === 10221) {
-                                                return {not_found: true, statusCode};
-                                            }
-                                            const info = ud?.userInfo;
-                                            if (info?.user?.secUid) {
-                                                return {
-                                                    sec_uid: String(info.user.secUid),
-                                                    username: String(info.user.uniqueId || ''),
-                                                    display_name: String(info.user.nickname || ''),
-                                                    avatar_url: String(info.user.avatarThumb || info.user.avatarMedium || ''),
-                                                    video_count: Number(info.stats?.videoCount || 0),
-                                                };
-                                            }
-                                        } catch {}
-                                        return null;
-                                    }"""
-                                )
-                                if isinstance(raw_ud, dict):
-                                    if raw_ud.get("not_found"):
-                                        resolved[uname] = {
-                                            "error": f"账号不存在或已被封禁 (statusCode={raw_ud.get('statusCode')})"
-                                        }
-                                        break
-                                    if raw_ud.get("sec_uid"):
-                                        resolved[uname] = raw_ud
-                                        break
-                            except Exception:
-                                pass
-                            await asyncio.sleep(0.35)
+                        html = await _wait_for_tiktok_page_ready(page, captured_signal)
+                        parsed = captured_user or _parse_user_from_html(html, structured_only=True)
+                        if parsed:
+                            resolved[uname] = parsed
+                    except _TikTokPageBlocked as exc:
+                        resolved[uname] = {"error": str(exc)}
                     except Exception:
                         pass
                     finally:
@@ -815,7 +682,7 @@ async def batch_fetch_sec_uids(
                 "avatar_url": "",
             }
 
-    # Primary when BitBrowser CDP is available: ~2s/creator, immune to WAF/msToken expiry/proxy mismatch
+    # Primary when BitBrowser CDP is available so TikTok uses the browser session.
     if cdp_ws_endpoint:
         pending_usernames = list(
             dict.fromkeys(normalized[i] for i in range(len(cleaned)) if results[i] is None)
@@ -897,7 +764,7 @@ async def batch_fetch_sec_uids(
 
 
 # ============================================================
-# 3. Creator Video List Fetching (yt-dlp primary + TikTok Web API backup)
+# 3. Creator Video List Fetching
 # ============================================================
 
 def _extract_via_ytdlp(
@@ -1082,7 +949,7 @@ def _extract_via_playwright_cdp(
     count: int,
     cdp_ws_endpoint: str,
 ) -> list[dict[str, Any]]:
-    """Optional 3rd-tier fallback: render TikTok profile page inside an existing BitBrowser CDP session."""
+    """Render a TikTok profile page inside an existing BitBrowser CDP session."""
     if not cdp_ws_endpoint:
         return []
 
@@ -1091,7 +958,9 @@ def _extract_via_playwright_cdp(
 
         target_url = f"https://www.tiktok.com/@{username}" if username else f"https://www.tiktok.com/user/{sec_uid}"
         captured_items: list[dict[str, Any]] = []
+        captured_signal = asyncio.Event()
         seen_ids: set[str] = set()
+        has_more = True
 
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_ws_endpoint, timeout=20000)
@@ -1100,6 +969,7 @@ def _extract_via_playwright_cdp(
                 page = await context.new_page()
                 try:
                     async def _on_response(resp: Any) -> None:
+                        nonlocal has_more
                         if "/api/post/item_list/" not in (resp.url or ""):
                             return
                         try:
@@ -1131,14 +1001,18 @@ def _extract_via_playwright_cdp(
                                         "video_url": f"https://www.tiktok.com/@{author_uname or 'user'}/video/{vid}",
                                     }
                                 )
+                            if not data.get("hasMore", True):
+                                has_more = False
+                            if "itemList" in data or "hasMore" in data:
+                                captured_signal.set()
                         except Exception:
                             pass
 
                     page.on("response", _on_response)
                     await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                    await asyncio.sleep(4.0)
-                    for _ in range(max(1, min(6, count // 25 + 1))):
-                        if len(captured_items) >= count:
+                    await _wait_for_tiktok_page_ready(page, captured_signal)
+                    for _ in range(min(32, count // 15 + 3)):
+                        if len(captured_items) >= count or not has_more:
                             break
                         await page.mouse.wheel(0, 2400)
                         await asyncio.sleep(1.5)
@@ -1157,7 +1031,7 @@ def _extract_via_playwright_cdp(
     return asyncio.run(_run())
 
 
-def fetch_creator_videos(
+def fetch_creator_video_candidates(
     *,
     username: str = "",
     sec_uid: str = "",
@@ -1166,19 +1040,19 @@ def fetch_creator_videos(
     cookie: str = "",
     user_agent: str = "",
     device_id: str = "",
-    max_duration: float = 180.0,
-    vertical_only: bool = False,
     cdp_ws_endpoint: str = "",
 ) -> list[dict[str, Any]]:
-    """Fetch creator videos: BitBrowser CDP primary when live + DTK signed API + yt-dlp fallback."""
+    """Fetch creator videos before applying the Shorts eligibility filters."""
     errors: list[str] = []
     videos: list[dict[str, Any]] = []
     tried_web_api = False
 
-    # Primary when BitBrowser CDP is live: ~5-7s, 100% real Chrome + proxy, caches fresh stream URLs
+    # Primary when BitBrowser CDP is live, with fresh stream URLs captured from the page.
     if cdp_ws_endpoint:
         try:
             videos = _extract_via_playwright_cdp(username, sec_uid, count, cdp_ws_endpoint)
+        except _TikTokPageBlocked:
+            raise
         except Exception as exc:
             errors.append(f"playwright_cdp: {exc}")
 
@@ -1228,12 +1102,97 @@ def fetch_creator_videos(
     if not videos and errors:
         raise TikTokServiceError("获取博主作品列表失败: " + " ; ".join(errors))
 
+    return videos
+
+
+def fetch_creator_videos(
+    *,
+    username: str = "",
+    sec_uid: str = "",
+    count: int = 50,
+    proxy_url: str = "",
+    cookie: str = "",
+    user_agent: str = "",
+    device_id: str = "",
+    max_duration: float = 180.0,
+    vertical_only: bool = False,
+    cdp_ws_endpoint: str = "",
+) -> list[dict[str, Any]]:
+    """Fetch creator videos that match the configured Shorts filters."""
+    videos = fetch_creator_video_candidates(
+        username=username,
+        sec_uid=sec_uid,
+        count=count,
+        proxy_url=proxy_url,
+        cookie=cookie,
+        user_agent=user_agent,
+        device_id=device_id,
+        cdp_ws_endpoint=cdp_ws_endpoint,
+    )
     return filter_shorts_videos(videos, max_duration=max_duration, vertical_only=vertical_only)
 
 
 # ============================================================
 # 4. Watermark-Free Single Video Download + FFprobe Integrity Check
 # ============================================================
+
+def _write_netscape_cookies_file(
+    cdp_cookies: list[dict[str, Any]] | None = None,
+    cookie_header: str = "",
+) -> Path | None:
+    """Write cookies in Netscape format for yt-dlp's cookiefile option."""
+    lines = ["# Netscape HTTP Cookie File"]
+    added = 0
+    for c in cdp_cookies or []:
+        name = str(c.get("name") or "").strip()
+        value = str(c.get("value") or "")
+        domain = str(c.get("domain") or ".tiktok.com").strip()
+        if not name or not domain:
+            continue
+        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
+        path = str(c.get("path") or "/")
+        secure = "TRUE" if c.get("secure", True) else "FALSE"
+        expires = int(float(c.get("expires") or 0))
+        if expires < 0:
+            expires = 0
+        lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{expires}\t{name}\t{value}")
+        added += 1
+
+    if added == 0 and cookie_header and cookie_header.strip():
+        for name, value in parse_cookie_string(cookie_header).items():
+            lines.append(f".tiktok.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
+            added += 1
+
+    if added == 0:
+        return None
+    fh = tempfile.NamedTemporaryFile(mode="w", suffix=".txt", prefix="t2y_tt_ck_", delete=False, encoding="utf-8")
+    try:
+        fh.write("\n".join(lines) + "\n")
+    finally:
+        fh.close()
+    return Path(fh.name)
+
+
+def _extract_video_detail_item_from_html(html: str) -> dict[str, Any] | None:
+    """Extract webapp.video-detail.itemInfo.itemStruct from TikTok HTML rehydration JSON."""
+    if not html:
+        return None
+    m = re.search(
+        r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>',
+        html,
+        re.DOTALL,
+    )
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None
+    scope = data.get("__DEFAULT_SCOPE__") or {}
+    vd = scope.get("webapp.video-detail") or {}
+    item_struct = (vd.get("itemInfo") or {}).get("itemStruct")
+    return item_struct if isinstance(item_struct, dict) else None
+
 
 def _download_via_playwright_cdp(
     video_url: str,
@@ -1243,8 +1202,9 @@ def _download_via_playwright_cdp(
     *,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    cookie_jar_out: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Download watermark-free MP4 using BitBrowser CDP (cached itemList stream or fresh profile intercept)."""
+    """Download watermark-free MP4 using BitBrowser CDP (cached stream, single video page, or profile intercept)."""
     if not cdp_ws_endpoint:
         return ""
 
@@ -1294,11 +1254,12 @@ def _download_via_playwright_cdp(
                     if await _try_urls(cached_urls):
                         return "cdp_cached_play"
 
-                # 2) Otherwise visit creator profile in temp tab to intercept fresh /api/post/item_list/ URLs
+                # 2) Visit direct video page first, then fall back to creator profile page if needed
                 if progress_cb:
                     progress_cb(15.0, "正在通过比特浏览器获取最新无水印流地址...")
                 page = await context.new_page()
                 found_urls: list[str] = []
+                captured_signal = asyncio.Event()
                 try:
                     async def _on_resp(resp: Any) -> None:
                         u = resp.url or ""
@@ -1316,23 +1277,51 @@ def _download_via_playwright_cdp(
                                 _cache_item_stream_urls(item)
                                 if str(item.get("id") or "") == str(tiktok_video_id):
                                     found_urls[:] = _get_cached_stream_urls(tiktok_video_id)
+                            if "itemList" in data or isinstance(item_struct, dict):
+                                captured_signal.set()
                         except Exception:
                             pass
 
                     page.on("response", _on_resp)
-                    probe_url = f"https://www.tiktok.com/@{author}" if author else video_url
-                    await page.goto(probe_url, wait_until="domcontentloaded", timeout=30000)
-                    for step in range(12):
-                        if found_urls:
-                            break
-                        if cancel_event and cancel_event.is_set():
-                            raise MediaError("下载任务已取消")
-                        if step in (4, 8):
-                            try:
-                                await page.mouse.wheel(0, 2600)
-                            except Exception:
-                                pass
-                        await asyncio.sleep(0.75)
+
+                    # 2a) Direct single-video URL (works even for older backlog videos far down the profile!)
+                    if video_url and "/video/" in video_url:
+                        try:
+                            await page.goto(video_url, wait_until="domcontentloaded", timeout=30000)
+                            html = await _wait_for_tiktok_page_ready(
+                                page, captured_signal, timeout_seconds=15.0, cancel_event=cancel_event
+                            )
+                            item_struct = _extract_video_detail_item_from_html(html)
+                            if item_struct:
+                                _cache_item_stream_urls(item_struct)
+                                found_urls[:] = _get_cached_stream_urls(tiktok_video_id)
+                            if not found_urls:
+                                await asyncio.sleep(1.5)
+                                found_urls[:] = _get_cached_stream_urls(tiktok_video_id)
+                        except _TikTokPageBlocked:
+                            raise
+                        except MediaError:
+                            raise
+                        except Exception:
+                            pass
+
+                    # 2b) Fallback: creator profile page /api/post/item_list/ with deeper scroll
+                    if not found_urls and author:
+                        captured_signal.clear()
+                        probe_url = f"https://www.tiktok.com/@{author}"
+                        await page.goto(probe_url, wait_until="domcontentloaded", timeout=30000)
+                        await _wait_for_tiktok_page_ready(page, captured_signal, cancel_event=cancel_event)
+                        for step in range(20):
+                            if found_urls:
+                                break
+                            if cancel_event and cancel_event.is_set():
+                                raise MediaError("下载任务已取消")
+                            if step in (3, 6, 9, 12, 15, 18):
+                                try:
+                                    await page.mouse.wheel(0, 2800)
+                                except Exception:
+                                    pass
+                            await asyncio.sleep(0.75)
                 finally:
                     try:
                         await page.close()
@@ -1344,6 +1333,13 @@ def _download_via_playwright_cdp(
                         progress_cb(40.0, "正在下载无水印 MP4 视频...")
                     if await _try_urls(found_urls):
                         return "cdp_play_addr"
+
+                if cookie_jar_out is not None:
+                    try:
+                        ck = await context.cookies(["https://www.tiktok.com"])
+                        cookie_jar_out.extend(ck)
+                    except Exception:
+                        pass
                 return ""
             finally:
                 try:
@@ -1366,16 +1362,33 @@ def download_watermark_free_video(
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Resolve watermark-free MP4 stream (BitBrowser CDP primary when available, yt-dlp fallback) & verify with ffprobe."""
+    """Resolve watermark-free MP4 stream (local cache / BitBrowser CDP primary, yt-dlp fallback) & verify with ffprobe."""
     downloads_dir.mkdir(parents=True, exist_ok=True)
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", tiktok_video_id or "video")
     target_path = downloads_dir / f"tt_{safe_id}.mp4"
     tmp_path = downloads_dir / f"tt_{safe_id}.downloading.mp4"
 
+    # 0) Reuse already-downloaded, ffprobe-verified local MP4 so retries never hammer TikTok or re-download >50MB files
+    if target_path.is_file():
+        try:
+            if target_path.stat().st_size >= 16 * 1024:
+                meta = verify_video_integrity(target_path, custom_ffmpeg_path=custom_ffmpeg_path)
+                if progress_cb:
+                    progress_cb(100.0, "复用本地已下载无水印视频")
+                return {
+                    "file_path": str(target_path),
+                    "format_id": "local_cache",
+                    "meta": meta,
+                }
+        except Exception:
+            pass
+
     if progress_cb:
         progress_cb(5.0, "正在解析无水印视频流...")
 
     chosen_format_id = ""
+    cdp_cookies: list[dict[str, Any]] = []
+    temp_cookie_file: Path | None = None
     try:
         # Primary when BitBrowser CDP is live: bypasses TikTok login wall & CDN 403
         if cdp_ws_endpoint:
@@ -1387,13 +1400,16 @@ def download_watermark_free_video(
                     cdp_ws_endpoint,
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
+                    cookie_jar_out=cdp_cookies,
                 )
+            except _TikTokPageBlocked as exc:
+                raise MediaError(str(exc)) from exc
             except MediaError:
                 raise
             except Exception:
                 chosen_format_id = ""
 
-        # Fallback: yt-dlp playback_format()
+        # Fallback: yt-dlp playback_format() (with live BitBrowser or configured cookies!)
         if not chosen_format_id:
             ydl_opts: dict[str, Any] = {
                 "quiet": True,
@@ -1403,21 +1419,39 @@ def download_watermark_free_video(
             }
             if proxy_url:
                 ydl_opts["proxy"] = proxy_url.strip()
-            if cookie:
-                ydl_opts["http_headers"]["Cookie"] = cookie.strip()
+            effective_cookie = cookie.strip() if cookie else ""
+            if not effective_cookie and cdp_cookies:
+                effective_cookie = "; ".join(
+                    f"{c['name']}={c['value']}" for c in cdp_cookies if c.get("name")
+                )
+            if effective_cookie:
+                ydl_opts["http_headers"]["Cookie"] = effective_cookie
+            temp_cookie_file = _write_netscape_cookies_file(cdp_cookies, effective_cookie)
+            if temp_cookie_file is not None:
+                ydl_opts["cookiefile"] = str(temp_cookie_file)
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(video_url, download=False)
-                if not isinstance(info, dict):
-                    raise MediaError("无法解析 TikTok 视频信息。")
-                formats = info.get("formats") or []
-                chosen = playback_format(formats)
-                chosen_format_id = str(chosen.get("format_id") or "")
-                stream_url = chosen["url"]
-                req_headers = dict(DEFAULT_HEADERS)
-                req_headers.update(chosen.get("http_headers") or {})
-                if cookie and "Cookie" not in req_headers:
-                    req_headers["Cookie"] = cookie.strip()
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(video_url, download=False)
+            except Exception as exc:
+                msg = str(exc)
+                if "requiring login" in msg.lower() or "login" in msg.lower():
+                    raise MediaError(
+                        f"TikTok 要求登录或触发风控（视频 {tiktok_video_id}），"
+                        "请在比特浏览器中登录 TikTok 或在「系统设置」填写 Cookie / 更换代理后重试。"
+                    ) from exc
+                raise
+
+            if not isinstance(info, dict):
+                raise MediaError("无法解析 TikTok 视频信息。")
+            formats = info.get("formats") or []
+            chosen = playback_format(formats)
+            chosen_format_id = str(chosen.get("format_id") or "")
+            stream_url = chosen["url"]
+            req_headers = dict(DEFAULT_HEADERS)
+            req_headers.update(chosen.get("http_headers") or {})
+            if effective_cookie and "Cookie" not in req_headers:
+                req_headers["Cookie"] = effective_cookie
 
             client_kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(30.0, read=120.0),
@@ -1451,6 +1485,8 @@ def download_watermark_free_video(
         tmp_path.replace(target_path)
     finally:
         tmp_path.unlink(missing_ok=True)
+        if temp_cookie_file is not None:
+            temp_cookie_file.unlink(missing_ok=True)
 
     if progress_cb:
         progress_cb(95.0, "正在执行 ffprobe 完整性校验...")

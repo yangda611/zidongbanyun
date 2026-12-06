@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.adapters.browser_base import BrowserAdapter
 from backend.api.routes_profiles import router as profiles_router
 from backend.api.routes_settings import router as settings_router
@@ -23,6 +24,7 @@ from backend.db.database import Database
 from backend.services.dedup_engine import kill_all_active_ffmpeg
 from backend.services.log_bus import LogBus
 from backend.services.scheduler import AutomationScheduler
+from backend.version import APP_VERSION
 
 
 def create_app(
@@ -56,9 +58,14 @@ def create_app(
         finally:
             await scheduler.stop()
             kill_all_active_ffmpeg()
+            try:
+                await BitBrowserAdapter.close_all_managed_headless_sessions()
+            except Exception:
+                pass
 
-    app = FastAPI(title="zidongbanyun", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="zidongbanyun", version=APP_VERSION, lifespan=lifespan)
     app.state.ctx = ctx
+    app.state.request_shutdown = None
 
     app.add_middleware(
         CORSMiddleware,
@@ -76,7 +83,12 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "app": "zidongbanyun", "data_dir": str(data_dirs["data"])}
+        return {
+            "ok": True,
+            "app": "zidongbanyun",
+            "version": APP_VERSION,
+            "data_dir": str(data_dirs["data"]),
+        }
 
     # Serve compiled React frontend if present
     frontend_dist = get_bundle_root() / "frontend" / "dist"

@@ -17,6 +17,7 @@ import {
   Video,
 } from 'lucide-react';
 import { api } from '../api';
+import { getPollNowToast } from '../taskPresentation.js';
 import QuickStartWizard from './QuickStartWizard';
 import { Tooltip } from './Tooltip';
 
@@ -91,11 +92,8 @@ export default function DashboardView({
     setBusy(true);
     try {
       const res = await api.pollNow();
-      const r = res.result || {};
-      notify(
-        `检测完成：新增入队 ${r.new_enqueued || 0} 条，新建基线 ${r.baselines_set || 0} 个`,
-        'success'
-      );
+      const { message, type } = getPollNowToast(res.result);
+      notify(message, type);
       await onRefresh();
     } catch (err) {
       notify(err.message, 'error');

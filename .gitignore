@@ -8,7 +8,9 @@ venv/
 data/
 dist/
 build/
+release_out/
 *.spec
+!zidongbanyun.spec
 tools/ffmpeg/
 frontend/node_modules/
 frontend/dist/

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -43,6 +43,36 @@ function fmtDate(ts) {
 }
 
 const PAGE_SIZE = 60;
+const DEFAULT_FILTERS = {
+  creator_id: '',
+  target_browser_id: '',
+  selection_status: 'all',
+  keyword: '',
+  min_duration: '',
+  max_duration: '',
+  min_plays: '',
+  sort_by: 'newest_first',
+};
+
+function VideoCover({ url, title }) {
+  const [failed, setFailed] = useState(false);
+  if (!url || failed) {
+    return (
+      <div className="w-full h-full flex items-center justify-center text-[#8f9991] text-[12px]">
+        {failed ? '封面已过期' : '暂无封面'}
+      </div>
+    );
+  }
+  return (
+    <img
+      src={url}
+      alt={title}
+      loading="lazy"
+      className="w-full h-full object-cover"
+      onError={() => setFailed(true)}
+    />
+  );
+}
 
 export default function BacklogView({ isActive = true, profiles, initialBrowserId = '', onNavigate, notify }) {
   const [creators, setCreators] = useState([]);
@@ -52,14 +82,10 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
 
-  const [creatorId, setCreatorId] = useState('');
-  const [targetBrowserId, setTargetBrowserId] = useState(initialBrowserId);
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [keyword, setKeyword] = useState('');
-  const [minDuration, setMinDuration] = useState('');
-  const [maxDuration, setMaxDuration] = useState('');
-  const [minPlays, setMinPlays] = useState('');
-  const [sortBy, setSortBy] = useState('newest_first');
+  const [filters, setFilters] = useState(() => ({ ...DEFAULT_FILTERS, target_browser_id: initialBrowserId }));
+  const currentFilters = useRef(filters);
+  const previousBrowserId = useRef(initialBrowserId);
+  const lastVideoRequest = useRef(0);
   const [fetchCount, setFetchCount] = useState(50);
   const [viewMode, setViewMode] = useState('grid');
 
@@ -67,9 +93,16 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
   const [batchTarget, setBatchTarget] = useState('');
   const [dryRunState, setDryRunState] = useState(null);
 
-  useEffect(() => {
-    if (initialBrowserId) setTargetBrowserId(initialBrowserId);
-  }, [initialBrowserId]);
+  const {
+    creator_id: creatorId,
+    target_browser_id: targetBrowserId,
+    selection_status: statusFilter,
+    keyword,
+    min_duration: minDuration,
+    max_duration: maxDuration,
+    min_plays: minPlays,
+    sort_by: sortBy,
+  } = filters;
 
   const loadCreators = async () => {
     try {
@@ -80,52 +113,53 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
     }
   };
 
-  const loadVideos = async (targetPage = page) => {
+  const loadVideos = async (targetPage, query = currentFilters.current) => {
+    const requestId = ++lastVideoRequest.current;
+    const safePage = Math.max(1, targetPage);
     setLoading(true);
     try {
-      const safePage = Math.max(1, targetPage);
       const res = await api.listVideos({
-        creator_id: creatorId || undefined,
-        target_browser_id: targetBrowserId || undefined,
-        selection_status: statusFilter,
-        keyword,
-        min_duration: minDuration || undefined,
-        max_duration: maxDuration || undefined,
-        min_plays: minPlays || undefined,
-        sort_by: sortBy,
+        ...query,
         limit: PAGE_SIZE,
         offset: (safePage - 1) * PAGE_SIZE,
       });
+      if (requestId !== lastVideoRequest.current) return;
       setVideos(res.items || []);
       setTotal(res.total || 0);
+      setPage(safePage);
       setSelectedIds(new Set());
     } catch (err) {
-      notify(err.message, 'error');
+      if (requestId === lastVideoRequest.current) notify(err.message, 'error');
     } finally {
-      setLoading(false);
+      if (requestId === lastVideoRequest.current) setLoading(false);
     }
   };
 
+  const updateFilters = (patch, apply = false) => {
+    const next = { ...currentFilters.current, ...patch };
+    currentFilters.current = next;
+    setFilters(next);
+    if (apply) loadVideos(1, next);
+  };
+
   useEffect(() => {
-    if (isActive) {
-      loadCreators();
+    if (isActive) loadCreators();
+  }, [isActive, profiles]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const browserChanged = previousBrowserId.current !== initialBrowserId;
+    previousBrowserId.current = initialBrowserId;
+    if (initialBrowserId && browserChanged) {
+      updateFilters({ target_browser_id: initialBrowserId }, true);
+    } else {
       loadVideos(page);
     }
-  }, [isActive]);
-
-  useEffect(() => {
-    loadCreators();
-  }, [profiles]);
-
-  useEffect(() => {
-    setPage(1);
-    loadVideos(1);
-  }, [creatorId, targetBrowserId, statusFilter, sortBy]);
+  }, [isActive, initialBrowserId]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const goToPage = (nextPage) => {
     const clamped = Math.max(1, Math.min(totalPages, nextPage));
-    setPage(clamped);
     loadVideos(clamped);
   };
 
@@ -145,7 +179,12 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         if (prof) payload.profile_id = prof.id;
       }
       const res = await api.fetchHistory(payload);
-      notify(`拉取完成：新增 ${res.inserted} 条，更新 ${res.updated} 条`, 'success');
+      const fetched = res.fetched_raw ?? res.inserted + res.updated;
+      const summary = [`抓取 ${fetched} 条`, `新增 ${res.inserted} 条`, `更新 ${res.updated} 条`];
+      if (res.filtered_out > 0) summary.push(`按时长或竖屏条件过滤 ${res.filtered_out} 条`);
+      const failedCreators = res.errors?.length || 0;
+      if (failedCreators) summary.push(`${failedCreators} 位博主拉取失败`);
+      notify(`拉取完成：${summary.join('，')}`, failedCreators ? 'warn' : 'success');
       await loadVideos(1);
     } catch (err) {
       notify(err.message, 'error');
@@ -213,9 +252,9 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       const res = await api.enqueueVideos({ video_ids: ids, immediate });
       notify(
         immediate
-          ? `已将 ${res.created} 条视频加入立即发布队列`
+          ? `已将 ${res.created} 条视频加入立即发布队列${res.warning ? `。${res.warning}` : ''}`
           : `已标记 ${ids.length} 条为待发，将按窗口配额自动匀速发布`,
-        'success'
+        res.warning ? 'warn' : 'success'
       );
       await loadVideos(page);
     } catch (err) {
@@ -234,14 +273,14 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
           <h1 className="text-[28px] font-bold tracking-tight leading-tight">历史存量视频库</h1>
           <p className="text-[13px] text-[var(--muted)] mt-1 t2y-mono">{total} 条作品</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <input
             type="number"
             min="10"
             max="500"
             value={fetchCount}
             onChange={(e) => setFetchCount(e.target.value)}
-            className="input-field w-20 t2y-mono text-center"
+            className="input-field max-w-20 t2y-mono text-center"
             aria-label="拉取条数"
           />
           <button
@@ -258,12 +297,12 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
 
       {/* Filters Panel: Clean 2 rows × 4 columns */}
       <section className="panel panel-body space-y-3">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 min-[400px]:grid-cols-2 lg:grid-cols-4 gap-3 [&>div]:min-w-0">
           <div className="space-y-1">
             <label className="block text-[11.5px] font-medium text-[var(--muted)]">博主</label>
             <select
               value={creatorId}
-              onChange={(e) => setCreatorId(e.target.value)}
+              onChange={(e) => updateFilters({ creator_id: e.target.value }, true)}
               className="input-field"
             >
               <option value="">全部博主</option>
@@ -279,7 +318,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <label className="block text-[11.5px] font-medium text-[var(--muted)]">窗口</label>
             <select
               value={targetBrowserId}
-              onChange={(e) => setTargetBrowserId(e.target.value)}
+              onChange={(e) => updateFilters({ target_browser_id: e.target.value }, true)}
               className="input-field"
             >
               <option value="">全部窗口</option>
@@ -295,7 +334,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <label className="block text-[11.5px] font-medium text-[var(--muted)]">状态</label>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => updateFilters({ selection_status: e.target.value }, true)}
               className="input-field"
             >
               <option value="all">全部状态</option>
@@ -310,7 +349,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <label className="block text-[11.5px] font-medium text-[var(--muted)]">排序</label>
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              onChange={(e) => updateFilters({ sort_by: e.target.value }, true)}
               className="input-field"
             >
               <option value="newest_first">最新优先</option>
@@ -325,7 +364,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               <Search className="w-3.5 h-3.5 text-[var(--subtle)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 value={keyword}
-                onChange={(e) => setKeyword(e.target.value)}
+                onChange={(e) => updateFilters({ keyword: e.target.value })}
                 onKeyDown={(e) => e.key === 'Enter' && loadVideos(1)}
                 placeholder="搜索标题 / 博主"
                 className="input-field pl-8"
@@ -339,7 +378,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               type="number"
               min="0"
               value={minDuration}
-              onChange={(e) => setMinDuration(e.target.value)}
+              onChange={(e) => updateFilters({ min_duration: e.target.value })}
               placeholder="不限"
               className="input-field t2y-mono"
             />
@@ -351,7 +390,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               type="number"
               min="0"
               value={maxDuration}
-              onChange={(e) => setMaxDuration(e.target.value)}
+              onChange={(e) => updateFilters({ max_duration: e.target.value })}
               placeholder="不限"
               className="input-field t2y-mono"
             />
@@ -363,15 +402,15 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               type="number"
               min="0"
               value={minPlays}
-              onChange={(e) => setMinPlays(e.target.value)}
+              onChange={(e) => updateFilters({ min_plays: e.target.value })}
               placeholder="不限"
               className="input-field t2y-mono"
             />
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--line)]">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--line)]">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => loadVideos(1)}
@@ -387,19 +426,11 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               keyword ||
               minDuration ||
               maxDuration ||
-              minPlays) && (
+              minPlays ||
+              sortBy !== 'newest_first') && (
               <button
                 type="button"
-                onClick={() => {
-                  setCreatorId('');
-                  setTargetBrowserId('');
-                  setStatusFilter('all');
-                  setKeyword('');
-                  setMinDuration('');
-                  setMaxDuration('');
-                  setMinPlays('');
-                  setSortBy('newest_first');
-                }}
+                onClick={() => updateFilters(DEFAULT_FILTERS, true)}
                 className="btn-ghost btn-compact"
               >
                 重置
@@ -451,18 +482,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
                   onClick={() => toggleSelect(v.id)}
                   className="relative aspect-[9/16] bg-[#1e2220] overflow-hidden cursor-pointer select-none"
                 >
-                  {v.cover_url ? (
-                    <img
-                      src={v.cover_url}
-                      alt={v.title}
-                      loading="lazy"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[#8f9991] text-[12px]">
-                      暂无封面
-                    </div>
-                  )}
+                  <VideoCover key={v.cover_url} url={v.cover_url} title={v.title} />
                   <input
                     type="checkbox"
                     checked={selected}
@@ -605,7 +625,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       {/* Sticky Floating Bulk Action Capsule */}
       {selectedIds.size > 0 && (
         <div className="sticky bottom-3 z-20 flex justify-center">
-          <div className="t2y-enter flex flex-wrap items-center gap-2 px-3 py-2 rounded-[14px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-lg">
+          <div className="t2y-enter flex flex-wrap items-center gap-2 min-w-0 max-w-full px-3 py-2 rounded-[14px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-lg">
             <strong className="t2y-mono text-[12px] px-1.5">已选 {selectedIds.size} 条</strong>
             <button type="button" onClick={selectAll} className="btn-ghost btn-compact">
               全选
@@ -622,11 +642,11 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               跳过
             </button>
 
-            <div className="flex items-center gap-1 border-l border-[var(--line)] pl-2">
+            <div className="flex flex-wrap items-center gap-1 min-w-0 border-l border-[var(--line)] pl-2">
               <select
                 value={batchTarget}
                 onChange={(e) => setBatchTarget(e.target.value)}
-                className="input-field min-h-[28px] py-0.5 w-36 text-[12px]"
+                className="input-field min-h-[28px] py-0.5 max-w-36 text-[12px]"
               >
                 <option value="">改目标窗口…</option>
                 {profiles.map((p) => (

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import pytest
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from backend.adapters.browser_base import BrowserAdapter, BrowserProfileInfo, BrowserSessionInfo
+from backend.api.ws_logs import websocket_events
 from backend.app import create_app
 from backend.services.youtube_uploader import (
     AccountCheckResult,
@@ -33,6 +39,29 @@ class MockBitBrowserAdapter(BrowserAdapter):
 
     async def close_profile(self, browser_id: str) -> bool:
         return True
+
+
+@pytest.mark.asyncio
+async def test_websocket_disconnect_unsubscribes_while_event_queue_is_idle(tmp_path: Path):
+    app = create_app(data_dir=tmp_path)
+    log_bus = app.state.ctx.log_bus
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    socket = WebSocket({"type": "websocket", "app": app}, incoming.get, outgoing.put)
+
+    handler = asyncio.create_task(websocket_events(socket))
+    try:
+        assert (await asyncio.wait_for(outgoing.get(), timeout=1))["type"] == "websocket.accept"
+        assert (await asyncio.wait_for(outgoing.get(), timeout=1))["type"] == "websocket.send"
+        assert len(log_bus._subscribers) == 1
+        incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+
+        await asyncio.wait_for(handler, timeout=1)
+        assert not log_bus._subscribers
+    finally:
+        handler.cancel()
+        await asyncio.gather(handler, return_exceptions=True)
 
 
 def test_classify_studio_page_all_three_states():
@@ -210,11 +239,21 @@ def test_fastapi_full_workflow_and_websocket(tmp_path: Path, monkeypatch):
         assert imp.status_code == 200
 
         # Error screenshot serving
-        shot = app.state.ctx.data_dirs["error_screenshots"] / "err_sample.png"
-        shot.write_bytes(b"\x89PNG\r\n\x1a\n")
-        shot_resp = client.get("/api/tasks/screenshots/err_sample.png")
+        shot = app.state.ctx.data_dirs["error_screenshots"] / "err_截图 sample.png"
+        Image.new("RGB", (2, 2)).save(shot)
+        shot_resp = client.get(f"/api/tasks/screenshots/{quote(shot.name)}")
         assert shot_resp.status_code == 200
         assert shot_resp.headers["content-type"] == "image/png"
+        assert shot_resp.content == shot.read_bytes()
+        assert client.get("/api/tasks/screenshots/missing.png").status_code == 404
+
+        local = app.state.ctx.db.create_publish_task(
+            target_browser_id="bit_101", tiktok_video_id="local:retry", source_mode="local",
+        )
+        task_url = f"/api/tasks/{local['id']}"
+        assert client.post(f"{task_url}/cancel").json()["task"]["status"] == "cancelled"
+        assert client.get("/api/tasks/history").json()["items"][0]["id"] == local["id"]
+        assert client.post(f"{task_url}/retry").json()["task"]["status"] == "pending"
 
         # Logs & export
         logs_resp = client.get("/api/tasks/logs")
@@ -257,6 +296,123 @@ def test_fastapi_full_workflow_and_websocket(tmp_path: Path, monkeypatch):
             files={"file": ("bad.txt", b"hello", "text/plain")},
         )
         assert bad_up.status_code == 400
+
+
+def test_fetch_history_reports_raw_and_filtered_counts(tmp_path: Path, monkeypatch):
+    from backend.services import tiktok_service
+
+    candidates = {
+        "first": [
+            {"video_id": "short", "duration": 30, "width": 1080, "height": 1920},
+            {"video_id": "long", "duration": 181, "width": 1080, "height": 1920},
+            {"video_id": "wide_and_long", "duration": 190, "width": 1920, "height": 1080},
+        ],
+        "second": [
+            {"video_id": "wide", "duration": 30, "width": 1920, "height": 1080},
+        ],
+    }
+    monkeypatch.setattr(
+        tiktok_service, "_extract_via_playwright_cdp",
+        lambda username, sec_uid, count, endpoint: candidates[username],
+    )
+    app = create_app(
+        data_dir=tmp_path / "data",
+        browser_adapter_factory=lambda _s: MockBitBrowserAdapter(),
+    )
+    app.state.ctx.db.update_settings({"shorts_vertical_only": True, "shorts_max_duration": 180})
+
+    with TestClient(app) as client:
+        profile_id = client.post("/api/profiles/sync-bitbrowser").json()["items"][0]["id"]
+        response = client.post(
+            "/api/tiktok/secuid/bind",
+            json={
+                "profile_id": profile_id,
+                "creators": [
+                    {"sec_uid": "MS4w_TEST_1", "username": "first"},
+                    {"sec_uid": "MS4w_TEST_2", "username": "second"},
+                ],
+            },
+        )
+        assert response.status_code == 200
+
+        payload = {"profile_id": profile_id, "count": 20}
+        first = client.post("/api/tiktok/history/fetch", json=payload)
+        assert first.status_code == 200
+        assert first.json() == {
+            "inserted": 1, "updated": 0, "fetched_raw": 4, "filtered_out": 3, "errors": [],
+        }
+        second = client.post("/api/tiktok/history/fetch", json=payload)
+        assert second.status_code == 200
+        assert second.json() == {
+            "inserted": 0, "updated": 1, "fetched_raw": 4, "filtered_out": 3, "errors": [],
+        }
+        videos = client.get("/api/tiktok/videos").json()["items"]
+        assert [video["tiktok_video_id"] for video in videos] == ["short"]
+
+        def partial_fetch(username, sec_uid, count, endpoint):
+            if username == "first":
+                raise RuntimeError("creator unavailable")
+            return candidates[username]
+
+        monkeypatch.setattr(tiktok_service, "_extract_via_playwright_cdp", partial_fetch)
+        monkeypatch.setattr(tiktok_service, "_extract_via_ytdlp", lambda *args, **kwargs: [])
+        monkeypatch.setattr(tiktok_service, "_extract_via_web_api", lambda *args, **kwargs: [])
+        partial = client.post("/api/tiktok/history/fetch", json=payload)
+        assert partial.status_code == 200
+        assert partial.json()["fetched_raw"] == partial.json()["filtered_out"] == 1
+        assert len(partial.json()["errors"]) == 1
+
+
+def test_immediate_enqueue_reports_daily_limit_and_handles_mixed_targets(tmp_path: Path):
+    app = create_app(data_dir=tmp_path / "data")
+    db = app.state.ctx.db
+    db.upsert_profile({"browser_id": "limited", "name": "满额窗口", "daily_total_limit": 2})
+    db.upsert_profile({"browser_id": "available", "name": "可用窗口", "daily_total_limit": 1})
+    db.upsert_videos(
+        [
+            {"video_id": "blocked-video", "target_browser_id": "limited"},
+            {"video_id": "available-video", "target_browser_id": "available"},
+        ],
+        default_target_browser_id="",
+    )
+    with TestClient(app) as client:
+        published = db.create_publish_task(
+            target_browser_id="limited", tiktok_video_id="published-today", source_mode="realtime",
+        )
+        db.mark_task_published(published["id"], youtube_url="https://youtu.be/published-today")
+        local = db.create_publish_task(
+            target_browser_id="limited", tiktok_video_id="local:in-progress", source_mode="local",
+        )
+        assert db.pick_next_pending_task(set())["id"] == local["id"]
+        rows = client.get("/api/tiktok/videos").json()["items"]
+        ids = {row["tiktok_video_id"]: row["id"] for row in rows}
+
+        blocked = client.post(
+            "/api/tiktok/videos/enqueue", json={"video_ids": [ids["blocked-video"]], "immediate": True},
+        )
+        assert blocked.status_code == 400
+        assert "窗口「满额窗口」已达今日发布总上限（2/2）" in blocked.json()["detail"]
+
+        mixed = client.post(
+            "/api/tiktok/videos/enqueue",
+            json={"video_ids": [ids["blocked-video"], ids["available-video"]], "immediate": True},
+        )
+        assert mixed.status_code == 200
+        assert mixed.json() == {"created": 1, "skipped": 1, "warning": blocked.json()["detail"]}
+        tasks = client.get("/api/tasks/queue").json()["items"]
+        assert {task["tiktok_video_id"] for task in tasks} == {"local:in-progress", "available-video"}
+        videos = client.get("/api/tiktok/videos").json()["items"]
+        assert {video["tiktok_video_id"]: video["selection_status"] for video in videos} == {
+            "blocked-video": "unselected",
+            "available-video": "queued",
+        }
+
+        queued = client.post(
+            "/api/tiktok/videos/enqueue", json={"video_ids": [ids["blocked-video"]], "immediate": False},
+        )
+        assert queued.status_code == 200
+        assert queued.json() == {"created": 1, "skipped": 0}
+        assert len(client.get("/api/tasks/queue").json()["items"]) == 2
 
 
 def test_windowed_mode_uvicorn_does_not_crash_when_stdio_none(tmp_path: Path, monkeypatch):

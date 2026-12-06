@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -14,8 +17,24 @@ from backend.adapters.browser_base import (
 )
 
 
+RECENT_PROFILE_CLOSE_SECONDS = 12.0
+
+
+@dataclass
+class _ProfileLifecycle:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    close_requested_at: float | None = None
+    session: BrowserSessionInfo | None = None
+    is_headless: bool = False
+
+
 class BitBrowserAdapter(BrowserAdapter):
     """Adapter for BitBrowser local API (default http://127.0.0.1:54345)."""
+
+    # Scheduler and API requests construct separate adapters on the same event loop.
+    _profile_lifecycles: WeakKeyDictionary[
+        asyncio.AbstractEventLoop, dict[tuple[str, str], _ProfileLifecycle]
+    ] = WeakKeyDictionary()
 
     def __init__(
         self,
@@ -115,6 +134,89 @@ class BitBrowserAdapter(BrowserAdapter):
         headless: bool | None = None,
     ) -> BrowserSessionInfo:
         use_headless = self.default_headless if headless is None else bool(headless)
+        lifecycle = self._profile_lifecycle(browser_id)
+        async with lifecycle.lock:
+            # Fast path: reuse an already-warm session of the same mode (0 extra /browser/open calls!)
+            if lifecycle.session is not None and not args:
+                if lifecycle.is_headless == use_headless:
+                    if await self._is_session_alive(browser_id, lifecycle.session):
+                        return lifecycle.session
+                    lifecycle.session = None
+                    lifecycle.is_headless = False
+                elif lifecycle.is_headless and not use_headless:
+                    # Switching from background headless to manual visible window: close headless first
+                    try:
+                        await self._post("/browser/close", {"id": browser_id})
+                        lifecycle.close_requested_at = asyncio.get_running_loop().time()
+                    except BrowserAdapterError:
+                        pass
+                    lifecycle.session = None
+                    lifecycle.is_headless = False
+
+            close_requested_at = self._recent_close_time(lifecycle)
+            if close_requested_at is not None:
+                await self._wait_for_profile_shutdown(browser_id, close_requested_at)
+            lifecycle.close_requested_at = None
+            session = await self._open_profile(browser_id, args, headless=use_headless)
+            lifecycle.session = session
+            lifecycle.is_headless = use_headless
+            return session
+
+    async def _is_session_alive(self, browser_id: str, session: BrowserSessionInfo) -> bool:
+        """Fast check whether a cached CDP session is still running (avoids calling /browser/open)."""
+        http_addr = (session.http_endpoint or "").strip()
+        if http_addr:
+            url = http_addr if http_addr.startswith("http") else f"http://{http_addr}"
+            try:
+                async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+                    resp = await client.get(f"{url.rstrip('/')}/json/version")
+                    if resp.status_code == 200 and resp.json().get("webSocketDebuggerUrl"):
+                        return True
+            except Exception:
+                return False
+        try:
+            data = await self._post("/browser/pids/all", {}, timeout=2.0)
+            pids = data.get("data") or {}
+            return isinstance(pids, dict) and browser_id in pids
+        except BrowserAdapterError:
+            return False
+
+    def _profile_lifecycle(self, browser_id: str) -> _ProfileLifecycle:
+        states = self._profile_lifecycles.setdefault(asyncio.get_running_loop(), {})
+        return states.setdefault((self.base_url, browser_id), _ProfileLifecycle())
+
+    @staticmethod
+    def _recent_close_time(lifecycle: _ProfileLifecycle) -> float | None:
+        closed_at = lifecycle.close_requested_at
+        if closed_at is not None and asyncio.get_running_loop().time() - closed_at <= RECENT_PROFILE_CLOSE_SECONDS:
+            return closed_at
+        return None
+
+    async def _wait_for_profile_shutdown(self, browser_id: str, close_requested_at: float) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 6.0
+        while True:
+            try:
+                data = await self._post("/browser/pids/all", {}, timeout=1.0)
+                pids = data.get("data") or {}
+                if not isinstance(pids, dict):
+                    break
+                if browser_id not in pids:
+                    # The PID can disappear slightly before the profile data finishes flushing.
+                    await asyncio.sleep(0.25)
+                    return
+            except BrowserAdapterError:
+                # Older API versions may not support querying PIDs.
+                break
+            if loop.time() >= deadline:
+                raise BrowserAdapterError(f"比特浏览器窗口 {browser_id} 仍在关闭，请稍后重新启动。")
+            await asyncio.sleep(0.25)
+        await asyncio.sleep(max(0.0, close_requested_at + 1.0 - loop.time()))
+
+    async def _open_profile(
+        self, browser_id: str, args: list[str] | None, *, headless: bool | None
+    ) -> BrowserSessionInfo:
+        use_headless = self.default_headless if headless is None else bool(headless)
         base_args = list(args or [])
 
         async def _call_open(launch_args: list[str], ignore_default_urls: bool) -> dict[str, Any]:
@@ -149,6 +251,10 @@ class BitBrowserAdapter(BrowserAdapter):
                     break
                 except BrowserAdapterError as exc:
                     last_exc = exc
+                    msg = str(exc)
+                    # Do not retry alternate launch flags on quota/permission/not-found errors
+                    if any(k in msg for k in ("上限", "limit", "不存在", "未找到", "无法连接")):
+                        raise
                     continue
             if data is None:
                 assert last_exc is not None
@@ -184,18 +290,48 @@ class BitBrowserAdapter(BrowserAdapter):
             raise BrowserAdapterError(f"无法从调试端口 {http_addr} 获取 CDP WebSocket URL: {exc}") from exc
 
     async def close_profile(self, browser_id: str) -> bool:
+        lifecycle = self._profile_lifecycle(browser_id)
+        async with lifecycle.lock:
+            lifecycle.session = None
+            lifecycle.is_headless = False
+            try:
+                await self._post("/browser/close", {"id": browser_id})
+                lifecycle.close_requested_at = asyncio.get_running_loop().time()
+                return True
+            except BrowserAdapterError:
+                return False
+
+    @classmethod
+    async def close_all_managed_headless_sessions(cls) -> None:
+        """Close all warm headless BitBrowser sessions started by this app (called on shutdown)."""
         try:
-            await self._post("/browser/close", {"id": browser_id})
-            return True
-        except BrowserAdapterError:
-            return False
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        states = dict(cls._profile_lifecycles.get(loop) or {})
+        for (base_url, browser_id), lifecycle in states.items():
+            if lifecycle.session is not None and lifecycle.is_headless:
+                try:
+                    # Parse host/port from base_url
+                    host_port = base_url.split("://", 1)[-1].rstrip("/")
+                    host, _, port_s = host_port.partition(":")
+                    adapter = cls(host=host or "127.0.0.1", port=int(port_s or 54345), timeout=5.0)
+                    await adapter.close_profile(browser_id)
+                except Exception:
+                    lifecycle.session = None
+                    lifecycle.is_headless = False
 
     async def list_alive_profile_ids(self) -> list[str]:
         try:
             data = await self._post("/browser/pids/all", {}, timeout=10.0)
             body = data.get("data") or {}
             if isinstance(body, dict):
-                return [str(k) for k in body.keys() if k]
+                states = self._profile_lifecycles.get(asyncio.get_running_loop(), {})
+                closing = {
+                    browser_id for (endpoint, browser_id), lifecycle in states.items()
+                    if endpoint == self.base_url and self._recent_close_time(lifecycle) is not None
+                }
+                return [str(key) for key in body if key and str(key) not in closing]
             return []
         except BrowserAdapterError:
             return []

@@ -1,0 +1,100 @@
+name: Build & Release Windows Desktop App
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (without leading v, e.g. 1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}".Trim().TrimStart('v', 'V')
+            $tag = "v$ver"
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+            $ver = $tag.TrimStart('v', 'V')
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "asset_name=T2Y-windows-x64-$tag.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Stamp APP_VERSION in backend/version.py
+        shell: pwsh
+        run: |
+          $path = "backend/version.py"
+          $content = Get-Content -Raw -Encoding UTF8 $path
+          $updated = [regex]::Replace($content, 'APP_VERSION\s*=\s*"[^"]+"', 'APP_VERSION = "${{ steps.meta.outputs.version }}"')
+          Set-Content -Path $path -Value $updated -Encoding UTF8 -NoNewline
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build React frontend
+        shell: pwsh
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies & run pytest
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+          pytest -q
+
+      - name: Package T2Y Windows desktop app (PyInstaller)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean zidongbanyun.spec
+          if (Test-Path "dist/zidongbanyun/data") { Remove-Item -Recurse -Force "dist/zidongbanyun/data" }
+          if (Test-Path "dist/zidongbanyun/tools") { Remove-Item -Recurse -Force "dist/zidongbanyun/tools" }
+
+      - name: Archive release zip & generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          $zipPath = "release_out/${{ steps.meta.outputs.asset_name }}"
+          Compress-Archive -Path "dist/zidongbanyun" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ steps.meta.outputs.asset_name }}" | Set-Content -Path "release_out/SHA256SUMS.txt" -Encoding ASCII
+          Get-ChildItem release_out
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: T2Y ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release_out/${{ steps.meta.outputs.asset_name }}
+            release_out/SHA256SUMS.txt

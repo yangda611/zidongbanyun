@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from backend.api.state import AppContext, get_ctx
+from backend.db.database import TaskRetryConflict
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
@@ -80,22 +81,18 @@ def retry_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, An
         raise HTTPException(status_code=404, detail="任务不存在")
     if task["status"] == "published":
         raise HTTPException(status_code=400, detail="已发布成功的任务无需重试")
-    updated = ctx.db.update_task(
-        task_id,
-        status="pending",
-        progress=0.0,
-        stage_message="人工重试排队中",
-        retry_count=0,
-        error_message="",
-    )
+    try:
+        updated = ctx.scheduler.retry_task_execution(task_id)
+    except TaskRetryConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=409, detail="任务正在等待 YouTube 发布确认或已发布，请刷新后查看状态")
     ctx.log_bus.info(
         f"任务 #{task_id} 已重新加入队列等待执行",
         browser_id=task["target_browser_id"],
         task_id=task_id,
         module="queue",
     )
-    if updated:
-        ctx.log_bus.broadcast_event("task_progress", updated)
     return {"task": updated}
 
 
@@ -104,16 +101,15 @@ def cancel_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, A
     task = ctx.db.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    ctx.scheduler.cancel_task_execution(task_id)
-    updated = ctx.db.update_task(task_id, status="cancelled", stage_message="已手动取消")
+    updated = ctx.scheduler.cancel_task_execution(task_id)
+    if not updated:
+        raise HTTPException(status_code=409, detail="任务已提交至 YouTube 或已发布，无法取消，请刷新后查看状态")
     ctx.log_bus.warn(
         f"任务 #{task_id} 已手动取消",
         browser_id=task["target_browser_id"],
         task_id=task_id,
         module="queue",
     )
-    if updated:
-        ctx.log_bus.broadcast_event("task_progress", updated)
     return {"task": updated}
 
 
@@ -134,9 +130,9 @@ def prioritize_task(task_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[st
 
 @router.get("/screenshots/{filename}")
 def get_error_screenshot(filename: str, ctx: AppContext = Depends(get_ctx)) -> FileResponse:
-    safe_name = Path(filename).name
-    target = (ctx.data_dirs["error_screenshots"] / safe_name).resolve()
-    if not str(target).startswith(str(ctx.data_dirs["error_screenshots"].resolve())) or not target.is_file():
+    screenshot_dir = ctx.data_dirs["error_screenshots"].resolve()
+    target = (screenshot_dir / Path(filename).name).resolve()
+    if not target.is_relative_to(screenshot_dir) or not target.is_file():
         raise HTTPException(status_code=404, detail="错误截图不存在")
     return FileResponse(str(target), media_type="image/png")
 

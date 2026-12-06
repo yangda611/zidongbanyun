@@ -36,12 +36,6 @@ export const api = {
   dispatchBacklog: () => request('/api/tasks/scheduler/dispatch-backlog', { method: 'POST' }),
 
   // Logs
-  getLogs: (params = {}) => {
-    const qs = new URLSearchParams(
-      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
-    ).toString();
-    return request(`/api/tasks/logs${qs ? `?${qs}` : ''}`);
-  },
   clearLogs: () => request('/api/tasks/logs/clear', { method: 'POST' }),
   exportLogsUrl: () => '/api/tasks/logs/export',
 
@@ -96,8 +90,9 @@ export const api = {
   cancelTask: (id) => request(`/api/tasks/${id}/cancel`, { method: 'POST' }),
   prioritizeTask: (id) => request(`/api/tasks/${id}/prioritize`, { method: 'POST' }),
   screenshotUrl: (path) => {
-    if (!path) return '';
-    const name = path.split(/[\\/]/).pop();
+    if (typeof path !== 'string') return '';
+    const name = path.trim().split(/[\\/]/).pop();
+    if (!name || name === '.' || name === '..') return '';
     return `/api/tasks/screenshots/${encodeURIComponent(name)}`;
   },
 
@@ -147,9 +142,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
+  getHealth: () => request('/api/health'),
   getFfmpegStatus: () => request('/api/settings/ffmpeg-status'),
   installFfmpeg: () => request('/api/settings/install-ffmpeg', { method: 'POST' }),
   cleanupCache: () => request('/api/settings/cleanup-cache', { method: 'POST' }),
+  checkUpdate: (repo = '') => {
+    const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
+    return request(`/api/settings/update/check${qs}`);
+  },
+  applyUpdate: (payload = {}) =>
+    request('/api/settings/update/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function createEventsSocket(onEvent) {

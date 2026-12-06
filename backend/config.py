@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from backend.version import DEFAULT_UPDATE_REPO
+
 
 def get_app_root() -> Path:
     """Return portable application root directory (supports PyInstaller frozen EXE)."""
@@ -146,6 +148,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",
     "minimize_to_tray": True,
     "auto_start": False,
+    "auto_check_update": True,
+    "update_repo": DEFAULT_UPDATE_REPO,
 }
 
 

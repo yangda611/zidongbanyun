@@ -22,6 +22,24 @@ def local_today_prefix() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
+RUNNING_TASK_STATUSES = ("downloading", "deduping", "uploading")
+COMPLETED_LOCAL_DATE_SQL = "COALESCE(date(completed_at, 'localtime'), local_date)"
+PUBLISH_SLOTS_SQL = f"""
+    (status IN ('downloading', 'deduping', 'uploading') OR (
+        (status = 'published' OR submission_uncertain = 1) AND {COMPLETED_LOCAL_DATE_SQL} = :day
+    ))
+"""
+
+
+class DailyPublishLimitReached(RuntimeError):
+    def __init__(self, profile_name: str, used: int, limit: int):
+        super().__init__(f"窗口「{profile_name}」已达今日发布总上限（{used}/{limit}），请明日再试")
+
+
+class TaskRetryConflict(RuntimeError):
+    pass
+
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
@@ -131,6 +149,7 @@ CREATE TABLE IF NOT EXISTS publish_tasks (
     youtube_url TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
     error_screenshot_path TEXT NOT NULL DEFAULT '',
+    submission_uncertain INTEGER NOT NULL DEFAULT 0,
     local_date TEXT NOT NULL DEFAULT '',
     scheduled_at TEXT,
     started_at TEXT,
@@ -142,6 +161,7 @@ CREATE TABLE IF NOT EXISTS publish_tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status_priority ON publish_tasks(status, priority DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_tasks_browser_date ON publish_tasks(target_browser_id, local_date, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_browser_video ON publish_tasks(target_browser_id, tiktok_video_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS published_guard (
     target_browser_id TEXT NOT NULL,
@@ -186,6 +206,12 @@ class Database:
     def _init_schema(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(publish_tasks)")}
+            if "submission_uncertain" not in columns:
+                conn.execute(
+                    "ALTER TABLE publish_tasks ADD COLUMN submission_uncertain INTEGER NOT NULL DEFAULT 0"
+                )
 
     # ------------------------------------------------------------------
     # Settings
@@ -960,8 +986,16 @@ class Database:
                       SELECT 1 FROM publish_tasks t
                       WHERE t.target_browser_id = v.target_browser_id
                         AND t.tiktok_video_id = v.tiktok_video_id
-                        AND t.status IN ('pending', 'downloading', 'deduping', 'uploading')
+                        AND (t.status IN ('pending', 'downloading', 'deduping', 'uploading')
+                             OR t.submission_uncertain = 1)
                   )
+                  AND COALESCE((
+                      SELECT t.status FROM publish_tasks t
+                      WHERE t.target_browser_id = v.target_browser_id
+                        AND t.tiktok_video_id = v.tiktok_video_id
+                      ORDER BY t.id DESC
+                      LIMIT 1
+                  ), '') NOT IN ('failed', 'cancelled')
                 ORDER BY {order_sql}
                 LIMIT 1
                 """,
@@ -1005,11 +1039,20 @@ class Database:
         priority: int = 50,
         max_retries: int = 3,
         local_date: str | None = None,
+        immediate: bool = False,
     ) -> dict[str, Any] | None:
-        """Create a publish task if not already published and not actively queued."""
+        """Create a task if the video is eligible for a new upload."""
         now = utc_now_iso()
         day = local_date or local_today_prefix()
         with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if immediate:
+                profiles = self._profile_publish_limits(conn, day, browser_id=target_browser_id)
+                if profiles and profiles[0]["daily_used"] >= profiles[0]["daily_total_limit"]:
+                    profile = profiles[0]
+                    raise DailyPublishLimitReached(
+                        profile["name"] or target_browser_id, profile["daily_used"], profile["daily_total_limit"]
+                    )
             if conn.execute(
                 "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?",
                 (target_browser_id, tiktok_video_id),
@@ -1019,11 +1062,23 @@ class Database:
                 """
                 SELECT 1 FROM publish_tasks
                 WHERE target_browser_id = ? AND tiktok_video_id = ?
-                  AND status IN ('pending', 'downloading', 'deduping', 'uploading')
+                  AND (status IN ('pending', 'downloading', 'deduping', 'uploading')
+                       OR submission_uncertain = 1)
                 """,
                 (target_browser_id, tiktok_video_id),
             ).fetchone():
                 return None
+            if source_mode == "local":
+                latest = conn.execute(
+                    """
+                    SELECT status FROM publish_tasks
+                    WHERE target_browser_id = ? AND tiktok_video_id = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (target_browser_id, tiktok_video_id),
+                ).fetchone()
+                if latest and latest["status"] == "cancelled":
+                    return None
 
             cur = conn.execute(
                 """
@@ -1050,6 +1105,11 @@ class Database:
                     now,
                 ),
             )
+            if immediate and video_id is not None:
+                conn.execute(
+                    "UPDATE videos SET selection_status = 'queued', updated_at = ? WHERE id = ?",
+                    (now, video_id),
+                )
             tid = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (tid,)).fetchone()
             return dict(row)
@@ -1077,41 +1137,57 @@ class Database:
                 ).fetchone()
             return dict(row) if row else None
 
-    def recover_interrupted_tasks(self) -> int:
-        """Reset tasks left in active execution states after an unexpected shutdown/crash."""
+    def recover_interrupted_tasks(self, task_ids: list[int] | None = None) -> int:
+        """Requeue interrupted executions, optionally for the workers just drained by stop."""
         now = utc_now_iso()
+        where = "status IN ('downloading', 'deduping', 'uploading')"
+        stage_message = "上次运行异常中断，已自动恢复排队" if task_ids is None else "调度已停止，任务已恢复排队"
+        params: list[Any] = [stage_message, now]
+        if task_ids is not None:
+            if not task_ids:
+                return 0
+            where += f" AND id IN ({','.join('?' for _ in task_ids)})"
+            params.extend(task_ids)
         with self.session() as conn:
             cur = conn.execute(
-                """
+                f"""
                 UPDATE publish_tasks
                 SET status = 'pending',
                     progress = 0,
-                    stage_message = '上次运行异常中断，已自动恢复排队',
+                    stage_message = ?,
+                    started_at = NULL,
                     updated_at = ?
-                WHERE status IN ('downloading', 'deduping', 'uploading')
+                WHERE {where}
                 """,
-                (now,),
+                params,
             )
             return int(cur.rowcount or 0)
 
+    @staticmethod
+    def _get_task(conn: sqlite3.Connection, task_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT t.*, p.name AS profile_name, p.account_channel_name
+            FROM publish_tasks t
+            LEFT JOIN browser_profiles p ON p.browser_id = t.target_browser_id
+            WHERE t.id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        task = dict(row)
+        task["dedup_used"] = bool(task["dedup_used"])
+        task["submission_uncertain"] = bool(task["submission_uncertain"])
+        return task
+
     def get_task(self, task_id: int) -> dict[str, Any] | None:
         with self.session() as conn:
-            row = conn.execute(
-                """
-                SELECT t.*, p.name AS profile_name, p.account_channel_name
-                FROM publish_tasks t
-                LEFT JOIN browser_profiles p ON p.browser_id = t.target_browser_id
-                WHERE t.id = ?
-                """,
-                (task_id,),
-            ).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            d["dedup_used"] = bool(d["dedup_used"])
-            return d
+            return self._get_task(conn, task_id)
 
-    def update_task(self, task_id: int, **fields: Any) -> dict[str, Any] | None:
+    def update_task(
+        self, task_id: int, *, expected_statuses: tuple[str, ...] | None = None, **fields: Any
+    ) -> dict[str, Any] | None:
         if not fields:
             return self.get_task(task_id)
         allowed = {
@@ -1129,6 +1205,7 @@ class Database:
             "youtube_url",
             "error_message",
             "error_screenshot_path",
+            "submission_uncertain",
             "started_at",
             "completed_at",
         }
@@ -1137,7 +1214,7 @@ class Database:
         for k, v in fields.items():
             if k not in allowed:
                 continue
-            if k == "dedup_used":
+            if k in {"dedup_used", "submission_uncertain"}:
                 v = 1 if v else 0
             sets.append(f"{k} = ?")
             vals.append(v)
@@ -1146,9 +1223,51 @@ class Database:
         sets.append("updated_at = ?")
         vals.append(utc_now_iso())
         vals.append(task_id)
+        where = "id = ?"
+        if expected_statuses is not None:
+            where += f" AND status IN ({','.join('?' for _ in expected_statuses)})"
+            vals.extend(expected_statuses)
         with self.session() as conn:
-            conn.execute(f"UPDATE publish_tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        return self.get_task(task_id)
+            cur = conn.execute(f"UPDATE publish_tasks SET {', '.join(sets)} WHERE {where}", vals)
+            return self._get_task(conn, task_id) if cur.rowcount else None
+
+    def retry_publish_task(self, task_id: int) -> dict[str, Any] | None:
+        with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            task = self._get_task(conn, task_id)
+            if not task or task["status"] == "published":
+                return None
+            video_key = (task["target_browser_id"], task["tiktok_video_id"])
+            if conn.execute(
+                "SELECT 1 FROM published_guard WHERE target_browser_id = ? AND tiktok_video_id = ?", video_key
+            ).fetchone():
+                raise TaskRetryConflict("该视频已在此窗口发布，无需重试")
+            conflict = conn.execute(
+                """
+                SELECT submission_uncertain FROM publish_tasks
+                WHERE target_browser_id = ? AND tiktok_video_id = ? AND id != ?
+                  AND (status IN ('pending', 'downloading', 'deduping', 'uploading')
+                       OR submission_uncertain = 1)
+                ORDER BY submission_uncertain DESC
+                LIMIT 1
+                """,
+                (*video_key, task_id),
+            ).fetchone()
+            if conflict and conflict["submission_uncertain"]:
+                raise TaskRetryConflict("此视频有待核实的发布结果，请先在发布历史处理对应任务")
+            if conflict:
+                raise TaskRetryConflict("同一窗口已有此视频的待执行或进行中任务，请在发布队列查看")
+            conn.execute(
+                """
+                UPDATE publish_tasks
+                SET status = 'pending', progress = 0, stage_message = '人工重试排队中',
+                    retry_count = 0, error_message = '', submission_uncertain = 0,
+                    started_at = NULL, completed_at = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (utc_now_iso(), task_id),
+            )
+            return self._get_task(conn, task_id)
 
     def mark_task_published(
         self,
@@ -1158,13 +1277,16 @@ class Database:
         final_description: str = "",
         dedup_used: bool = False,
         dedup_applied_stages: str = "",
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Atomically mark task published, insert into published_guard, update video & profile timestamp."""
         now = utc_now_iso()
         with self.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             task = conn.execute("SELECT * FROM publish_tasks WHERE id = ?", (task_id,)).fetchone()
             if not task:
                 raise KeyError(f"Task {task_id} not found")
+            if task["status"] == "cancelled":
+                return None
 
             # Strict SQLite unique constraint enforcement
             conn.execute(
@@ -1181,7 +1303,8 @@ class Database:
                     youtube_url = ?, final_title = COALESCE(NULLIF(?, ''), final_title),
                     final_description = COALESCE(NULLIF(?, ''), final_description),
                     dedup_used = ?, dedup_applied_stages = ?,
-                    error_message = '', completed_at = ?, updated_at = ?
+                    error_message = '', submission_uncertain = 0,
+                    local_date = ?, completed_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -1190,6 +1313,7 @@ class Database:
                     final_description,
                     1 if dedup_used else 0,
                     dedup_applied_stages,
+                    local_today_prefix(),
                     now,
                     now,
                     task_id,
@@ -1212,7 +1336,7 @@ class Database:
                 "UPDATE browser_profiles SET last_published_at = ?, updated_at = ? WHERE browser_id = ?",
                 (now, now, task["target_browser_id"]),
             )
-        return self.get_task(task_id)  # type: ignore[return-value]
+            return self._get_task(conn, task_id)
 
     def mark_task_failed(
         self,
@@ -1221,69 +1345,110 @@ class Database:
         error_screenshot_path: str = "",
         retry_count: int | None = None,
         requeue: bool = False,
+        submission_uncertain: bool = False,
     ) -> dict[str, Any] | None:
         """Mark task failed (or pending for retry). NEVER inserts into published_guard."""
-        now = utc_now_iso()
+        requeue = requeue and not submission_uncertain
         new_status = "pending" if requeue else "failed"
         stage_msg = f"等待重试 ({error_message[:80]})" if requeue else "发布失败"
-        with self.session() as conn:
-            if retry_count is not None:
-                conn.execute(
-                    """
-                    UPDATE publish_tasks
-                    SET status = ?, stage_message = ?, error_message = ?,
-                        error_screenshot_path = COALESCE(NULLIF(?, ''), error_screenshot_path),
-                        retry_count = ?, completed_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_status,
-                        stage_msg,
-                        error_message,
-                        error_screenshot_path,
-                        retry_count,
-                        None if requeue else now,
-                        now,
-                        task_id,
-                    ),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE publish_tasks
-                    SET status = ?, stage_message = ?, error_message = ?,
-                        error_screenshot_path = COALESCE(NULLIF(?, ''), error_screenshot_path),
-                        completed_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        new_status,
-                        stage_msg,
-                        error_message,
-                        error_screenshot_path,
-                        None if requeue else now,
-                        now,
-                        task_id,
-                    ),
-                )
-        return self.get_task(task_id)
+        fields: dict[str, Any] = {
+            "status": new_status,
+            "stage_message": stage_msg,
+            "error_message": error_message,
+            "submission_uncertain": submission_uncertain,
+            "completed_at": None if requeue else utc_now_iso(),
+        }
+        if retry_count is not None:
+            fields["retry_count"] = retry_count
+        if error_screenshot_path:
+            fields["error_screenshot_path"] = error_screenshot_path
+        return self.update_task(
+            task_id, expected_statuses=("pending", *RUNNING_TASK_STATUSES), **fields
+        )
 
-    def pick_next_pending_task(self, busy_browser_ids: set[str]) -> dict[str, Any] | None:
+    @staticmethod
+    def _profile_publish_limits(
+        conn: sqlite3.Connection, day: str, *, browser_id: str | None = None
+    ) -> list[sqlite3.Row]:
+        params = {"day": day}
+        if browser_id is None:
+            profile_scope = """
+                EXISTS (SELECT 1 FROM publish_tasks pending
+                        WHERE pending.target_browser_id = p.browser_id AND pending.status = 'pending')
+            """
+        else:
+            profile_scope = "p.browser_id = :browser_id"
+            params["browser_id"] = browser_id
+        return conn.execute(
+            f"""
+            SELECT p.browser_id, p.name, p.daily_total_limit,
+                (SELECT COUNT(*) FROM publish_tasks
+                 WHERE target_browser_id = p.browser_id AND {PUBLISH_SLOTS_SQL}) AS daily_used
+            FROM browser_profiles p
+            WHERE p.daily_total_limit > 0 AND {profile_scope}
+            """,
+            params,
+        ).fetchall()
+
+    def pick_next_pending_task(
+        self,
+        busy_browser_ids: set[str],
+        *,
+        local_date: str | None = None,
+        task_id: int | None = None,
+        quota_blocked: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically reserve a publish slot and claim one pending task, regardless of source."""
+        day = local_date or local_today_prefix()
+        now = utc_now_iso()
         with self.session() as conn:
-            rows = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            excluded = set(busy_browser_ids)
+            for profile in self._profile_publish_limits(conn, day):
+                if profile["daily_used"] >= profile["daily_total_limit"]:
+                    excluded.add(profile["browser_id"])
+                    if quota_blocked is not None:
+                        quota_blocked.append(dict(profile))
+
+            where = [
+                "status = 'pending'",
                 """
-                SELECT * FROM publish_tasks
-                WHERE status = 'pending'
+                NOT EXISTS (
+                    SELECT 1 FROM publish_tasks uncertain
+                    WHERE uncertain.target_browser_id = pending.target_browser_id
+                      AND uncertain.tiktok_video_id = pending.tiktok_video_id
+                      AND uncertain.submission_uncertain = 1
+                )
+                """,
+            ]
+            params: list[Any] = []
+            if excluded:
+                where.append(f"target_browser_id NOT IN ({','.join('?' for _ in excluded)})")
+                params.extend(excluded)
+            if task_id is not None:
+                where.append("id = ?")
+                params.append(task_id)
+            row = conn.execute(
+                f"""
+                SELECT id FROM publish_tasks pending
+                WHERE {' AND '.join(where)}
                 ORDER BY priority DESC, id ASC
-                LIMIT 50
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
                 """
-            ).fetchall()
-            for r in rows:
-                if r["target_browser_id"] not in busy_browser_ids:
-                    d = dict(r)
-                    d["dedup_used"] = bool(d["dedup_used"])
-                    return d
-            return None
+                UPDATE publish_tasks
+                SET status = 'downloading', progress = 0, stage_message = '开始执行',
+                    local_date = ?, started_at = ?, completed_at = NULL, updated_at = ?, error_message = ''
+                WHERE id = ?
+                """,
+                (day, now, now, row["id"]),
+            )
+            return self._get_task(conn, row["id"])
 
     def count_profile_daily_usage(
         self, target_browser_id: str, local_date: str | None = None
@@ -1291,16 +1456,17 @@ class Database:
         day = local_date or local_today_prefix()
         with self.session() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT
                     SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published_total,
-                    SUM(CASE WHEN status IN ('pending', 'downloading', 'deduping', 'uploading', 'published') THEN 1 ELSE 0 END) AS committed_total,
+                    COUNT(*) AS committed_total,
                     SUM(CASE WHEN source_mode = 'backlog' AND status IN ('pending', 'downloading', 'deduping', 'uploading', 'published') THEN 1 ELSE 0 END) AS committed_backlog,
                     SUM(CASE WHEN source_mode = 'backlog' AND status = 'published' THEN 1 ELSE 0 END) AS published_backlog
                 FROM publish_tasks
-                WHERE target_browser_id = ? AND local_date = ?
+                WHERE target_browser_id = :browser_id
+                    AND ({PUBLISH_SLOTS_SQL} OR (status = 'pending' AND local_date = :day))
                 """,
-                (target_browser_id, day),
+                {"browser_id": target_browser_id, "day": day},
             ).fetchone()
             return {
                 "published_total": int(row["published_total"] or 0),
@@ -1349,6 +1515,7 @@ class Database:
             for r in rows:
                 d = dict(r)
                 d["dedup_used"] = bool(d["dedup_used"])
+                d["submission_uncertain"] = bool(d["submission_uncertain"])
                 items.append(d)
             return {"total": total, "items": items}
 
@@ -1368,9 +1535,9 @@ class Database:
             ).fetchone()
             c_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM tiktok_creators WHERE enabled = 1").fetchone()["cnt"]
             t_stats = conn.execute(
-                """
+                f"""
                 SELECT
-                    SUM(CASE WHEN status = 'published' AND local_date = ? THEN 1 ELSE 0 END) AS today_published,
+                    SUM(CASE WHEN status = 'published' AND {COMPLETED_LOCAL_DATE_SQL} = ? THEN 1 ELSE 0 END) AS today_published,
                     SUM(CASE WHEN status IN ('pending', 'downloading', 'deduping', 'uploading') THEN 1 ELSE 0 END) AS active_queue,
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_tasks
                 FROM publish_tasks
