@@ -1,15 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
-hiddenimports = ['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto', 'uvicorn.protocols.websockets', 'uvicorn.protocols.websockets.auto', 'uvicorn.lifespan', 'uvicorn.lifespan.on', 'playwright.async_api', 'webview', 'pystray._win32']
+ROOT = Path(SPECPATH).resolve()
+
+hiddenimports = [
+    'uvicorn.logging',
+    'uvicorn.loops',
+    'uvicorn.loops.auto',
+    'uvicorn.protocols',
+    'uvicorn.protocols.http',
+    'uvicorn.protocols.http.auto',
+    'uvicorn.protocols.websockets',
+    'uvicorn.protocols.websockets.auto',
+    'uvicorn.lifespan',
+    'uvicorn.lifespan.on',
+    'playwright.async_api',
+    'webview',
+    'pystray._win32',
+]
 hiddenimports += collect_submodules('yt_dlp')
 
 
 a = Analysis(
-    ['D:/LocalCode/zidongbanyun/backend/main.py'],
-    pathex=['D:/LocalCode/zidongbanyun'],
+    [str(ROOT / 'backend' / 'main.py')],
+    pathex=[str(ROOT)],
     binaries=[],
-    datas=[('D:/LocalCode/zidongbanyun/frontend/dist', 'frontend/dist'), ('D:/LocalCode/zidongbanyun/assets/app.ico', 'assets')],
+    datas=[
+        (str(ROOT / 'frontend' / 'dist'), 'frontend/dist'),
+        (str(ROOT / 'assets' / 'app.ico'), 'assets'),
+    ],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -36,7 +56,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['D:/LocalCode/zidongbanyun/assets/app.ico'],
+    icon=[str(ROOT / 'assets' / 'app.ico')],
 )
 coll = COLLECT(
     exe,
