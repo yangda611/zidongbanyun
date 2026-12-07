@@ -183,13 +183,34 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        startup_settings = db.get_settings()
+        try:
+            log_days = max(0, min(365, int(startup_settings.get("log_retention_days", 7))))
+        except (TypeError, ValueError):
+            log_days = 7
+        log_bus.configure_retention(retention_days=log_days)
+        prune_res = log_bus.prune_old_logs(retention_days=log_days)
+
         recovered = db.recover_interrupted_tasks()
         if recovered:
             log_bus.warn(
                 f"检测到 {recovered} 条上次未完成的中断任务，已自动恢复处理（待核实任务需人工确认后重试）",
                 module="system",
             )
-        log_bus.info("zidongbanyun 后端服务启动完成，便携数据目录: " + str(data_dirs["data"]), module="system")
+        log_bus.info(
+            f"zidongbanyun v{APP_VERSION} 后端服务启动完成，便携数据目录: {data_dirs['data']}（日志保留 {log_days} 天）",
+            module="system",
+        )
+        if prune_res["removed_files"] > 0 or prune_res["truncated_active"]:
+            parts: list[str] = []
+            if prune_res["removed_files"] > 0:
+                parts.append(f"删除 {prune_res['removed_files']} 个过期/超限日志文件")
+            if prune_res["truncated_active"]:
+                parts.append("裁剪今日超大日志文件")
+            log_bus.info(
+                f"启动自动日志清理：{'，'.join(parts)}，释放 {prune_res['freed_mb']} MB",
+                module="system",
+            )
         try:
             yield
         finally:

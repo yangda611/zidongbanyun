@@ -41,13 +41,19 @@ async def stop_scheduler(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.post("/scheduler/poll-now")
 async def poll_now(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    ctx.log_bus.info("手动触发立即检测博主新作品...", module="monitor")
     res = await ctx.scheduler.poll_all_creators_once()
     return {"result": res}
 
 
 @router.post("/scheduler/dispatch-backlog")
 def dispatch_backlog_now(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    ctx.log_bus.info("手动触发存量配额调度检查...", module="backlog")
     tasks = ctx.scheduler.dispatch_backlog_once()
+    if tasks:
+        ctx.log_bus.success(f"存量配额调度完成：本次入队 {len(tasks)} 条视频", module="backlog")
+    else:
+        ctx.log_bus.info("存量配额调度完成：当前无满足时间窗、间隔或配额条件的待发视频", module="backlog")
     return {"dispatched": len(tasks), "tasks": tasks}
 
 
@@ -175,6 +181,8 @@ def clear_logs(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 @router.get("/logs/export")
 def export_logs(ctx: AppContext = Depends(get_ctx)) -> PlainTextResponse:
     text = ctx.log_bus.export_text()
+    line_count = len(text.splitlines())
+    ctx.log_bus.info(f"已导出当前实时运行日志（共 {line_count} 行）", module="system")
     return PlainTextResponse(
         content=text,
         headers={"Content-Disposition": "attachment; filename=zidongbanyun_logs.txt"},

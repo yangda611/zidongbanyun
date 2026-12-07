@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -51,6 +53,142 @@ from backend.services.tiktok_service import (
 from backend.services.youtube_uploader import prepare_publish_metadata
 
 router = APIRouter(prefix="/api/tiktok", tags=["tiktok"])
+
+# Bounded in-memory lookup mapping (resolved_downloads_dir, video_id) -> filename
+# when an injected download_fn stores a file under a custom name inside data/downloads/.
+_PREPARED_MEDIA_NAMES: dict[tuple[str, int], str] = {}
+_PREPARED_MEDIA_LOCK = threading.Lock()
+_PREPARED_MEDIA_MAX = 512
+
+
+def _build_safe_download_filename(video: dict[str, Any]) -> tuple[str, str]:
+    """Return (ascii_fallback, utf8_filename) safe for HTTP Content-Disposition headers."""
+    raw_author = str(video.get("author_username") or "").strip().lstrip("@")
+    safe_author = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_author).strip("._")[:24]
+    raw_vid = str(video.get("tiktok_video_id") or video.get("id") or "video").strip()
+    safe_vid = re.sub(r"[^a-zA-Z0-9_-]", "", raw_vid)[:32] or "video"
+    raw_title = str(video.get("title") or "").strip()
+    safe_title = re.sub(r'[\x00-\x1f<>:"/\\|?*#]+', " ", raw_title)
+    safe_title = re.sub(r"\s+", "_", safe_title).strip("._")[:48]
+
+    ascii_parts = [p for p in (safe_author, f"tt_{safe_vid}") if p]
+    ascii_name = "_".join(ascii_parts) + ".mp4"
+    utf8_parts = [p for p in (safe_author, safe_title, safe_vid) if p]
+    utf8_name = "_".join(utf8_parts) + ".mp4"
+    return ascii_name, utf8_name
+
+
+def _remember_prepared_media(downloads_dir: Path, video_id: int, filename: str) -> None:
+    key = (str(downloads_dir.resolve()), int(video_id))
+    safe_name = Path(filename).name
+    with _PREPARED_MEDIA_LOCK:
+        _PREPARED_MEDIA_NAMES[key] = safe_name
+        while len(_PREPARED_MEDIA_NAMES) > _PREPARED_MEDIA_MAX:
+            oldest = next(iter(_PREPARED_MEDIA_NAMES))
+            _PREPARED_MEDIA_NAMES.pop(oldest, None)
+
+
+def _resolve_local_downloaded_video(ctx: AppContext, video: dict[str, Any]) -> Path | None:
+    downloads_dir = ctx.data_dirs["downloads"].resolve()
+    expected = expected_download_path(downloads_dir, str(video.get("tiktok_video_id") or "")).resolve()
+    if expected.is_relative_to(downloads_dir) and expected.is_file():
+        try:
+            if expected.stat().st_size > 0:
+                return expected
+        except OSError:
+            pass
+    with _PREPARED_MEDIA_LOCK:
+        remembered = _PREPARED_MEDIA_NAMES.get((str(downloads_dir), int(video["id"])))
+    if remembered:
+        cand = (downloads_dir / Path(remembered).name).resolve()
+        if cand.is_relative_to(downloads_dir) and cand.is_file():
+            try:
+                if cand.stat().st_size > 0:
+                    return cand
+            except OSError:
+                pass
+    return None
+
+
+async def _ensure_video_downloaded_local(
+    ctx: AppContext,
+    video: dict[str, Any],
+    settings: dict[str, Any],
+    *,
+    module: str = "media",
+) -> tuple[Path, bool, dict[str, Any]]:
+    """Ensure a watermark-free MP4 exists in data/downloads/ and return (path, cached, meta)."""
+    downloads_dir = ctx.data_dirs["downloads"].resolve()
+    proxy_url = str(settings.get("proxy_url") or "")
+    cookie = str(settings.get("tiktok_cookie") or "")
+    custom_ffmpeg = str(settings.get("ffmpeg_path") or "")
+    candidate_ids = (
+        [video["target_browser_id"]]
+        if video.get("target_browser_id")
+        else [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+    )
+    dl_kwargs: dict[str, Any] = {
+        "proxy_url": proxy_url,
+        "cookie": cookie,
+        "custom_ffmpeg_path": custom_ffmpeg,
+    }
+    expected_dl = expected_download_path(downloads_dir, video["tiktok_video_id"])
+    cached = False
+    with hold_media_lease(expected_dl):
+        if ctx.scheduler._download_fn is download_watermark_free_video:
+            use_local_cache = await asyncio.to_thread(
+                has_verified_local_download,
+                downloads_dir,
+                video["tiktok_video_id"],
+                custom_ffmpeg_path=custom_ffmpeg,
+            )
+            if use_local_cache:
+                cached = True
+                dl_res = await asyncio.to_thread(
+                    ctx.scheduler._download_fn,
+                    video["video_url"],
+                    video["tiktok_video_id"],
+                    downloads_dir,
+                    **dl_kwargs,
+                )
+            else:
+                preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
+                async with open_bitbrowser_cdp_session(
+                    ctx.get_browser_adapter(),
+                    candidate_profile_ids=candidate_ids,
+                    preferred_browser_id=preferred_bid,
+                    on_error=lambda msg: ctx.log_bus.warn(
+                        f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module=module
+                    ),
+                ) as cdp_ws:
+                    if cdp_ws:
+                        dl_kwargs["cdp_ws_endpoint"] = cdp_ws
+                    dl_res = await asyncio.to_thread(
+                        ctx.scheduler._download_fn,
+                        video["video_url"],
+                        video["tiktok_video_id"],
+                        downloads_dir,
+                        **dl_kwargs,
+                    )
+        else:
+            existing = _resolve_local_downloaded_video(ctx, video)
+            if existing is not None:
+                cached = True
+                extend_media_grace(existing, seconds=600.0)
+                return existing, True, {}
+            dl_res = await asyncio.to_thread(
+                ctx.scheduler._download_fn,
+                video["video_url"],
+                video["tiktok_video_id"],
+                downloads_dir,
+                **dl_kwargs,
+            )
+        source_path = Path(dl_res["file_path"]).resolve()
+        if not source_path.is_relative_to(downloads_dir) or not source_path.is_file():
+            raise TikTokServiceError("下载的视频文件不存在或不在下载目录中")
+        _remember_prepared_media(downloads_dir, int(video["id"]), source_path.name)
+        extend_media_grace(source_path, seconds=600.0)
+        return source_path, cached, dict(dl_res.get("meta") or {})
 
 
 class DryRunRequest(BaseModel):
@@ -582,6 +720,11 @@ async def fetch_history_videos(
     total_filtered_out = 0
     errors: list[str] = []
 
+    ctx.log_bus.info(
+        f"开始拉取历史视频：共 {len(targets)} 位目标博主，每位最多拉取 {payload.count} 条",
+        module="backlog",
+    )
+
     cookie = settings.get("tiktok_cookie", "") or ""
     preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
     all_profile_ids = [str(p["browser_id"]).strip() for p in ctx.db.list_profiles() if p.get("browser_id")]
@@ -709,6 +852,15 @@ async def fetch_history_videos(
             if not switch_requested:
                 pending_targets = []
 
+    summary_msg = (
+        f"拉取历史视频汇总：抓取 {total_fetched_raw} 条，新增 {total_inserted} 条，"
+        f"更新 {total_updated} 条，过滤 {total_filtered_out} 条，失败 {len(errors)} 位"
+    )
+    if errors:
+        ctx.log_bus.warn(summary_msg, module="backlog")
+    else:
+        ctx.log_bus.info(summary_msg, module="backlog")
+
     if len(errors) == len(targets):
         raise HTTPException(status_code=502, detail=" ; ".join(errors))
 
@@ -826,10 +978,134 @@ def enqueue_selected_videos_now(
     if limited_profiles:
         warning = "。".join(limited_profiles.values())
         if not created:
+            ctx.log_bus.warn(f"立即发布入队受限（跳过 {skipped} 条）：{warning}", module="backlog")
             raise HTTPException(status_code=400, detail=warning)
         response["warning"] = warning
+    skip_suffix = f"（跳过 {skipped} 条）" if skipped else ""
+    if payload.immediate:
+        msg = f"已将 {created} 条历史视频加入立即发布队列{skip_suffix}"
+        if response.get("warning"):
+            ctx.log_bus.warn(f"{msg}；{response['warning']}", module="backlog")
+        elif created > 0:
+            ctx.log_bus.success(msg, module="backlog")
+        else:
+            ctx.log_bus.info(f"未创建新的立即发布任务{skip_suffix}", module="backlog")
+    else:
+        ctx.log_bus.info(
+            f"已标记 {created} 条历史视频为存量待发{skip_suffix}",
+            module="backlog",
+        )
     ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
     return response
+
+
+@router.post("/videos/{video_id}/prepare-media")
+async def prepare_video_media(
+    video_id: int,
+    ctx: AppContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    """Download (or reuse cached) watermark-free MP4 for local inline preview and download."""
+    video = ctx.db.get_video_for_task(video_id=video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="视频记录不存在")
+
+    settings = ctx.db.get_settings()
+    profile = (
+        ctx.db.get_profile_by_browser_id(video["target_browser_id"])
+        if video.get("target_browser_id")
+        else None
+    )
+    bid = video.get("target_browser_id") or ""
+    pname = profile["name"] if profile else ""
+    vid_key = str(video.get("tiktok_video_id") or video_id)
+    title_preview = str(video.get("title") or vid_key)[:36]
+
+    ctx.log_bus.info(
+        f"[视频预览] 开始准备视频 [{vid_key}] {title_preview}",
+        browser_id=bid,
+        profile_name=pname,
+        module="media",
+    )
+    try:
+        source_path, cached, meta = await _ensure_video_downloaded_local(
+            ctx, video, settings, module="media"
+        )
+    except Exception as exc:
+        safe_err = _sanitize_exc_text(str(exc), str(settings.get("proxy_url") or ""))
+        ctx.log_bus.error(
+            f"[视频预览] 获取视频失败 [{vid_key}]: {safe_err}",
+            browser_id=bid,
+            profile_name=pname,
+            module="media",
+        )
+        raise HTTPException(status_code=502, detail=f"获取视频失败: {safe_err}") from exc
+
+    file_size_mb = round(source_path.stat().st_size / (1024 * 1024), 2) if source_path.is_file() else 0.0
+    _ascii_name, utf8_name = _build_safe_download_filename(video)
+    if cached:
+        ctx.log_bus.info(
+            f"[视频预览] 命中本地缓存 [{vid_key}]（{file_size_mb} MB）",
+            browser_id=bid,
+            profile_name=pname,
+            module="media",
+        )
+    else:
+        ctx.log_bus.success(
+            f"[视频预览] 无水印视频下载完成 [{vid_key}]（{file_size_mb} MB）",
+            browser_id=bid,
+            profile_name=pname,
+            module="media",
+        )
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "tiktok_video_id": vid_key,
+        "cached": cached,
+        "filename": source_path.name,
+        "download_filename": utf8_name,
+        "file_path": str(source_path),
+        "file_size_mb": file_size_mb,
+        "duration": round(float(meta.get("duration") or video.get("duration") or 0), 2),
+        "width": int(meta.get("width") or video.get("width") or 0),
+        "height": int(meta.get("height") or video.get("height") or 0),
+        "stream_url": f"/api/tiktok/videos/{video_id}/media",
+        "download_url": f"/api/tiktok/videos/{video_id}/media?download=1",
+    }
+
+
+@router.get("/videos/{video_id}/media")
+def serve_video_media(
+    video_id: int,
+    download: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Stream or download a verified local watermark-free MP4 for a backlog video."""
+    video = ctx.db.get_video_for_task(video_id=video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="视频记录不存在")
+    downloads_dir = ctx.data_dirs["downloads"].resolve()
+    target = _resolve_local_downloaded_video(ctx, video)
+    if target is None or not target.is_relative_to(downloads_dir):
+        raise HTTPException(status_code=404, detail="本地尚未缓存该视频，请先点击预览或下载")
+    acquire_media_lease(target)
+    try:
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="本地视频文件不存在")
+        headers: dict[str, str] | None = None
+        if download:
+            ascii_name, utf8_name = _build_safe_download_filename(video)
+            headers = {
+                "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(utf8_name)}"
+            }
+            ctx.log_bus.info(
+                f"[视频下载] 导出无水印 MP4 [{video.get('tiktok_video_id') or video_id}]: {utf8_name}",
+                browser_id=video.get("target_browser_id") or "",
+                module="media",
+            )
+        return _LeasedFileResponse(target, media_type="video/mp4", headers=headers)
+    except Exception:
+        release_media_lease(target)
+        raise
 
 
 @router.post("/videos/{video_id}/dry-run")

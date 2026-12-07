@@ -207,7 +207,10 @@ async def check_batch_account_status(
 
 @router.get("/config/export")
 def export_profiles_config(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    return ctx.db.export_config()
+    data = ctx.db.export_config()
+    profile_count = len(data.get("profiles") or [])
+    ctx.log_bus.info(f"已导出窗口与博主配置 JSON（共 {profile_count} 个窗口）", module="profiles")
+    return data
 
 
 @router.post("/config/import")

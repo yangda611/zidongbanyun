@@ -116,6 +116,33 @@ class AutomationScheduler:
         self._publish_limited_browsers: set[str] = set()
         self._last_backlog_dispatch: dict[str, datetime] = {}
         self._local_file_min_age_seconds = 3.0
+        self._last_log_prune_monotonic = time.monotonic()
+        self._log_prune_interval_seconds = 6 * 3600.0
+
+    def maybe_prune_logs(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Periodically prune expired or oversized log files during long-running operation."""
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_log_prune_monotonic) < self._log_prune_interval_seconds:
+            return None
+        self._last_log_prune_monotonic = now_mono
+        settings = self.db.get_settings()
+        try:
+            days = max(0, min(365, int(settings.get("log_retention_days", 7))))
+        except (TypeError, ValueError):
+            days = 7
+        self.log_bus.configure_retention(retention_days=days)
+        res = self.log_bus.prune_old_logs(retention_days=days)
+        if res["removed_files"] > 0 or res["truncated_active"]:
+            parts: list[str] = []
+            if res["removed_files"] > 0:
+                parts.append(f"删除 {res['removed_files']} 个过期/超限日志文件")
+            if res["truncated_active"]:
+                parts.append("裁剪今日超大日志文件")
+            self.log_bus.info(
+                f"定时自动日志清理：{'，'.join(parts)}，释放 {res['freed_mb']} MB",
+                module="system",
+            )
+        return res
 
     def has_submitting_tasks(self) -> bool:
         with self._task_state_lock:
@@ -214,6 +241,27 @@ class AutomationScheduler:
         new_enqueued = 0
         baselines_set = 0
         errors = 0
+        if not creators:
+            self.log_bus.info("本轮监控跳过：当前暂无已启用的 TikTok 博主", module="monitor")
+            self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
+            return {"new_enqueued": 0, "baselines_set": 0, "errors": 0}
+
+        self.log_bus.info(
+            f"开始新一轮博主监控轮询：共 {len(creators)} 位已启用博主",
+            module="monitor",
+        )
+
+        def _emit_poll_summary() -> None:
+            summary = (
+                f"本轮博主监控完成：检查 {len(creators)} 位博主，"
+                f"新作品入队 {new_enqueued} 条，新建基线 {baselines_set} 个，失败 {errors} 个"
+            )
+            if errors > 0:
+                self.log_bus.warn(summary, module="monitor")
+            elif new_enqueued > 0:
+                self.log_bus.success(summary, module="monitor")
+            else:
+                self.log_bus.info(summary, module="monitor")
 
         cookie = settings.get("tiktok_cookie", "") or ""
         if self._fetch_videos_fn is fetch_creator_videos and creators:
@@ -329,6 +377,7 @@ class AutomationScheduler:
                         idx += 1
                     if not switch_requested:
                         pending_creators = []
+            _emit_poll_summary()
             self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
             return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
 
@@ -357,6 +406,7 @@ class AutomationScheduler:
             new_enqueued += enq
             baselines_set += base
 
+        _emit_poll_summary()
         self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
         return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
 
@@ -365,7 +415,14 @@ class AutomationScheduler:
     ) -> tuple[int, int]:
         new_enqueued = 0
         baselines_set = 0
+        handle = creator["username"] or creator["sec_uid"][:12]
         if not videos:
+            self.log_bus.info(
+                f"轮询 @{handle} 完成：未获取到符合条件的视频（无新作品）",
+                browser_id=creator["browser_id"],
+                profile_name=creator["profile_name"],
+                module="monitor",
+            )
             return 0, 0
 
         # Sort newest first and atomically decide inside BEGIN IMMEDIATE whether to initialize baseline or enqueue new videos
@@ -380,12 +437,21 @@ class AutomationScheduler:
         if initialized:
             baselines_set += 1
             self.log_bus.info(
-                f"已为博主 @{creator['username'] or creator['sec_uid'][:12]} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
+                f"已为博主 @{handle} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
                 browser_id=creator["browser_id"],
                 profile_name=creator["profile_name"],
                 module="monitor",
             )
             return new_enqueued, baselines_set
+
+        if not created_list:
+            self.log_bus.info(
+                f"轮询 @{handle} 完成：检查 {len(videos)} 条作品，无新作品",
+                browser_id=creator["browser_id"],
+                profile_name=creator["profile_name"],
+                module="monitor",
+            )
+            return 0, 0
 
         for created in created_list:
             new_enqueued += 1
@@ -553,9 +619,15 @@ class AutomationScheduler:
                 self.log_bus.error(f"实时监控循环异常: {exc}", module="monitor")
 
             settings = self.db.get_settings()
-            interval_min = max(1, int(settings.get("poll_interval_minutes", 30)))
-            jitter_min = max(0, int(settings.get("poll_jitter_minutes", 5)))
+            interval_min = max(1, int(settings.get("poll_interval_minutes", 12)))
+            jitter_min = max(0, int(settings.get("poll_jitter_minutes", 3)))
             sleep_sec = max(30, (interval_min + random.randint(-jitter_min, jitter_min)) * 60)
+            next_run = (datetime.now() + timedelta(seconds=sleep_sec)).strftime("%H:%M:%S")
+            sleep_min = round(sleep_sec / 60, 1)
+            self.log_bus.info(
+                f"等待下一轮监控轮询：约 {sleep_min:g} 分钟后（预计 {next_run}）",
+                module="monitor",
+            )
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_sec)
             except asyncio.TimeoutError:
@@ -567,6 +639,10 @@ class AutomationScheduler:
                 self.dispatch_backlog_once()
             except Exception as exc:
                 self.log_bus.error(f"存量配额调度循环异常: {exc}", module="backlog")
+            try:
+                self.maybe_prune_logs()
+            except Exception as exc:
+                self.log_bus.warn(f"定时自动日志清理异常: {exc}", module="system")
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
             except asyncio.TimeoutError:

@@ -20,6 +20,11 @@ import {
   X,
 } from 'lucide-react';
 import { api, createEventsSocket, getAuthToken, setAuthToken } from './api';
+import {
+  DAILY_UPDATE_CHECK_STORAGE_KEY,
+  getLocalDateKey,
+  shouldRunDailyUpdateCheck,
+} from './taskPresentation';
 import DashboardView from './components/DashboardView';
 import ProfilesView from './components/ProfilesView';
 import BacklogView from './components/BacklogView';
@@ -200,14 +205,14 @@ export default function App() {
   };
 
   const handleCheckUpdate = useCallback(
-    async ({ silent = false, repo = '' } = {}) => {
+    async ({ silent = false, openModalOnUpdate = !silent, repo = '' } = {}) => {
       setCheckingUpdate(true);
       try {
         const info = await api.checkUpdate(repo);
         if (info?.current_version) setAppVersion(info.current_version);
         setUpdateInfo(info);
         if (info?.has_update) {
-          if (!silent) setUpdateModalOpen(true);
+          if (openModalOnUpdate) setUpdateModalOpen(true);
         } else if (!silent) {
           notify(info?.message || `当前已是最新版本 v${info?.current_version || appVersion}`, 'success');
         }
@@ -227,13 +232,27 @@ export default function App() {
 
   useEffect(() => {
     if (!hasSettings || autoCheckedRef.current) return;
-    if (!autoCheckEnabled) {
+    const todayKey = getLocalDateKey();
+    let lastChecked = '';
+    try {
+      lastChecked = localStorage.getItem(DAILY_UPDATE_CHECK_STORAGE_KEY) || '';
+    } catch {
+      lastChecked = '';
+    }
+    if (!shouldRunDailyUpdateCheck(lastChecked, todayKey, autoCheckEnabled)) {
       autoCheckedRef.current = true;
       return;
     }
-    const timer = setTimeout(() => {
+    const timer = setTimeout(async () => {
       autoCheckedRef.current = true;
-      handleCheckUpdate({ silent: true });
+      const info = await handleCheckUpdate({ silent: true, openModalOnUpdate: true });
+      if (info && todayKey) {
+        try {
+          localStorage.setItem(DAILY_UPDATE_CHECK_STORAGE_KEY, todayKey);
+        } catch {
+          // ignore storage quota errors
+        }
+      }
     }, 1800);
     return () => clearTimeout(timer);
   }, [hasSettings, autoCheckEnabled, handleCheckUpdate]);
@@ -548,9 +567,10 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-[var(--line)] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ArrowDownToLine className="w-4 h-4 text-[var(--blue)]" />
+              <div className="flex flex-wrap items-center gap-2">
+                <ArrowDownToLine className="w-4 h-4 text-[var(--blue)] shrink-0" />
                 <h3 className="text-[14.5px] font-semibold">发现新版本</h3>
+                <span className="chip chip-amber">强烈建议更新</span>
                 <span className="chip chip-blue t2y-mono">
                   v{updateInfo.current_version} → v{updateInfo.latest_version}
                 </span>
@@ -568,6 +588,13 @@ export default function App() {
             </div>
 
             <div className="p-5 space-y-4 text-[13px]">
+              <div className="px-3.5 py-2.5 rounded-[8px] bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--line)] flex items-start gap-2 text-[12px] leading-relaxed">
+                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  新版本包含 TikTok 采集风控适配、稳定性修复与功能优化，<strong>强烈建议立即更新</strong>；如当前暂不方便重启，也可点击「暂不更新」继续使用。
+                </span>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--muted)]">
                 <span className="font-medium text-[var(--text)]">
                   {updateInfo.release_name || `v${updateInfo.latest_version}`}
@@ -636,7 +663,7 @@ export default function App() {
                     onClick={() => setUpdateModalOpen(false)}
                     className="btn-secondary"
                   >
-                    稍后再说
+                    暂不更新
                   </button>
                 )}
                 <button

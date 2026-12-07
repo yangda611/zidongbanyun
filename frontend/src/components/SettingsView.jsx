@@ -128,13 +128,14 @@ export default function SettingsView({
       const payload = {
         ...form,
         publish_options: nextPub,
-        poll_interval_minutes: Math.max(0, numberOrDefault(form.poll_interval_minutes, 30)),
+        poll_interval_minutes: Math.max(0, numberOrDefault(form.poll_interval_minutes, 12)),
         poll_jitter_minutes: Math.max(0, numberOrDefault(form.poll_jitter_minutes, 0)),
         bitbrowser_port: numberOrDefault(form.bitbrowser_port, 54345),
         max_concurrent_browsers: Math.max(0, Math.min(10, numberOrDefault(form.max_concurrent_browsers, 2))),
         max_retries: Math.max(0, Math.min(10, numberOrDefault(form.max_retries, 3))),
         shorts_max_duration: Math.max(0, numberOrDefault(form.shorts_max_duration, 180)),
         cache_retention_days: Math.max(0, numberOrDefault(form.cache_retention_days, 7)),
+        log_retention_days: Math.max(0, Math.min(365, numberOrDefault(form.log_retention_days, 7))),
       };
       const res = await api.updateSettings(payload);
       onSaved(res.settings);
@@ -272,7 +273,12 @@ export default function SettingsView({
   const handleCleanupCache = async () => {
     try {
       const res = await api.cleanupCache();
-      notify(`已清理 ${res.removed_files} 个缓存文件，释放 ${res.freed_mb} MB`, 'success');
+      const removedLogs = Number(res.removed_logs || 0);
+      const totalFreed = res.total_freed_mb ?? res.freed_mb ?? 0;
+      const msg = removedLogs > 0
+        ? `已清理 ${res.removed_files} 个缓存文件与 ${removedLogs} 个过期日志，共释放 ${totalFreed} MB`
+        : `已清理 ${res.removed_files} 个缓存文件，释放 ${res.freed_mb} MB`;
+      notify(msg, 'success');
     } catch (err) {
       notify(err.message, 'error');
     }
@@ -448,13 +454,13 @@ export default function SettingsView({
               <div className="space-y-1">
                 <div className="flex items-center gap-1.5 text-[12px] font-semibold">
                   <label>自动爬取间隔（分钟）</label>
-                  <InfoTip content="启动全自动任务后，每隔该分钟数定时轮询一次已绑定 TikTok 博主的新作品（默认 30 分钟）。首次轮询只记录基线，之后新发布的作品会自动入队" />
+                  <InfoTip content="启动全自动任务后，每隔该分钟数定时轮询一次已绑定 TikTok 博主的新作品（默认 12 分钟；若监控 20 位以上博主建议调回 20–30 分钟）。首次轮询只记录基线，之后新发布的作品会自动入队" />
                 </div>
                 <input
                   type="number"
                   min="0"
                   max="1440"
-                  value={form.poll_interval_minutes ?? 30}
+                  value={form.poll_interval_minutes ?? 12}
                   onChange={(e) =>
                     setForm({ ...form, poll_interval_minutes: e.target.value })
                   }
@@ -470,7 +476,7 @@ export default function SettingsView({
                   type="number"
                   min="0"
                   max="120"
-                  value={form.poll_jitter_minutes ?? 5}
+                  value={form.poll_jitter_minutes ?? 3}
                   onChange={(e) =>
                     setForm({ ...form, poll_jitter_minutes: e.target.value })
                   }
@@ -595,7 +601,7 @@ export default function SettingsView({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--line)]">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[var(--line)]">
               <div className="space-y-1">
                 <label className="text-[12px] font-semibold">Shorts 最大时长（秒）</label>
                 <input
@@ -627,6 +633,22 @@ export default function SettingsView({
                   value={form.cache_retention_days ?? 7}
                   onChange={(e) =>
                     setForm({ ...form, cache_retention_days: e.target.value })
+                  }
+                  className="input-field t2y-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[12px] font-semibold inline-flex items-center gap-1">
+                  日志保留天数
+                  <InfoTip content="每次启动及运行期间每 6 小时自动删除过期日志，总大小上限 50 MB（单日超过 20 MB 自动裁剪）；填 0 表示仅保留今日日志。" />
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  max="365"
+                  value={form.log_retention_days ?? 7}
+                  onChange={(e) =>
+                    setForm({ ...form, log_retention_days: e.target.value })
                   }
                   className="input-field t2y-mono"
                 />
@@ -673,7 +695,7 @@ export default function SettingsView({
                 />
               </div>
               <div className="flex items-center justify-between">
-                <span>启动时自动检查 GitHub Release 新版本</span>
+                <span>每天首次启动自动检查新版本并弹窗提醒</span>
                 <input
                   type="checkbox"
                   className="t2y-switch"

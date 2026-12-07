@@ -137,6 +137,8 @@ export const api = {
     request('/api/tiktok/videos/batch-update', { method: 'POST', body: JSON.stringify(payload) }),
   enqueueVideos: (payload) =>
     request('/api/tiktok/videos/enqueue', { method: 'POST', body: JSON.stringify(payload) }),
+  prepareVideoMedia: (videoId) =>
+    request(`/api/tiktok/videos/${videoId}/prepare-media`, { method: 'POST' }),
   dryRunVideo: (videoId, forceDedup = null) =>
     request(`/api/tiktok/videos/${videoId}/dry-run`, {
       method: 'POST',

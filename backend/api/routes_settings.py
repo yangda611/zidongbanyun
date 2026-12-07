@@ -11,6 +11,7 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel
@@ -31,6 +32,7 @@ from backend.services.tiktok_service import (
     TikTokProxyError,
     mask_proxy_url,
     normalize_proxy_url,
+    sanitize_proxy_text,
     test_proxy_connectivity,
     test_tiktok_collector_access,
     try_unlink_unleased_media,
@@ -39,6 +41,46 @@ from backend.services.updater import UpdaterError, check_for_update, download_an
 from backend.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+_SETTING_LABELS: dict[str, str] = {
+    "bitbrowser_host": "比特浏览器地址",
+    "bitbrowser_port": "比特浏览器端口",
+    "bitbrowser_headless": "无头静默模式",
+    "tiktok_collector_browser_id": "TikTok 采集专用窗口",
+    "proxy_url": "全局代理",
+    "tiktok_cookie": "TikTok Cookie",
+    "shorts_max_duration": "Shorts 最大时长",
+    "shorts_vertical_only": "仅采集竖屏",
+    "poll_interval_minutes": "轮询间隔",
+    "poll_jitter_minutes": "轮询随机抖动",
+    "max_concurrent_browsers": "最大并发窗口数",
+    "max_retries": "最大重试次数",
+    "ffmpeg_path": "FFmpeg 路径",
+    "cache_retention_days": "缓存保留天数",
+    "log_retention_days": "日志保留天数",
+    "auto_cleanup_after_upload": "上传后自动清理缓存",
+    "dedup_enabled": "去重开关",
+    "dedup_options": "去重参数",
+    "publish_options": "发布默认规则",
+    "llm": "AI 改写配置",
+    "minimize_to_tray": "最小化到托盘",
+    "auto_start": "开机自启动",
+    "auto_check_update": "自动检查更新",
+    "update_repo": "更新仓库",
+}
+
+
+def _safe_url_for_log(url: str) -> str:
+    """Strip query params and credentials before writing URLs to logs."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        base = f"{parts.scheme}://{host}{parts.path}"
+        return base[:140]
+    except Exception:
+        return "external-url"
 
 
 def _apply_windows_autostart(enabled: bool) -> dict[str, Any]:
@@ -88,6 +130,7 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.put("")
 def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    prev_settings = ctx.db.get_settings()
     if "proxy_url" in patch:
         raw_proxy = str(patch.get("proxy_url") or "").strip()
         if raw_proxy:
@@ -103,6 +146,11 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
         patch["tiktok_collector_browser_id"] = str(patch.get("tiktok_collector_browser_id") or "").strip()
     if "update_repo" in patch:
         patch["update_repo"] = str(patch.get("update_repo") or "").strip() or DEFAULT_UPDATE_REPO
+    if "log_retention_days" in patch:
+        try:
+            patch["log_retention_days"] = max(0, min(365, int(patch.get("log_retention_days", 7))))
+        except (TypeError, ValueError):
+            patch["log_retention_days"] = 7
     if "dedup_options" in patch and isinstance(patch["dedup_options"], dict):
         patch["dedup_options"] = normalize_dedup_options(patch["dedup_options"])
     if "ffmpeg_path" in patch:
@@ -124,9 +172,25 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
             autostart_warning = str(autostart_result.get("message") or "开机自启设置未能写入系统")
             ctx.log_bus.warn(autostart_warning, module="settings")
             # Keep persisted flag faithful to actual OS state when registry write failed
-            patch["auto_start"] = bool(ctx.db.get_settings().get("auto_start", False))
+            patch["auto_start"] = bool(prev_settings.get("auto_start", False))
     updated = ctx.db.update_settings(patch)
-    ctx.log_bus.success("系统设置已保存", module="settings")
+    if "log_retention_days" in updated:
+        try:
+            ctx.log_bus.configure_retention(retention_days=int(updated.get("log_retention_days", 7)))
+        except (TypeError, ValueError):
+            pass
+    changed_labels = [
+        _SETTING_LABELS.get(k, k)
+        for k in patch.keys()
+        if prev_settings.get(k) != updated.get(k)
+    ]
+    if changed_labels:
+        preview = "、".join(changed_labels[:6])
+        if len(changed_labels) > 6:
+            preview += f" 等 {len(changed_labels)} 项"
+        ctx.log_bus.success(f"系统设置已保存（变更：{preview}）", module="settings")
+    else:
+        ctx.log_bus.success("系统设置已保存（无配置项变化）", module="settings")
     resp: dict[str, Any] = {"settings": updated}
     if autostart_result is not None:
         resp["autostart_result"] = autostart_result
@@ -343,8 +407,10 @@ def open_data_dir(payload: OpenDirRequest, ctx: AppContext = Depends(get_ctx)) -
             os.startfile(str(folder))  # type: ignore[attr-defined]
         else:
             subprocess.Popen(["xdg-open", str(folder)])
+        ctx.log_bus.info(f"已打开本地目录 [{payload.target}]: {folder}", module="settings")
         return {"ok": True, "path": str(folder)}
     except Exception as exc:
+        ctx.log_bus.warn(f"打开本地目录失败 [{payload.target}]: {exc}", module="settings")
         return {"ok": False, "path": str(folder), "message": f"无法自动打开目录，请手动访问: {folder} ({exc})"}
 
 
@@ -436,22 +502,42 @@ def cleanup_cache(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
                 if deleted:
                     removed += 1
                     freed_bytes += size
+    try:
+        log_days = max(0, min(365, int(settings.get("log_retention_days", 7))))
+    except (TypeError, ValueError):
+        log_days = 7
+    ctx.log_bus.configure_retention(retention_days=log_days)
+    log_prune = ctx.log_bus.prune_old_logs(retention_days=log_days)
+    cache_freed_mb = round(freed_bytes / (1024 * 1024), 2)
+    total_freed_mb = round((freed_bytes + int(log_prune.get("freed_bytes", 0))) / (1024 * 1024), 2)
+    removed_logs = int(log_prune.get("removed_files", 0))
+    log_freed_mb = float(log_prune.get("freed_mb", 0.0))
     ctx.log_bus.info(
-        f"缓存清理完成：删除 {removed} 个文件，释放 {round(freed_bytes / (1024 * 1024), 2)} MB",
+        f"手动清理完成：删除 {removed} 个缓存文件（{cache_freed_mb} MB），"
+        f"清理 {removed_logs} 个过期日志（{log_freed_mb} MB），共释放 {total_freed_mb} MB",
         module="settings",
     )
-    return {"removed_files": removed, "freed_mb": round(freed_bytes / (1024 * 1024), 2)}
+    return {
+        "removed_files": removed,
+        "freed_mb": cache_freed_mb,
+        "removed_logs": removed_logs,
+        "log_freed_mb": log_freed_mb,
+        "total_freed_mb": total_freed_mb,
+    }
 
 
 @router.post("/open-url")
-def open_external_url(payload: OpenUrlRequest) -> dict[str, Any]:
+def open_external_url(payload: OpenUrlRequest, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     url = (payload.url or "").strip()
     if not url.startswith(("https://", "http://")):
         raise HTTPException(status_code=400, detail="仅支持打开 http/https 链接")
+    safe_target = _safe_url_for_log(url)
     try:
         webbrowser.open(url)
+        ctx.log_bus.info(f"已调用系统浏览器打开链接: {safe_target}", module="system")
         return {"ok": True, "url": url}
     except Exception as exc:
+        ctx.log_bus.warn(f"打开外部链接失败 ({safe_target}): {exc}", module="system")
         return {"ok": False, "url": url, "message": str(exc)}
 
 
@@ -472,12 +558,19 @@ async def check_app_update(
         info = await check_for_update(target_repo, proxy_url=proxy_url, current_version=APP_VERSION)
         if info.get("has_update"):
             ctx.log_bus.info(
-                f"检测到新版本 v{info['latest_version']}（当前 v{info['current_version']}）",
+                f"检测到新版本 v{info['latest_version']}（当前 v{info['current_version']}），建议尽快更新",
+                module="updater",
+            )
+        else:
+            ctx.log_bus.info(
+                f"检查更新完成：当前已是最新版本 v{info.get('current_version', APP_VERSION)}",
                 module="updater",
             )
         return info
     except UpdaterError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        safe_err = sanitize_proxy_text(str(exc), proxy_url)
+        ctx.log_bus.warn(f"检查更新失败: {safe_err}", module="updater")
+        raise HTTPException(status_code=502, detail=safe_err) from exc
 
 
 @router.post("/update/apply")
@@ -511,6 +604,7 @@ async def apply_app_update(
         ctx.log_bus.success("更新包已校验并交接给更新助手，应用即将重启完成升级", module="updater")
         return result
     except UpdaterError as exc:
-        ctx.log_bus.error(f"自动更新失败: {exc}", module="updater")
-        _progress("error", 0.0, str(exc))
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        safe_err = sanitize_proxy_text(str(exc), proxy_url)
+        ctx.log_bus.error(f"自动更新失败: {safe_err}", module="updater")
+        _progress("error", 0.0, safe_err)
+        raise HTTPException(status_code=400, detail=safe_err) from exc

@@ -307,3 +307,20 @@ export function formatTikTokAccessProbe(result) {
     advice: String(result.advice || ''),
   };
 }
+
+export const DAILY_UPDATE_CHECK_STORAGE_KEY = 't2y_last_daily_update_check';
+
+export function getLocalDateKey(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function shouldRunDailyUpdateCheck(lastCheckedDate, todayKey, autoCheckEnabled = true) {
+  if (!autoCheckEnabled) return false;
+  const today = String(todayKey || '').trim();
+  if (!today) return false;
+  const prev = String(lastCheckedDate || '').trim();
+  return prev !== today;
+}
