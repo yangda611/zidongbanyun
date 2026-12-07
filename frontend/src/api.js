@@ -116,6 +116,12 @@ export const api = {
   // TikTok secUid & Backlog
   batchSecUid: (payload) =>
     request('/api/tiktok/secuid/batch', { method: 'POST', body: JSON.stringify(payload) }),
+  createSecUidJob: (payload) =>
+    request('/api/tiktok/secuid/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  getSecUidJob: (jobId) =>
+    request(`/api/tiktok/secuid/jobs/${encodeURIComponent(jobId)}`),
+  cancelSecUidJob: (jobId) =>
+    request(`/api/tiktok/secuid/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   bindSecUid: (payload) =>
     request('/api/tiktok/secuid/bind', { method: 'POST', body: JSON.stringify(payload) }),
   listCreators: () => request('/api/tiktok/creators'),

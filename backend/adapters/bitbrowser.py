@@ -343,6 +343,14 @@ class BitBrowserAdapter(BrowserAdapter):
                     lifecycle.session = None
                     lifecycle.is_headless = False
 
+    async def is_api_reachable(self, timeout: float = 2.0) -> bool:
+        """Fast-check whether the BitBrowser local HTTP API is reachable."""
+        try:
+            await self._post("/browser/pids/all", {}, timeout=timeout)
+            return True
+        except BrowserAdapterError:
+            return False
+
     async def list_alive_profile_ids(self) -> list[str]:
         try:
             data = await self._post("/browser/pids/all", {}, timeout=10.0)

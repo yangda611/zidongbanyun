@@ -53,6 +53,7 @@ export default function App() {
   const [settings, setSettings] = useState(null);
   const [logs, setLogs] = useState([]);
   const [liveTaskUpdate, setLiveTaskUpdate] = useState(null);
+  const [secuidJobUpdate, setSecuidJobUpdate] = useState(null);
   const [wsInitSeq, setWsInitSeq] = useState(0);
   const [ffmpegInstallProgress, setFfmpegInstallProgress] = useState(null);
   const [appVersion, setAppVersion] = useState('1.0.1');
@@ -163,6 +164,8 @@ export default function App() {
         setScheduler(msg.data || { running: false, active_workers: 0 });
       } else if (msg.type === 'task_progress') {
         setLiveTaskUpdate(msg.data);
+      } else if (msg.type === 'secuid_job_progress') {
+        setSecuidJobUpdate(msg.data);
       } else if (msg.type === 'ffmpeg_install_progress') {
         setFfmpegInstallProgress(msg.data);
       } else if (msg.type === 'update_progress') {
@@ -503,6 +506,7 @@ export default function App() {
                 onRefresh={refreshAll}
                 onNavigate={setActiveTab}
                 notify={notify}
+                secuidJobUpdate={secuidJobUpdate}
               />
             </div>
             <div className={activeTab === 'queue' ? '' : 'hidden'}>

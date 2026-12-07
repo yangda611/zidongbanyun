@@ -1,17 +1,85 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowRight, CheckCircle2, Copy, Link2, Plus, Radar, XCircle } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Link2,
+  Plus,
+  Radar,
+  RefreshCw,
+  Square,
+  XCircle,
+} from 'lucide-react';
 import { api } from '../api';
+import {
+  maskProxyDisplay,
+  resolveSecUidProxyMode,
+  shouldApplySecUidJobUpdate,
+  summarizeSecUidJob,
+} from '../taskPresentation.js';
 import { InfoTip } from './Tooltip';
 
-export default function SecUidView({ profiles, settings, onRefresh, onNavigate, notify }) {
+function renderRowStatus(item) {
+  const status = item?.status;
+  if (status === 'pending') {
+    return (
+      <span className="chip">
+        <Clock className="w-3 h-3" />
+        排队中
+      </span>
+    );
+  }
+  if (status === 'running') {
+    return (
+      <span className="chip chip-blue">
+        <RefreshCw className="w-3 h-3 animate-spin" />
+        解析中…
+      </span>
+    );
+  }
+  if (status === 'success') {
+    return (
+      <span className="chip chip-green">
+        <CheckCircle2 className="w-3 h-3" />
+        成功
+      </span>
+    );
+  }
+  if (status === 'cancelled') {
+    return <span className="chip chip-amber">已取消</span>;
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-[var(--red)] text-[12px]">
+      <XCircle className="w-3.5 h-3.5 shrink-0" />
+      {item?.error || '失败'}
+    </span>
+  );
+}
+
+export default function SecUidView({
+  profiles,
+  settings,
+  onRefresh,
+  onNavigate,
+  notify,
+  secuidJobUpdate = null,
+}) {
   const [rawInput, setRawInput] = useState('');
   const [proxyOverride, setProxyOverride] = useState('');
   const [concurrency, setConcurrency] = useState(5);
   const [running, setRunning] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [binding, setBinding] = useState(false);
-  const [results, setResults] = useState([]);
+  const [jobState, setJobState] = useState(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [targetProfileId, setTargetProfileId] = useState('');
   const [lastBoundInfo, setLastBoundInfo] = useState(null);
+
+  const activeJobIdRef = useRef(null);
+  const jobStateRef = useRef(null);
+  const notifiedJobsRef = useRef(new Set());
+  const startedAtMsRef = useRef(0);
 
   useEffect(() => {
     if (profiles.length === 0) {
@@ -23,6 +91,98 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
       setTargetProfileId(String(profiles[0].id));
     }
   }, [profiles, targetProfileId]);
+
+  const applyIncomingJob = useCallback((incoming, { forceReset = false } = {}) => {
+    if (!incoming || !incoming.job_id) return false;
+    const current = forceReset ? null : jobStateRef.current;
+    if (!shouldApplySecUidJobUpdate(current, incoming)) {
+      return false;
+    }
+    jobStateRef.current = incoming;
+    setJobState(incoming);
+    return true;
+  }, []);
+
+  // Elapsed timer (250ms while running)
+  useEffect(() => {
+    if (!running) return undefined;
+    const updateElapsed = () => {
+      const base = startedAtMsRef.current || Date.now();
+      setElapsedSeconds(Math.max(0, (Date.now() - base) / 1000));
+    };
+    updateElapsed();
+    const timer = setInterval(updateElapsed, 250);
+    return () => clearInterval(timer);
+  }, [running]);
+
+  // Handle terminal job transitions & once-per-job notification
+  useEffect(() => {
+    if (!jobState || !jobState.job_id) return;
+    if (jobState.status === 'completed' || jobState.status === 'cancelled') {
+      setRunning(false);
+      setCancelling(false);
+      if (startedAtMsRef.current > 0) {
+        setElapsedSeconds(Math.max(0, (Date.now() - startedAtMsRef.current) / 1000));
+      }
+      if (!notifiedJobsRef.current.has(jobState.job_id)) {
+        notifiedJobsRef.current.add(jobState.job_id);
+        const summary = summarizeSecUidJob(jobState);
+        if (jobState.status === 'cancelled') {
+          notify(
+            `解析已停止：已完成 ${summary.completed} / ${summary.total}（成功 ${summary.successCount}，已取消 ${summary.cancelledCount}）`,
+            'warn'
+          );
+        } else {
+          notify(
+            summary.successCount > 0
+              ? `解析完成：成功 ${summary.successCount} / ${summary.total}，点击「一键绑定」即可绑定至窗口`
+              : `解析完成：成功 0 / ${summary.total}，请查看下方失败原因`,
+            summary.successCount > 0 ? 'success' : 'warn'
+          );
+        }
+      }
+    }
+  }, [jobState, notify]);
+
+  // WebSocket live updates filtered by activeJobIdRef.current
+  useEffect(() => {
+    if (!secuidJobUpdate || !secuidJobUpdate.job_id) return;
+    if (!activeJobIdRef.current || secuidJobUpdate.job_id !== activeJobIdRef.current) return;
+    applyIncomingJob(secuidJobUpdate);
+  }, [secuidJobUpdate, applyIncomingJob]);
+
+  // 600ms fallback/reconciliation polling while running
+  const activeJobId = jobState?.job_id || '';
+  useEffect(() => {
+    if (!running || !activeJobId) return undefined;
+    let disposed = false;
+    const timer = setInterval(async () => {
+      if (disposed) return;
+      try {
+        const latest = await api.getSecUidJob(activeJobId);
+        if (disposed) return;
+        if (activeJobIdRef.current === activeJobId) {
+          applyIncomingJob(latest);
+        }
+      } catch (err) {
+        if (disposed) return;
+        if (err?.status === 404 || /404|not found|不存在/i.test(String(err?.message || ''))) {
+          disposed = true;
+          clearInterval(timer);
+          setRunning(false);
+          setCancelling(false);
+          if (!notifiedJobsRef.current.has(activeJobId)) {
+            notifiedJobsRef.current.add(activeJobId);
+            notify('解析任务已失效或服务已重启', 'warn');
+          }
+        }
+      }
+    }, 600);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [running, activeJobId, applyIncomingJob, notify]);
 
   const handleFetch = async () => {
     const lines = rawInput
@@ -38,29 +198,68 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
     if (safeConc !== Number(concurrency)) {
       setConcurrency(safeConc);
     }
+
     setRunning(true);
+    setCancelling(false);
     setLastBoundInfo(null);
+    startedAtMsRef.current = Date.now();
+    setElapsedSeconds(0);
+    activeJobIdRef.current = null;
+    jobStateRef.current = null;
+    setJobState(null);
+
     try {
-      const res = await api.batchSecUid({
+      const created = await api.createSecUidJob({
         inputs: lines,
         proxy_url: proxyOverride.trim() || null,
         concurrency: safeConc,
       });
-      setResults(res.items || []);
-      notify(
-        res.success_count > 0
-          ? `解析完成：成功 ${res.success_count} / ${res.total}，点击「一键绑定」即可绑定至窗口`
-          : `解析完成：成功 0 / ${res.total}，请查看下方失败原因`,
-        res.success_count > 0 ? 'success' : 'warn'
-      );
+      activeJobIdRef.current = created.job_id;
+      applyIncomingJob(created, { forceReset: true });
+      setRunning(created.status === 'running');
     } catch (err) {
-      notify(err.message, 'error');
-    } finally {
       setRunning(false);
+      notify(err.message, 'error');
     }
   };
 
+  const handleCancel = async () => {
+    const jobId = activeJobIdRef.current || jobState?.job_id;
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    try {
+      const res = await api.cancelSecUidJob(jobId);
+      applyIncomingJob(res);
+    } catch (err) {
+      if (err?.status === 404 || /404|not found|不存在/i.test(String(err?.message || ''))) {
+        setRunning(false);
+        setCancelling(false);
+        if (!notifiedJobsRef.current.has(jobId)) {
+          notifiedJobsRef.current.add(jobId);
+          notify('解析任务已失效或服务已重启', 'warn');
+        }
+      } else {
+        notify(err.message, 'error');
+        setCancelling(false);
+      }
+    }
+  };
+
+  const results = jobState?.items || [];
+  const summary = useMemo(() => summarizeSecUidJob(jobState), [jobState]);
   const successItems = results.filter((r) => r.status === 'success' && r.sec_uid);
+
+  const proxyInfo = useMemo(
+    () => resolveSecUidProxyMode(proxyOverride, settings?.proxy_url || ''),
+    [proxyOverride, settings?.proxy_url]
+  );
+  const globalProxyTip = maskProxyDisplay(settings?.proxy_url || '') || '直连';
+  const proxyModeLabel =
+    proxyInfo.mode === 'override'
+      ? `使用临时代理 · ${proxyInfo.display}`
+      : proxyInfo.mode === 'global'
+      ? `使用全局代理 · ${proxyInfo.display}`
+      : '直连';
 
   const handleCopyText = async (text, label) => {
     try {
@@ -129,7 +328,21 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
       {/* Batch Input Panel */}
       <section className="panel">
         <div className="panel-head">
-          <h2 className="text-[15px] font-semibold">批量输入</h2>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h2 className="text-[15px] font-semibold">批量输入</h2>
+            <span
+              className={`chip t2y-mono ${
+                proxyInfo.mode === 'override'
+                  ? 'chip-amber'
+                  : proxyInfo.mode === 'global'
+                  ? 'chip-blue'
+                  : ''
+              }`}
+              title={proxyModeLabel}
+            >
+              {proxyModeLabel}
+            </span>
+          </div>
           <button
             type="button"
             onClick={() =>
@@ -164,7 +377,7 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
                   临时代理
                 </label>
                 <InfoTip
-                  content={`仅本次查询生效，留空则沿用全局代理（当前：${settings?.proxy_url || '直连'}）`}
+                  content={`仅本次查询生效，留空则沿用全局代理（当前：${globalProxyTip}）`}
                 />
               </div>
               <input
@@ -194,15 +407,29 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
               />
             </div>
 
-            <button
-              type="button"
-              onClick={handleFetch}
-              disabled={running}
-              className="btn-primary"
-            >
-              <Radar className={`w-4 h-4 ${running ? 'animate-spin' : ''}`} />
-              {running ? '正在解析…' : '开始批量获取'}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleFetch}
+                disabled={running}
+                className="btn-primary"
+              >
+                <Radar className={`w-4 h-4 ${running ? 'animate-spin' : ''}`} />
+                {running ? '正在解析…' : '开始批量获取'}
+              </button>
+
+              {running && (
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  disabled={cancelling || !activeJobId}
+                  className="btn-danger"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  {cancelling ? '正在停止…' : '停止解析'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -260,6 +487,44 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
           </div>
         </div>
 
+        {(running || jobState) && (
+          <div className="px-5 py-3 border-b border-[var(--line)] bg-[var(--soft)] space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+              <div className="flex items-center gap-2 text-[var(--text)] font-medium">
+                <span>
+                  已完成 {summary.completed} / {summary.total} · 成功 {summary.successCount}
+                </span>
+                {summary.failedCount > 0 && (
+                  <span className="text-[var(--red)]">· 失败 {summary.failedCount}</span>
+                )}
+                {summary.cancelledCount > 0 && (
+                  <span className="text-[var(--amber)]">· 已取消 {summary.cancelledCount}</span>
+                )}
+              </div>
+              <div className="flex items-center gap-3 t2y-mono text-[var(--muted)]">
+                <span>{summary.percent}%</span>
+                <span>耗时 {elapsedSeconds.toFixed(1)}s</span>
+              </div>
+            </div>
+            <div className="t2y-progress">
+              <div
+                className="t2y-progress-fill"
+                style={{
+                  width: `${summary.percent}%`,
+                  background:
+                    jobState?.status === 'cancelled'
+                      ? 'var(--amber)'
+                      : jobState?.status === 'completed'
+                      ? summary.successCount > 0
+                        ? 'var(--green)'
+                        : 'var(--red)'
+                      : 'var(--blue)',
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {lastBoundInfo && (
           <div className="px-5 py-2.5 bg-[var(--green-bg)] border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
             <span className="text-[var(--green)] font-medium flex items-center gap-1.5">
@@ -282,7 +547,7 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
         <div className="overflow-x-auto">
           {results.length === 0 ? (
             <div className="py-12 text-center text-[13px] text-[var(--muted)]">
-              {running ? '正在解析账号并汇总结果…' : '暂无结果，点击「开始批量获取」后将展示在这里'}
+              {running ? '正在创建解析任务…' : '暂无结果，点击「开始批量获取」后将展示在这里'}
             </div>
           ) : (
             <table className="t2y-table">
@@ -296,7 +561,7 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
               </thead>
               <tbody>
                 {results.map((r, i) => (
-                  <tr key={i}>
+                  <tr key={`${r.raw_input || ''}-${i}`}>
                     <td>
                       <div className="font-semibold">
                         {r.username ? `@${r.username}` : r.raw_input}
@@ -305,19 +570,7 @@ export default function SecUidView({ profiles, settings, onRefresh, onNavigate, 
                         <div className="text-[11px] text-[var(--muted)]">{r.display_name}</div>
                       )}
                     </td>
-                    <td>
-                      {r.status === 'success' ? (
-                        <span className="chip chip-green">
-                          <CheckCircle2 className="w-3 h-3" />
-                          成功
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-[var(--red)] text-[12px]">
-                          <XCircle className="w-3.5 h-3.5 shrink-0" />
-                          {r.error || '失败'}
-                        </span>
-                      )}
-                    </td>
+                    <td>{renderRowStatus(r)}</td>
                     <td className="t2y-mono">{r.video_count || 0}</td>
                     <td>
                       {r.sec_uid ? (

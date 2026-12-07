@@ -12,6 +12,9 @@ SourceMode = Literal["realtime", "backlog", "local"]
 SelectionStatus = Literal["unselected", "queued", "published", "skipped"]
 TaskStatus = Literal["pending", "downloading", "deduping", "uploading", "published", "failed", "cancelled"]
 BacklogSortOrder = Literal["newest_first", "oldest_first", "most_played"]
+SecUidJobStatus = Literal["running", "completed", "cancelled"]
+SecUidItemStatus = Literal["pending", "running", "success", "failed", "cancelled"]
+SecUidProxyMode = Literal["override", "global", "direct"]
 
 
 class CreatorBindingInput(BaseModel):
@@ -74,6 +77,36 @@ class SecUidBatchRequest(BaseModel):
     proxy_url: str | None = None
     cookie: str | None = None
     concurrency: int = Field(default=5, ge=1, le=20)
+
+
+class SecUidJobItem(BaseModel):
+    raw_input: str
+    username: str = ""
+    status: SecUidItemStatus = "pending"
+    error: str = ""
+    video_count: int = 0
+    sec_uid: str = ""
+    display_name: str = ""
+    avatar_url: str = ""
+
+
+class SecUidJobSnapshot(BaseModel):
+    job_id: str
+    seq: int
+    status: SecUidJobStatus
+    proxy_mode: SecUidProxyMode
+    proxy_display: str
+    concurrency: int
+    total: int
+    completed: int
+    success_count: int
+    failed_count: int
+    cancelled_count: int
+    pending_count: int
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    items: list[SecUidJobItem]
 
 
 class SecUidBindRequest(BaseModel):

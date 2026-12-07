@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from backend.api.state import AppContext, get_ctx
+from backend.api.state import AppContext, SecUidJobManager, get_ctx
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
 from backend.db.database import DailyPublishLimitReached
 from backend.db.models import (
@@ -23,7 +24,9 @@ from backend.db.models import (
 )
 from backend.services.dedup_engine import normalize_dedup_options
 from backend.services.tiktok_service import (
+    TikTokProxyError,
     TikTokServiceError,
+    _sanitize_exc_text,
     acquire_media_lease,
     batch_fetch_sec_uids,
     download_watermark_free_video,
@@ -33,8 +36,13 @@ from backend.services.tiktok_service import (
     filter_shorts_videos,
     has_verified_local_download,
     hold_media_lease,
+    mask_proxy_url,
+    normalize_tiktok_username,
     open_bitbrowser_cdp_session,
+    proxy_for_ytdlp,
     release_media_lease,
+    resolve_effective_proxy,
+    validate_proxy_runtime,
 )
 from backend.services.youtube_uploader import prepare_publish_metadata
 
@@ -50,34 +58,207 @@ async def resolve_sec_uids(
     payload: SecUidBatchRequest, ctx: AppContext = Depends(get_ctx)
 ) -> dict[str, Any]:
     settings = ctx.db.get_settings()
-    proxy_url = payload.proxy_url if payload.proxy_url is not None else settings.get("proxy_url", "")
-    cookie = payload.cookie if payload.cookie is not None else settings.get("tiktok_cookie", "")
-    candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+    cleaned = [line.strip() for line in payload.inputs if line and line.strip()]
+    effective_cookie = (payload.cookie or "").strip() or str(settings.get("tiktok_cookie") or "").strip()
 
+    try:
+        effective_proxy, proxy_mode = resolve_effective_proxy(
+            payload.proxy_url, settings.get("proxy_url", "")
+        )
+        if effective_proxy:
+            validate_proxy_runtime(effective_proxy)
+    except TikTokProxyError as exc:
+        err_msg = str(exc)
+        ctx.log_bus.warn(f"secUid 批量获取代理配置异常: {err_msg}", module="secuid")
+        items = []
+        for raw in cleaned:
+            uname = normalize_tiktok_username(raw)
+            items.append(
+                {
+                    "raw_input": raw,
+                    "username": uname,
+                    "status": "failed",
+                    "error": err_msg if uname else "输入内容无效，无法解析用户名",
+                    "video_count": 0,
+                    "sec_uid": "",
+                    "display_name": "",
+                    "avatar_url": "",
+                }
+            )
+        return {"items": items, "success_count": 0, "total": len(cleaned)}
+
+    proxy_display = "直连" if proxy_mode == "direct" else mask_proxy_url(effective_proxy)
     ctx.log_bus.info(
-        f"开始批量获取 TikTok secUid，共 {len(payload.inputs)} 条，并发 {payload.concurrency}",
+        f"开始批量获取 TikTok secUid，共 {len(cleaned)} 条，并发 {payload.concurrency}（{proxy_mode}: {proxy_display}）",
         module="secuid",
     )
-    async with open_bitbrowser_cdp_session(
-        ctx.get_browser_adapter(),
-        candidate_profile_ids=candidate_ids,
-        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"),
-    ) as cdp_ws:
-        if cdp_ws:
-            ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
+
+    if proxy_mode == "override":
         results = await batch_fetch_sec_uids(
-            payload.inputs,
-            proxy_url=proxy_url or "",
-            cookie=cookie or "",
-            cdp_ws_endpoint=cdp_ws,
+            cleaned,
+            proxy_url=effective_proxy,
+            cookie=effective_cookie,
+            cdp_ws_endpoint="",
             concurrency=payload.concurrency,
         )
+    else:
+        candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+        async with open_bitbrowser_cdp_session(
+            ctx.get_browser_adapter(),
+            candidate_profile_ids=candidate_ids,
+            on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"),
+        ) as cdp_ws:
+            if cdp_ws:
+                ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
+            results = await batch_fetch_sec_uids(
+                cleaned,
+                proxy_url=effective_proxy,
+                cookie=effective_cookie,
+                cdp_ws_endpoint=cdp_ws,
+                concurrency=payload.concurrency,
+            )
+
     ok_cnt = sum(1 for r in results if r["status"] == "success")
     ctx.log_bus.success(
         f"secUid 批量获取完成：成功 {ok_cnt} / 总计 {len(results)}",
         module="secuid",
     )
     return {"items": results, "success_count": ok_cnt, "total": len(results)}
+
+
+@router.post("/secuid/jobs")
+async def create_secuid_job(
+    payload: SecUidBatchRequest, ctx: AppContext = Depends(get_ctx)
+) -> dict[str, Any]:
+    cleaned = [line.strip() for line in payload.inputs if line and line.strip()]
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="请输入至少一个 TikTok 用户名或主页链接")
+
+    settings = ctx.db.get_settings()
+    try:
+        effective_proxy, proxy_mode = resolve_effective_proxy(
+            payload.proxy_url, settings.get("proxy_url", "")
+        )
+        if effective_proxy:
+            validate_proxy_runtime(effective_proxy)
+    except TikTokProxyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    effective_cookie = (payload.cookie or "").strip() or str(settings.get("tiktok_cookie") or "").strip()
+    proxy_display = "直连" if proxy_mode == "direct" else mask_proxy_url(effective_proxy)
+
+    job_id, initial_snapshot, cancel_event = ctx.secuid_jobs.create_job(
+        cleaned_inputs=cleaned,
+        proxy_mode=proxy_mode,
+        proxy_display=proxy_display,
+        concurrency=payload.concurrency,
+    )
+
+    ctx.log_bus.info(
+        f"创建 secUid 批量解析任务 [{job_id}]，共 {len(cleaned)} 条，并发 {payload.concurrency}（{proxy_mode}: {proxy_display}）",
+        module="secuid",
+    )
+    ctx.log_bus.broadcast_event("secuid_job_progress", initial_snapshot)
+
+    loop = asyncio.get_running_loop()
+
+    def _emit_progress(snap: dict[str, Any] | None) -> None:
+        if snap is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(ctx.log_bus.broadcast_event, "secuid_job_progress", snap)
+        except RuntimeError:
+            pass
+
+    def _on_item_progress(idx: int, item_result: dict[str, Any]) -> None:
+        snap = ctx.secuid_jobs.update_item(job_id, idx, item_result)
+        _emit_progress(snap)
+
+    async def _run_job() -> None:
+        try:
+            running_snap = ctx.secuid_jobs.mark_items_running(job_id)
+            _emit_progress(running_snap)
+            if cancel_event.is_set():
+                return
+
+            if proxy_mode == "override":
+                results = await batch_fetch_sec_uids(
+                    cleaned,
+                    proxy_url=effective_proxy,
+                    cookie=effective_cookie,
+                    cdp_ws_endpoint="",
+                    concurrency=payload.concurrency,
+                    cancel_event=cancel_event,
+                    on_progress=_on_item_progress,
+                )
+            else:
+                candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+                async with open_bitbrowser_cdp_session(
+                    ctx.get_browser_adapter(),
+                    candidate_profile_ids=candidate_ids,
+                    cancel_event=cancel_event,
+                    on_error=lambda msg: ctx.log_bus.warn(
+                        f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"
+                    ),
+                ) as cdp_ws:
+                    if cdp_ws:
+                        ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
+                    results = await batch_fetch_sec_uids(
+                        cleaned,
+                        proxy_url=effective_proxy,
+                        cookie=effective_cookie,
+                        cdp_ws_endpoint=cdp_ws,
+                        concurrency=payload.concurrency,
+                        cancel_event=cancel_event,
+                        on_progress=_on_item_progress,
+                    )
+
+            final_snap = ctx.secuid_jobs.complete_job(job_id, results)
+            if final_snap is not None:
+                _emit_progress(final_snap)
+                ctx.log_bus.success(
+                    f"secUid 批量获取完成 [{job_id}]：成功 {final_snap['success_count']} / 总计 {final_snap['total']}",
+                    module="secuid",
+                )
+        except asyncio.CancelledError:
+            snap, transitioned = ctx.secuid_jobs.cancel_job(job_id, error_msg="已手动取消")
+            if transitioned and snap is not None:
+                _emit_progress(snap)
+            raise
+        except Exception as exc:
+            err_text = _sanitize_exc_text(str(exc), effective_proxy)
+            if effective_proxy:
+                yt_proxy = proxy_for_ytdlp(effective_proxy)
+                masked_yt = mask_proxy_url(yt_proxy)
+                if yt_proxy and masked_yt and masked_yt != yt_proxy:
+                    err_text = err_text.replace(yt_proxy, masked_yt)
+            err_text = re.sub(r"://[^/@\s]+@", "://***@", err_text)
+            ctx.log_bus.error(f"secUid 解析任务异常 [{job_id}]: {err_text}", module="secuid")
+            final_snap = ctx.secuid_jobs.complete_job(job_id, fallback_error=err_text or "解析任务异常")
+            _emit_progress(final_snap)
+
+    task = asyncio.create_task(_run_job())
+    ctx.secuid_jobs.attach_task(job_id, task)
+    return initial_snapshot
+
+
+@router.get("/secuid/jobs/{job_id}")
+def get_secuid_job(job_id: str, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    snap = ctx.secuid_jobs.get_job(job_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="解析任务不存在")
+    return snap
+
+
+@router.post("/secuid/jobs/{job_id}/cancel")
+async def cancel_secuid_job(job_id: str, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    snap, transitioned = ctx.secuid_jobs.cancel_job(job_id, error_msg="已手动取消")
+    if snap is None:
+        raise HTTPException(status_code=404, detail="解析任务不存在")
+    if transitioned:
+        ctx.log_bus.warn(f"已手动取消 secUid 解析任务 [{job_id}]", module="secuid")
+        ctx.log_bus.broadcast_event("secuid_job_progress", snap)
+    return snap
 
 
 @router.post("/secuid/bind")

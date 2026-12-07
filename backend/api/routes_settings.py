@@ -27,7 +27,13 @@ from backend.services.dedup_engine import (
 )
 from backend.services.ffmpeg_installer import FFmpegInstallError, install_portable_ffmpeg
 from backend.services.llm_rewriter import LLMRewriteError, rewrite_title_description
-from backend.services.tiktok_service import test_proxy_connectivity, try_unlink_unleased_media
+from backend.services.tiktok_service import (
+    TikTokProxyError,
+    mask_proxy_url,
+    normalize_proxy_url,
+    test_proxy_connectivity,
+    try_unlink_unleased_media,
+)
 from backend.services.updater import UpdaterError, check_for_update, download_and_apply_update
 from backend.version import APP_VERSION, DEFAULT_UPDATE_REPO
 
@@ -81,6 +87,15 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.put("")
 def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    if "proxy_url" in patch:
+        raw_proxy = str(patch.get("proxy_url") or "").strip()
+        if raw_proxy:
+            try:
+                patch["proxy_url"] = normalize_proxy_url(raw_proxy)
+            except TikTokProxyError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            patch["proxy_url"] = ""
     if "bitbrowser_host" in patch:
         patch["bitbrowser_host"] = str(patch.get("bitbrowser_host") or "").strip() or "127.0.0.1"
     if "update_repo" in patch:
@@ -175,9 +190,20 @@ async def test_bitbrowser(
 
 @router.post("/test-proxy")
 async def test_proxy(payload: ProxyTestRequest, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    res = await test_proxy_connectivity(payload.proxy_url)
+    try:
+        res = await test_proxy_connectivity(payload.proxy_url)
+    except TikTokProxyError as exc:
+        res = {
+            "ok": False,
+            "proxy_url": mask_proxy_url(payload.proxy_url),
+            "checks": {},
+            "message": str(exc),
+        }
     if res["ok"]:
-        ctx.log_bus.success(f"代理连通性测试通过 ({payload.proxy_url or '直连'})", module="settings")
+        ctx.log_bus.success(
+            f"代理连通性测试通过 ({res.get('proxy_url') or mask_proxy_url(payload.proxy_url) or '直连'})",
+            module="settings",
+        )
     else:
         ctx.log_bus.warn(f"代理连通性测试异常: {res['message']}", module="settings")
     return res

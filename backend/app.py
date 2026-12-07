@@ -23,7 +23,7 @@ from backend.api.routes_profiles import router as profiles_router
 from backend.api.routes_settings import router as settings_router
 from backend.api.routes_tasks import router as tasks_router
 from backend.api.routes_tiktok import router as tiktok_router
-from backend.api.state import AppContext
+from backend.api.state import AppContext, SecUidJobManager
 from backend.api.ws_logs import router as ws_router
 from backend.config import ensure_data_subdirs, get_bundle_root, get_data_dir
 from backend.db.database import Database
@@ -167,7 +167,14 @@ def create_app(
         sched_extra["browser_adapter_factory"] = browser_adapter_factory
 
     scheduler = AutomationScheduler(db=db, log_bus=log_bus, data_dirs=data_dirs, **sched_extra)
-    ctx = AppContext(db=db, log_bus=log_bus, data_dirs=data_dirs, scheduler=scheduler)
+    secuid_jobs = SecUidJobManager()
+    ctx = AppContext(
+        db=db,
+        log_bus=log_bus,
+        data_dirs=data_dirs,
+        scheduler=scheduler,
+        secuid_jobs=secuid_jobs,
+    )
     auth_state = InstanceAuthState(
         require_auth=require_auth,
         allowed_hosts=allowed_hosts,
@@ -186,6 +193,7 @@ def create_app(
         try:
             yield
         finally:
+            await ctx.secuid_jobs.shutdown()
             await scheduler.stop()
             kill_all_active_ffmpeg()
             try:

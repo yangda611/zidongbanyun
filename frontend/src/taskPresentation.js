@@ -72,3 +72,158 @@ export function shouldApplyTaskUpdate(existing, incoming) {
   }
   return true;
 }
+
+const SECUID_TERMINAL_JOB_STATUSES = new Set(['completed', 'cancelled']);
+
+export function maskProxyDisplay(url) {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)(.*)$/);
+  const prefix = schemeMatch ? schemeMatch[1] : '';
+  const rest = schemeMatch ? schemeMatch[2] : trimmed;
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx === -1 ? rest : rest.slice(0, delimIdx);
+  const suffix = delimIdx === -1 ? '' : rest.slice(delimIdx);
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx !== -1) {
+    return `${prefix}***@${authority.slice(atIdx + 1)}${suffix}`;
+  }
+  return trimmed;
+}
+
+export function resolveSecUidProxyMode(proxyOverride, globalProxyUrl) {
+  const overrideText = typeof proxyOverride === 'string' ? proxyOverride.trim() : '';
+  if (overrideText) {
+    return {
+      mode: 'override',
+      display: maskProxyDisplay(overrideText),
+      isDirect: false,
+    };
+  }
+  const globalText = typeof globalProxyUrl === 'string' ? globalProxyUrl.trim() : '';
+  if (globalText) {
+    return {
+      mode: 'global',
+      display: maskProxyDisplay(globalText),
+      isDirect: false,
+    };
+  }
+  return {
+    mode: 'direct',
+    display: '直连',
+    isDirect: true,
+  };
+}
+
+export function summarizeSecUidJob(job) {
+  if (!job || typeof job !== 'object') {
+    return {
+      total: 0,
+      completed: 0,
+      successCount: 0,
+      failedCount: 0,
+      cancelledCount: 0,
+      pendingCount: 0,
+      percent: 0,
+      isRunning: false,
+    };
+  }
+
+  const items = Array.isArray(job.items) ? job.items : null;
+  const total = items ? items.length : Math.max(0, Number(job.total || 0));
+
+  let successCount = 0;
+  let failedCount = 0;
+  let cancelledCount = 0;
+  let pendingCount = 0;
+
+  if (items) {
+    for (const item of items) {
+      const status = item?.status;
+      if (status === 'success') successCount += 1;
+      else if (status === 'failed') failedCount += 1;
+      else if (status === 'cancelled') cancelledCount += 1;
+      else pendingCount += 1;
+    }
+  } else {
+    successCount = Math.max(0, Number(job.success_count || 0));
+    failedCount = Math.max(0, Number(job.failed_count || 0));
+    cancelledCount = Math.max(0, Number(job.cancelled_count || 0));
+    const summedDone = successCount + failedCount + cancelledCount;
+    const rawCompleted = Number(job.completed);
+    const done = Number.isFinite(rawCompleted) ? Math.max(rawCompleted, summedDone) : summedDone;
+    pendingCount = Math.max(0, total - done);
+  }
+
+  const doneFromCounts = successCount + failedCount + cancelledCount;
+  const rawCompleted = Number(job.completed);
+  const completed = items
+    ? doneFromCounts
+    : Math.min(total, Number.isFinite(rawCompleted) ? Math.max(doneFromCounts, rawCompleted) : doneFromCounts);
+  const percent = total > 0 ? Math.max(0, Math.min(100, Math.round((completed / total) * 100))) : 0;
+  const isRunning = job.status === 'running';
+
+  return {
+    total,
+    completed,
+    successCount,
+    failedCount,
+    cancelledCount,
+    pendingCount,
+    percent,
+    isRunning,
+  };
+}
+
+export function shouldApplySecUidJobUpdate(currentJob, incomingJob) {
+  if (!incomingJob || typeof incomingJob !== 'object' || !incomingJob.job_id) {
+    return false;
+  }
+  if (!currentJob) {
+    return true;
+  }
+  if (currentJob.job_id && currentJob.job_id !== incomingJob.job_id) {
+    return false;
+  }
+
+  const currentTerminal = SECUID_TERMINAL_JOB_STATUSES.has(currentJob.status);
+  const incomingTerminal = SECUID_TERMINAL_JOB_STATUSES.has(incomingJob.status);
+
+  if (currentTerminal && !incomingTerminal) {
+    return false;
+  }
+
+  const hasCurrentSeq = currentJob.seq !== null && currentJob.seq !== undefined && Number.isFinite(Number(currentJob.seq));
+  const hasIncomingSeq = incomingJob.seq !== null && incomingJob.seq !== undefined && Number.isFinite(Number(incomingJob.seq));
+
+  if (hasCurrentSeq && hasIncomingSeq) {
+    const currSeq = Number(currentJob.seq);
+    const nextSeq = Number(incomingJob.seq);
+    if (nextSeq < currSeq) return false;
+    if (nextSeq > currSeq) return true;
+    if (!currentTerminal && incomingTerminal) return true;
+    return false;
+  }
+
+  if (!currentTerminal && incomingTerminal) {
+    return true;
+  }
+
+  const currDone =
+    currentJob.completed !== null && currentJob.completed !== undefined && Number.isFinite(Number(currentJob.completed))
+      ? Number(currentJob.completed)
+      : summarizeSecUidJob(currentJob).completed;
+  const nextDone =
+    incomingJob.completed !== null && incomingJob.completed !== undefined && Number.isFinite(Number(incomingJob.completed))
+      ? Number(incomingJob.completed)
+      : summarizeSecUidJob(incomingJob).completed;
+
+  if (nextDone < currDone) return false;
+  if (nextDone > currDone) return true;
+
+  if (!currentTerminal && !incomingTerminal) {
+    return true;
+  }
+  return false;
+}
