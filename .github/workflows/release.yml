@@ -117,6 +117,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath "dist/zidongbanyun/zidongbanyun.exe")) { throw "Missing zidongbanyun.exe" }
           if (-not (Test-Path -LiteralPath "dist/zidongbanyun/_internal")) { throw "Missing _internal/" }
+          if (-not (Test-Path -LiteralPath "assets/zidongbanyun.exe.config")) { throw "Missing assets/zidongbanyun.exe.config" }
+          Copy-Item -LiteralPath "assets/zidongbanyun.exe.config" -Destination "dist/zidongbanyun/zidongbanyun.exe.config" -Force
+          if (-not (Test-Path -LiteralPath "dist/zidongbanyun/zidongbanyun.exe.config")) { throw "Missing dist/zidongbanyun/zidongbanyun.exe.config" }
           if (Test-Path -LiteralPath "dist/zidongbanyun/data") { Remove-Item -LiteralPath "dist/zidongbanyun/data" -Recurse -Force }
           if (Test-Path -LiteralPath "dist/zidongbanyun/tools") { Remove-Item -LiteralPath "dist/zidongbanyun/tools" -Recurse -Force }
 

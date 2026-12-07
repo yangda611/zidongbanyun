@@ -535,7 +535,7 @@ def test_third_round_signoff_invariants(tmp_path):
     )
     cfg = json.loads(script_path.with_suffix(".config.json").read_text(encoding="utf-8"))
     assert cfg["app_ready_path"].endswith(".app_ready")
-    assert cfg["health_check_ms"] == 25000
+    assert cfg["health_check_ms"] == 30000
     assert "Missing relaunch executable after update copy" in script_path.read_text(encoding="utf-8")
 
     # 2) #15 concurrent first poll: second caller reading stale empty baseline still enqueues new video
@@ -593,3 +593,42 @@ def test_third_round_signoff_invariants(tmp_path):
     tiktok_service._MEDIA_GRACE_UNTIL.clear()
     deleted, sz = tiktok_service.try_unlink_unleased_media(media)
     assert deleted is True and sz == 8 and not media.exists()
+
+
+def test_dotnet_remote_sources_config_and_instance_lock(tmp_path):
+    import xml.etree.ElementTree as ET
+    from backend import main as desktop_main
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg_path = repo_root / "assets" / "zidongbanyun.exe.config"
+    assert cfg_path.is_file(), "assets/zidongbanyun.exe.config is required so downloaded ZIPs load pythonnet/WebView2"
+    root = ET.fromstring(cfg_path.read_text(encoding="utf-8"))
+    node = root.find("./runtime/loadFromRemoteSources")
+    assert node is not None and node.attrib.get("enabled") == "true"
+
+    # UPX must stay disabled so .NET assemblies (Python.Runtime.dll / WebView2) are never corrupted
+    spec_text = (repo_root / "zidongbanyun.spec").read_text(encoding="utf-8")
+    assert "upx=True" not in spec_text
+
+    # Both local build script and GitHub Actions workflow must ship zidongbanyun.exe.config beside the exe
+    assert "zidongbanyun.exe.config" in (repo_root / "scripts" / "build.ps1").read_text(encoding="utf-8")
+    assert "zidongbanyun.exe.config" in (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    # Single-instance lock must block a second holder without mutating the lock file content
+    lock_dir = tmp_path / "inst"
+    h1 = desktop_main._acquire_instance_lock(lock_dir)
+    assert h1 is not None
+    try:
+        h1.seek(0)
+        expected_bytes = h1.read()
+        assert expected_bytes == f"{os.getpid()}\n".encode("ascii")
+        h2 = desktop_main._acquire_instance_lock(lock_dir)
+        assert h2 is None
+        h1.seek(0)
+        assert h1.read() == expected_bytes
+    finally:
+        desktop_main._release_instance_lock(h1)
+    assert (lock_dir / ".instance.lock").read_bytes() == expected_bytes
+
+    # Browser fallback must NEVER run automatically on updater relaunch
+    assert desktop_main._prompt_browser_fallback(RuntimeError("boom"), is_updater_relaunch=True) is False

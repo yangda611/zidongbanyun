@@ -316,7 +316,7 @@ def generate_apply_script(
     log_path: Path | None = None,
     manifest_names: tuple[str, ...] | list[str] | None = None,
     wait_timeout_seconds: int = 60,
-    health_check_seconds: float = 25.0,
+    health_check_seconds: float = 30.0,
 ) -> Path:
     """Generate a detached PowerShell 5.1 updater script reading all paths from UTF-8 JSON config with -LiteralPath.
 
@@ -743,6 +743,10 @@ async def download_and_apply_update(
         config_path = script_path.with_suffix(".config.json")
         updater_log = (log_dir / "updater.log") if log_dir else (install_dir / "data" / "logs" / "updater.log")
         try:
+            manifest = [exe_name, "_internal"]
+            exe_cfg_name = f"{exe_name}.config"
+            if (staged_root / exe_cfg_name).is_file():
+                manifest.append(exe_cfg_name)
             generate_apply_script(
                 script_path,
                 pid=os.getpid(),
@@ -751,7 +755,7 @@ async def download_and_apply_update(
                 exe_name=exe_name,
                 cleanup_dir=work_dir,
                 log_path=updater_log,
-                manifest_names=(exe_name, "_internal"),
+                manifest_names=tuple(manifest),
             )
             creationflags = 0
             if os.name == "nt":

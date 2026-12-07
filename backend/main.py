@@ -103,7 +103,7 @@ def _load_tray_image():
     return img
 
 
-def _start_system_tray(window, app):
+def _start_system_tray(window, app, *, shutdown_server=None, open_browser_cb=None):
     """Start optional Windows system tray icon with Show / Open Data / Quit menu."""
     if os.name != "nt":
         return None
@@ -114,11 +114,17 @@ def _start_system_tray(window, app):
         tray_holder = {"icon": None}
 
         def _show_window(_icon=None, _item=None):
-            try:
-                window.show()
-                window.restore()
-            except Exception:
-                pass
+            if window is not None:
+                try:
+                    window.show()
+                    window.restore()
+                except Exception:
+                    pass
+            elif open_browser_cb is not None:
+                try:
+                    open_browser_cb()
+                except Exception:
+                    pass
 
         def _open_data(_icon=None, _item=None):
             try:
@@ -133,10 +139,16 @@ def _start_system_tray(window, app):
                     tray_holder["icon"].stop()
             except Exception:
                 pass
-            try:
-                window.destroy()
-            except Exception:
-                pass
+            if window is not None:
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+            if shutdown_server is not None:
+                try:
+                    shutdown_server()
+                except Exception:
+                    pass
 
         def _on_closing():
             if state["force_quit"]:
@@ -159,15 +171,17 @@ def _start_system_tray(window, app):
                 return True
             return False
 
+        primary_label = "显示主窗口" if window is not None else "在浏览器中打开控制台"
         menu = pystray.Menu(
-            pystray.MenuItem("显示主窗口", _show_window, default=True),
+            pystray.MenuItem(primary_label, _show_window, default=True),
             pystray.MenuItem("打开数据目录 (data/)", _open_data),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("完全退出程序", _quit_app),
         )
         icon = pystray.Icon("T2Y", _load_tray_image(), "T2Y · 自动搬运控制台", menu)
         tray_holder["icon"] = icon
-        window.events.closing += _on_closing
+        if window is not None:
+            window.events.closing += _on_closing
         app.state.request_shutdown = _quit_app
         threading.Thread(target=icon.run, daemon=True, name="system_tray").start()
         return icon
@@ -176,18 +190,20 @@ def _start_system_tray(window, app):
 
 
 def _acquire_instance_lock(data_dir):
-    """Acquire an OS-enforced non-blocking single-instance lock scoped to data_dir."""
+    """Acquire an OS-enforced non-blocking single-instance lock scoped to data_dir without mutating on contention."""
     lock_path = data_dir / ".instance.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+b")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    try:
+        fh = os.fdopen(fd, "r+b")
+    except Exception:
+        os.close(fd)
+        raise
     try:
         fh.seek(0)
         if os.name == "nt":
             import msvcrt
 
-            fh.write(b" ")
-            fh.flush()
-            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -242,6 +258,36 @@ def _notify_already_running() -> None:
             ctypes.windll.user32.MessageBoxW(0, msg, "T2Y", 0x40)  # type: ignore[attr-defined]
         except Exception:
             pass
+
+
+def _prompt_browser_fallback(exc: Exception, *, is_updater_relaunch: bool = False) -> bool:
+    """Ask the user before opening the system browser if PyWebView fails; never silently fall back."""
+    if is_updater_relaunch or os.name != "nt" or not getattr(sys, "frozen", False):
+        return False
+    low = str(exc).lower()
+    if "python.runtime" in low or "0x80131515" in low or "clr" in low:
+        hint = (
+            "原因：Windows 安全策略阻止加载下载解压后的 .NET 组件。\n"
+            "建议：确认主程序同目录下存在 zidongbanyun.exe.config，"
+            "或右键压缩包 →「属性」→ 勾选「解除锁定」后重新解压。"
+        )
+    elif "webview2" in low or "edgechromium" in low:
+        hint = "原因：未检测到 Microsoft Edge WebView2 运行时。\n建议：安装 Edge WebView2 Runtime 后重新打开。"
+    else:
+        hint = "详情请查看 data\\logs\\desktop_runtime.log。"
+    msg = (
+        f"T2Y 原生桌面窗口启动失败：\n{exc}\n\n{hint}\n\n"
+        "是否临时改用系统浏览器打开控制台？\n"
+        "（点击「否」将直接退出，不会在后台残留进程）"
+    )
+    try:
+        import ctypes
+
+        # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100)
+        ret = ctypes.windll.user32.MessageBoxW(0, msg, "T2Y · 桌面窗口启动失败", 0x134)  # type: ignore[attr-defined]
+        return int(ret) == 6  # IDYES
+    except Exception:
+        return False
 
 
 def _allowed_local_hosts_and_origins(host: str, port: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -310,15 +356,14 @@ def main() -> None:
             sys.exit(1)
 
         ready_marker_file = (os.environ.get("T2Y_UPDATE_READY_FILE") or "").strip()
-        if ready_marker_file:
-            try:
-                Path(ready_marker_file).write_text(f"ready:{os.getpid()}", encoding="utf-8")
-            except OSError:
-                pass
-
         boot_code = app.state.auth.issue_boot_code()
         launch_url = f"{base_url}/?boot={boot_code}"
-        tray_icon = None
+        shutdown_server = lambda: setattr(server, "should_exit", True)
+        tray_lock = threading.Lock()
+        tray_holder: dict[str, Any] = {"icon": None}
+        gui_aborted = threading.Event()
+        exit_code = 0
+
         try:
             import webview
 
@@ -330,29 +375,81 @@ def main() -> None:
                 min_size=(1024, 720),
                 text_select=True,
             )
-            app.state.request_shutdown = lambda: window.destroy()
-            tray_icon = _start_system_tray(window, app)
-            webview.start(debug=False)
-        except Exception as exc:
-            fallback_code = app.state.auth.issue_boot_code()
-            fallback_url = f"{base_url}/?boot={fallback_code}"
-            app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
-            print(
-                f"PyWebView 桌面窗体启动失败（已自动回退到系统浏览器访问 {base_url}，配对码: {app.state.auth.pair_code}）: {exc}",
-                file=sys.stderr,
-            )
-            try:
-                webbrowser.open(fallback_url)
-            except Exception:
-                pass
-            try:
-                server_thread.join()
-            except KeyboardInterrupt:
-                pass
-        finally:
-            if tray_icon is not None:
+            def _request_window_shutdown() -> None:
                 try:
-                    tray_icon.stop()
+                    window.destroy()
+                except Exception:
+                    pass
+                shutdown_server()
+
+            app.state.request_shutdown = _request_window_shutdown
+
+            def _on_gui_ready() -> None:
+                # Wait until the native window is actually shown (not aborted) before spawning tray
+                # or reporting update readiness to apply_update.ps1.
+                wait_deadline = time.monotonic() + 22.0
+                while not gui_aborted.is_set() and time.monotonic() < wait_deadline:
+                    if window.events.shown.wait(timeout=0.2):
+                        break
+                if gui_aborted.is_set() or not window.events.shown.is_set():
+                    return
+                with tray_lock:
+                    if gui_aborted.is_set():
+                        return
+                    tray_holder["icon"] = _start_system_tray(window, app, shutdown_server=shutdown_server)
+                if ready_marker_file:
+                    try:
+                        Path(ready_marker_file).write_text(f"ready:{os.getpid()}", encoding="utf-8")
+                    except OSError:
+                        pass
+
+            webview.start(func=_on_gui_ready, debug=False)
+        except Exception as exc:
+            gui_aborted.set()
+            with tray_lock:
+                old_tray = tray_holder["icon"]
+                tray_holder["icon"] = None
+            if old_tray is not None:
+                try:
+                    old_tray.stop()
+                except Exception:
+                    pass
+            print(f"PyWebView 桌面窗体启动失败: {exc}", file=sys.stderr)
+            if _prompt_browser_fallback(exc, is_updater_relaunch=bool(ready_marker_file)):
+                def _open_fallback_browser() -> None:
+                    code = app.state.auth.issue_boot_code()
+                    webbrowser.open(f"{base_url}/?boot={code}")
+
+                app.state.request_shutdown = shutdown_server
+                print(
+                    f"用户已选择临时使用系统浏览器访问 {base_url}（手动配对码: {app.state.auth.pair_code}）",
+                    file=sys.stderr,
+                )
+                with tray_lock:
+                    tray_holder["icon"] = _start_system_tray(
+                        None,
+                        app,
+                        shutdown_server=shutdown_server,
+                        open_browser_cb=_open_fallback_browser,
+                    )
+                try:
+                    _open_fallback_browser()
+                except Exception:
+                    pass
+                try:
+                    server_thread.join()
+                except KeyboardInterrupt:
+                    pass
+            else:
+                exit_code = 1
+        finally:
+            gui_aborted.set()
+            with tray_lock:
+                active_tray = tray_holder["icon"]
+                tray_holder["icon"] = None
+            if active_tray is not None:
+                try:
+                    active_tray.stop()
                 except Exception:
                     pass
             server.should_exit = True
@@ -360,6 +457,8 @@ def main() -> None:
             join_timeout = 55.0 if has_submitting() else 10.0
             server_thread.join(timeout=join_timeout)
             kill_all_active_ffmpeg()
+        if exit_code:
+            sys.exit(exit_code)
     finally:
         _release_instance_lock(lock_fh)
 

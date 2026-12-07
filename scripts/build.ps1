@@ -133,6 +133,11 @@ try {
         }
         & $VenvPy -m PyInstaller --noconfirm --clean $SpecPath
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败。" }
+        $DotNetCfg = Join-Path $RepoRoot "assets\zidongbanyun.exe.config"
+        if (-not (Test-Path -LiteralPath $DotNetCfg)) {
+            throw "缺少 .NET 宿主配置文件: $DotNetCfg"
+        }
+        Copy-Item -LiteralPath $DotNetCfg -Destination (Join-Path $OutBase "zidongbanyun.exe.config") -Force
     } else {
         $IconPath = Join-Path $RepoRoot "assets\app.ico"
         $PyInstallerArgs = @(
@@ -169,6 +174,10 @@ try {
         $PyInstallerArgs += (Join-Path $RepoRoot "backend\main.py")
         & $VenvPy @PyInstallerArgs
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败。" }
+        $DotNetCfg = Join-Path $RepoRoot "assets\zidongbanyun.exe.config"
+        if (Test-Path -LiteralPath $DotNetCfg) {
+            Copy-Item -LiteralPath $DotNetCfg -Destination (Join-Path $RepoRoot "dist\zidongbanyun.exe.config") -Force
+        }
     }
 }
 finally {
