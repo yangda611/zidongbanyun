@@ -157,6 +157,24 @@ export const TUTORIAL_STEPS = [
       { at: 5400, cursor: { x: 44, y: 80 }, caption: '⑤ 自动下载无水印成片并发布 Shorts，全程可追溯' },
     ],
   },
+  {
+    id: 'contact',
+    num: 7,
+    kind: 'cute-contact',
+    tab: 'dashboard',
+    tabLabel: '总览',
+    target: 'contact-developer',
+    fallbackTarget: null,
+    stageTitle: '随时反馈 · 联系开发人员',
+    durationMs: 6000,
+    badge: '贴心反馈',
+    title: '有问题？随时来戳开发者',
+    summary: '使用中遇到任何问题或好点子，点击左下角「联系开发人员」就能直接反馈，我们会火速赶来～',
+    fallbackSummary: '使用中遇到任何问题或好点子，打开左下角菜单找到「联系开发人员」就能随时反馈哦～',
+    ctaLabel: '好哒，开始使用！',
+    bullets: [],
+    phases: [],
+  },
 ];
 
 export function shouldAutoOpenTutorial({
@@ -337,4 +355,214 @@ export function computePopoverLayout({
     }
   }
   return best;
+}
+
+export function isRectVisibleInViewport(rect, viewport = { width: 1280, height: 800 }) {
+  if (!rect) return false;
+  const width = Number(rect.width || 0);
+  const height = Number(rect.height || 0);
+  if (width <= 0 || height <= 0) return false;
+  const top = Number(rect.top || 0);
+  const left = Number(rect.left || 0);
+  const vw = Math.max(1, Number(viewport?.width || 1280));
+  const vh = Math.max(1, Number(viewport?.height || 800));
+  return left + width > 0 && top + height > 0 && left < vw && top < vh;
+}
+
+export function getNextFocusIndex({ currentIndex = -1, total = 0, shiftKey = false } = {}) {
+  const count = Math.trunc(Number(total) || 0);
+  if (count <= 0) return -1;
+  const idx = Math.trunc(Number(currentIndex));
+  if (!Number.isFinite(idx) || idx < 0 || idx >= count) {
+    return shiftKey ? count - 1 : 0;
+  }
+  return shiftKey ? (idx - 1 + count) % count : (idx + 1) % count;
+}
+
+export function isVerticallyScrollable(scrollHeight, clientHeight) {
+  const sh = Number(scrollHeight) || 0;
+  const ch = Number(clientHeight) || 0;
+  return ch > 0 && sh > ch + 1;
+}
+
+/**
+ * Compute position, maxHeight, compact flags, and arrow anchor for the cute Step 7
+ * feedback bubble card. Decouples target visibility from card fit so visible targets
+ * always keep their cutout + normal copy while never overlapping the target or clipping CTA.
+ */
+export function computeCuteBubbleLayout({
+  targetRect = null,
+  viewport = { width: 1280, height: 800 },
+  cardWidth = 312,
+  cardHeight = 248,
+  padding = 12,
+  gap = 16,
+  cutoutPadding = 6,
+} = {}) {
+  const vw = Math.max(120, Number(viewport?.width || 1280));
+  const vh = Math.max(120, Number(viewport?.height || 800));
+  const margin = vw < 300 || vh <= 260 ? 8 : padding;
+  const cw = Math.max(100, Math.min(cardWidth, vw - margin * 2));
+  const targetVisible = isRectVisibleInViewport(targetRect, { width: vw, height: vh });
+
+  const buildCenterFallback = () => {
+    const maxHeight = Math.max(80, vh - margin * 2);
+    const ch = Math.min(cardHeight, maxHeight);
+    const compact = maxHeight <= 240 || vh <= 320;
+    const ultraCompact = maxHeight <= 185 || vh <= 260;
+    const top = Math.round(clamp((vh - ch) / 2, margin, vh - ch - margin));
+    const boundedMaxH = Math.round(Math.max(80, vh - top - margin));
+    return {
+      targetVisible: false,
+      mode: 'center',
+      placement: 'center',
+      top,
+      bottom: null,
+      left: Math.round(clamp((vw - cw) / 2, margin, vw - cw - margin)),
+      width: Math.round(cw),
+      maxHeight: boundedMaxH,
+      compact,
+      ultraCompact,
+      showArrow: false,
+      arrowSide: null,
+      arrowOffset: 0,
+      arrow: { show: false, side: null, offset: 0 },
+      cutoutRect: null,
+    };
+  };
+
+  if (!targetVisible) {
+    return buildCenterFallback();
+  }
+
+  const target = {
+    top: Number(targetRect.top || 0),
+    left: Number(targetRect.left || 0),
+    width: Number(targetRect.width || 0),
+    height: Number(targetRect.height || 0),
+  };
+  const cTop = Math.max(0, target.top - cutoutPadding);
+  const cLeft = Math.max(0, target.left - cutoutPadding);
+  const cRight = Math.min(vw, target.left + target.width + cutoutPadding);
+  const cBottom = Math.min(vh, target.top + target.height + cutoutPadding);
+  const cutoutRect = {
+    top: Math.round(cTop),
+    left: Math.round(cLeft),
+    width: Math.round(Math.max(0, cRight - cLeft)),
+    height: Math.round(Math.max(0, cBottom - cTop)),
+  };
+
+  const targetCenterX = target.left + target.width / 2;
+  const targetCenterY = target.top + target.height / 2;
+
+  const makeTopLayout = (usedGap) => {
+    const maxHeight = Math.max(80, Math.round(cTop - usedGap - margin));
+    const ch = Math.min(cardHeight, maxHeight);
+    const left = Math.round(clamp(cLeft, margin, vw - cw - margin));
+    const top = Math.round(Math.max(margin, cTop - usedGap - ch));
+    const bottom = Math.round(vh - (cTop - usedGap));
+    const compact = maxHeight <= 240 || vh <= 320;
+    const ultraCompact = maxHeight <= 185 || vh <= 260;
+    const showArrow = usedGap >= 12 && maxHeight >= 150;
+    const arrowOffset = Math.round(clamp(targetCenterX - left, 18, cw - 18));
+    return {
+      targetVisible: true,
+      mode: 'anchored',
+      placement: 'top',
+      top,
+      bottom,
+      left,
+      width: Math.round(cw),
+      maxHeight,
+      compact,
+      ultraCompact,
+      showArrow,
+      arrowSide: showArrow ? 'bottom' : null,
+      arrowOffset: showArrow ? arrowOffset : 0,
+      arrow: { show: showArrow, side: showArrow ? 'bottom' : null, offset: showArrow ? arrowOffset : 0 },
+      cutoutRect,
+    };
+  };
+
+  const makeRightLayout = (usedGap) => {
+    const availRightW = vw - cRight - usedGap - margin;
+    const width = Math.round(Math.min(cw, Math.max(100, availRightW)));
+    const left = Math.round(cRight + usedGap);
+    const availH = Math.max(80, vh - margin * 2);
+    const effectiveH = Math.min(cardHeight, availH);
+    const top = Math.round(clamp(targetCenterY - effectiveH / 2, margin, vh - effectiveH - margin));
+    const maxHeight = Math.round(Math.max(80, vh - top - margin));
+    const compact = maxHeight <= 240 || vh <= 320;
+    const ultraCompact = maxHeight <= 185 || vh <= 260;
+    const showArrow = usedGap >= 12 && maxHeight >= 150;
+    const arrowOffset = Math.round(clamp(targetCenterY - top, 18, Math.min(effectiveH, maxHeight) - 18));
+    return {
+      targetVisible: true,
+      mode: 'anchored',
+      placement: 'right',
+      top,
+      bottom: null,
+      left,
+      width,
+      maxHeight,
+      compact,
+      ultraCompact,
+      showArrow,
+      arrowSide: showArrow ? 'left' : null,
+      arrowOffset: showArrow ? arrowOffset : 0,
+      arrow: { show: showArrow, side: showArrow ? 'left' : null, offset: showArrow ? arrowOffset : 0 },
+      cutoutRect,
+    };
+  };
+
+  // 1. Standard spacious desktop: fits cleanly above the button with normal gap
+  const normalTopAvail = cTop - gap - margin;
+  if (normalTopAvail >= cardHeight) {
+    return makeTopLayout(gap);
+  }
+
+  // 2. Tight/short/narrow viewports: compare compact top vs right without ever overlapping target
+  const tightGap = 8;
+  const rightGap = vw - cRight - margin >= cw + 12 ? 12 : tightGap;
+  const availTop = cTop - tightGap - margin;
+  const availRightW = vw - cRight - rightGap - margin;
+
+  if (availRightW >= 180 && (availTop < 150 || availRightW >= 240)) {
+    return makeRightLayout(rightGap);
+  }
+
+  if (availTop >= 110) {
+    return makeTopLayout(tightGap);
+  }
+
+  if (availRightW >= 120) {
+    return makeRightLayout(rightGap);
+  }
+
+  // 3. Fallback if target sits near top-left on an extreme tiny screen: below or above whichever is larger
+  const availBottom = vh - (cBottom + tightGap) - margin;
+  if (availBottom >= availTop && availBottom >= 80) {
+    const top = Math.round(cBottom + tightGap);
+    const maxHeight = Math.round(Math.max(80, vh - top - margin));
+    const left = Math.round(clamp(cLeft, margin, vw - cw - margin));
+    return {
+      targetVisible: true,
+      mode: 'anchored',
+      placement: 'top',
+      top,
+      bottom: null,
+      left,
+      width: Math.round(cw),
+      maxHeight,
+      compact: true,
+      ultraCompact: maxHeight <= 185 || vh <= 260,
+      showArrow: false,
+      arrowSide: null,
+      arrowOffset: 0,
+      arrow: { show: false, side: null, offset: 0 },
+      cutoutRect,
+    };
+  }
+
+  return makeTopLayout(tightGap);
 }

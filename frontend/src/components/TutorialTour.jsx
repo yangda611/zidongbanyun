@@ -20,13 +20,94 @@ import {
 import { api } from '../api';
 import {
   TUTORIAL_STEPS,
+  TUTORIAL_STORAGE_KEY,
   clampStepIndex,
+  computeCuteBubbleLayout,
   computePopoverLayout,
   evaluateStepCompletion,
   getActivePhaseIndex,
+  getNextFocusIndex,
+  isRectVisibleInViewport,
+  isVerticallyScrollable,
 } from '../tutorialTour';
 
 const TYPED_DEMO_URL = 'https://www.tiktok.com/@soulserenader';
+
+function CuteCatSticker() {
+  return (
+    <svg
+      className="ob-cat-sticker"
+      viewBox="0 0 96 84"
+      width="76"
+      height="68"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="48" cy="46" r="32" fill="var(--ob-cat-badge-bg)" />
+      <path
+        className="ob-cat-spark"
+        d="M15 19l1.6 3.4L20 24l-3.4 1.6L15 29l-1.6-3.4L10 24l3.4-1.6L15 19z"
+        fill="var(--ob-cute-spark)"
+      />
+      <path
+        className="ob-cat-heart"
+        d="M77 25c-4.5-3.2-7-5.6-7-8.4 0-2.1 1.6-3.6 3.6-3.6 1.3 0 2.6.7 3.4 1.8.8-1.1 2.1-1.8 3.4-1.8 2 0 3.6 1.5 3.6 3.6 0 2.8-2.5 5.2-7 8.4z"
+        fill="var(--ob-cute-accent)"
+      />
+      <path
+        d="M27 36L29 17c.3-2 2.7-2.8 4.2-1.4L44 26"
+        fill="var(--ob-cat-body)"
+        stroke="var(--ob-cat-stroke)"
+        strokeWidth="2.4"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M69 36L67 17c-.3-2-2.7-2.8-4.2-1.4L52 26"
+        fill="var(--ob-cat-body)"
+        stroke="var(--ob-cat-stroke)"
+        strokeWidth="2.4"
+        strokeLinejoin="round"
+      />
+      <path d="M31.5 31l1.2-9 7.3 6.5" fill="var(--ob-cat-blush)" opacity="0.7" />
+      <path d="M64.5 31l-1.2-9-7.3 6.5" fill="var(--ob-cat-blush)" opacity="0.7" />
+      <ellipse
+        cx="48"
+        cy="49"
+        rx="25"
+        ry="21"
+        fill="var(--ob-cat-body)"
+        stroke="var(--ob-cat-stroke)"
+        strokeWidth="2.4"
+      />
+      <g className="ob-cat-eyes">
+        <circle cx="39" cy="46" r="3.2" fill="var(--ob-cat-stroke)" />
+        <circle cx="37.8" cy="44.8" r="1.1" fill="#FFFFFF" />
+        <circle cx="57" cy="46" r="3.2" fill="var(--ob-cat-stroke)" />
+        <circle cx="55.8" cy="44.8" r="1.1" fill="#FFFFFF" />
+      </g>
+      <ellipse cx="31.5" cy="52" rx="4.2" ry="2.3" fill="var(--ob-cat-blush)" opacity="0.75" />
+      <ellipse cx="64.5" cy="52" rx="4.2" ry="2.3" fill="var(--ob-cat-blush)" opacity="0.75" />
+      <path
+        d="M44 51.5q2 3 4 0 2 3 4 0"
+        stroke="var(--ob-cat-stroke)"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <g className="ob-cat-paw">
+        <path
+          d="M24 58c-6.5-2-9.5-7.5-7-11.5 2-3.2 7-2.2 10 2.5"
+          fill="var(--ob-cat-body)"
+          stroke="var(--ob-cat-stroke)"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <circle cx="20.5" cy="49.5" r="1.4" fill="var(--ob-cat-blush)" />
+      </g>
+    </svg>
+  );
+}
 
 function PointerCursor({ x, y, clicking }) {
   return (
@@ -557,18 +638,31 @@ export default function TutorialTour({
     height: typeof window !== 'undefined' ? window.innerHeight : 800,
   }));
   const [cardSize, setCardSize] = useState({ width: 452, height: 486 });
+  const [cuteCardSize, setCuteCardSize] = useState({ width: 312, height: 248 });
   const [preflight, setPreflight] = useState(null);
   const [videoTotal, setVideoTotal] = useState(0);
+  const [isClosing, setIsClosing] = useState(false);
+  const [isCuteBodyScrollable, setIsCuteBodyScrollable] = useState(false);
 
+  const dialogRef = useRef(null);
   const cardRef = useRef(null);
+  const cuteCardRef = useRef(null);
+  const cuteBodyRef = useRef(null);
+  const cuteCtaRef = useRef(null);
   const progressBarRef = useRef(null);
   const elapsedRef = useRef(0);
   const lastFrameRef = useRef(0);
   const lastPhaseRef = useRef(-1);
   const clickTimerRef = useRef(null);
+  const closeTimerRef = useRef(null);
+  const openerRef = useRef(null);
+  const prevOpenRef = useRef(false);
+  const internalCloseRef = useRef(false);
+  const isClosingRef = useRef(false);
 
   const step = TUTORIAL_STEPS[clampStepIndex(stepIndex)] || TUTORIAL_STEPS[0];
   const isLastStep = stepIndex === TUTORIAL_STEPS.length - 1;
+  const isCuteContactStep = step.kind === 'cute-contact' || step.id === 'contact';
 
   const completionMap = useMemo(
     () =>
@@ -581,12 +675,77 @@ export default function TutorialTour({
     [stats, videoTotal, scheduler, settings, preflight]
   );
 
+  const restoreOpenerFocus = useCallback(() => {
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (opener && opener.isConnected && typeof opener.focus === 'function') {
+      opener.focus();
+      return;
+    }
+    const fallback =
+      document.querySelector('button[aria-label="动画教程引导"]') ||
+      document.querySelector('[data-tour="nav-dashboard"]') ||
+      document.querySelector('main');
+    if (fallback && typeof fallback.focus === 'function') {
+      if (fallback.tagName === 'MAIN' && !fallback.hasAttribute('tabindex')) {
+        fallback.setAttribute('tabindex', '-1');
+      }
+      fallback.focus();
+    }
+  }, []);
+
+  // Track open transitions to save/restore focus cleanly without interfering with external unmount
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
+
+    if (!wasOpen && open) {
+      internalCloseRef.current = false;
+      isClosingRef.current = false;
+      setIsClosing(false);
+      setIsCuteBodyScrollable(false);
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement) {
+        openerRef.current = active;
+      } else {
+        openerRef.current = null;
+      }
+    } else if (wasOpen && !open) {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      isClosingRef.current = false;
+      setIsClosing(false);
+      setIsCuteBodyScrollable(false);
+      if (internalCloseRef.current) {
+        internalCloseRef.current = false;
+        requestAnimationFrame(() => restoreOpenerFocus());
+      } else {
+        openerRef.current = null;
+      }
+    }
+  }, [open, restoreOpenerFocus]);
+
+  useEffect(
+    () => () => {
+      isClosingRef.current = false;
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    },
+    []
+  );
+
   // Reset to step 0 when newly opened & fetch live preflight status for Step 1 badge
   useEffect(() => {
     if (!open) return undefined;
+    isClosingRef.current = false;
     setStepIndex(0);
     setAutoPlay(true);
     setFinished(false);
+    setIsClosing(false);
     elapsedRef.current = 0;
     lastPhaseRef.current = -1;
     setPhaseIndex(0);
@@ -630,6 +789,7 @@ export default function TutorialTour({
 
   const goToStep = useCallback(
     (nextIdx) => {
+      if (isClosingRef.current) return;
       const clamped = clampStepIndex(nextIdx);
       setStepIndex(clamped);
       resetStepAnimation();
@@ -643,9 +803,37 @@ export default function TutorialTour({
         clearTimeout(clickTimerRef.current);
         clickTimerRef.current = null;
       }
+      if (isClosingRef.current || isClosing) return;
+
+      try {
+        localStorage.setItem(TUTORIAL_STORAGE_KEY, '1');
+      } catch {
+        // ignore storage quota errors
+      }
+
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      isClosingRef.current = true;
+
+      if (isCuteContactStep && !reducedMotion) {
+        setIsClosing(true);
+        closeTimerRef.current = setTimeout(() => {
+          closeTimerRef.current = null;
+          isClosingRef.current = false;
+          setIsClosing(false);
+          internalCloseRef.current = true;
+          onClose({ stayOnCurrentTab, tab: step.tab });
+        }, 180);
+        return;
+      }
+
+      internalCloseRef.current = true;
       onClose({ stayOnCurrentTab, tab: step.tab });
     },
-    [onClose, step.tab]
+    [isClosing, isCuteContactStep, onClose, step.tab]
   );
 
   // Switch active app tab to match the current tutorial step
@@ -661,23 +849,32 @@ export default function TutorialTour({
     if (!open || pausedByOverlay) return undefined;
 
     const findVisibleTarget = () => {
+      const checkVisible = (node) => {
+        if (!node) return false;
+        const r = node.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        if (isCuteContactStep) {
+          return isRectVisibleInViewport(r, { width: window.innerWidth, height: window.innerHeight });
+        }
+        return true;
+      };
       const primary = document.querySelector(`[data-tour="${step.target}"]`);
-      if (primary) {
-        const r = primary.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) return primary;
-      }
+      if (checkVisible(primary)) return primary;
       if (step.fallbackTarget) {
         const fb = document.querySelector(`[data-tour="${step.fallbackTarget}"]`);
-        if (fb) {
-          const r = fb.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) return fb;
-        }
+        if (checkVisible(fb)) return fb;
       }
       return null;
     };
 
     const measure = () => {
-      setViewport({ width: window.innerWidth, height: window.innerHeight });
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      setViewport({ width: vw, height: vh });
       if (cardRef.current) {
         const cr = cardRef.current.getBoundingClientRect();
         if (cr.width > 0 && cr.height > 0) {
@@ -688,26 +885,42 @@ export default function TutorialTour({
           );
         }
       }
+      if (cuteCardRef.current) {
+        const ccr = cuteCardRef.current.getBoundingClientRect();
+        if (ccr.width > 0 && ccr.height > 0) {
+          setCuteCardSize((prev) =>
+            Math.abs(prev.width - ccr.width) > 2 || Math.abs(prev.height - ccr.height) > 2
+              ? { width: ccr.width, height: ccr.height }
+              : prev
+          );
+        }
+      }
       const el = findVisibleTarget();
       if (!el) {
         setTargetRect(null);
-        return;
+      } else {
+        const r = el.getBoundingClientRect();
+        setTargetRect({ top: r.top, left: r.left, width: r.width, height: r.height });
       }
-      const r = el.getBoundingClientRect();
-      const pad = 8;
-      const top = Math.max(4, r.top - pad);
-      const left = Math.max(4, r.left - pad);
-      const width = Math.min(window.innerWidth - left - 4, r.width + pad * 2);
-      const height = Math.min(window.innerHeight - top - 4, r.height + pad * 2);
-      setTargetRect({ top, left, width, height });
+      if (cuteBodyRef.current && isCuteContactStep) {
+        const scrollable = isVerticallyScrollable(
+          cuteBodyRef.current.scrollHeight,
+          cuteBodyRef.current.clientHeight
+        );
+        setIsCuteBodyScrollable((prev) => (prev === scrollable ? prev : scrollable));
+      } else {
+        setIsCuteBodyScrollable((prev) => (prev ? false : prev));
+      }
     };
 
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
-      const el = findVisibleTarget();
+      const el = document.querySelector(`[data-tour="${step.target}"]`);
       if (el) {
         const r = el.getBoundingClientRect();
-        const outOfView = r.top < 64 || r.bottom > window.innerHeight - 24;
+        const outOfView = isCuteContactStep
+          ? r.top < 0 || r.bottom > window.innerHeight || r.left < 0 || r.right > window.innerWidth
+          : r.top < 64 || r.bottom > window.innerHeight - 24;
         if (outOfView) {
           try {
             el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -730,6 +943,13 @@ export default function TutorialTour({
       const el = findVisibleTarget();
       if (el) ro.observe(el);
       if (cardRef.current) ro.observe(cardRef.current);
+      if (cuteCardRef.current) ro.observe(cuteCardRef.current);
+      if (cuteBodyRef.current) {
+        ro.observe(cuteBodyRef.current);
+        if (cuteBodyRef.current.firstElementChild) {
+          ro.observe(cuteBodyRef.current.firstElementChild);
+        }
+      }
     }
 
     return () => {
@@ -741,12 +961,12 @@ export default function TutorialTour({
       window.removeEventListener('scroll', measure, true);
       if (ro) ro.disconnect();
     };
-  }, [open, pausedByOverlay, step.target, step.fallbackTarget, stepIndex]);
+  }, [open, pausedByOverlay, step.target, step.fallbackTarget, stepIndex, isCuteContactStep]);
 
   // Trigger cursor click bounce + ripple ring when entering a click phase
   useEffect(() => {
-    if (!open || pausedByOverlay) return undefined;
-    const activePhase = step.phases[phaseIndex];
+    if (!open || pausedByOverlay || isCuteContactStep) return undefined;
+    const activePhase = step.phases?.[phaseIndex];
     if (!activePhase?.click) return undefined;
     const key = `${step.id}-${phaseIndex}-${Date.now()}`;
     setIsClicking(true);
@@ -756,11 +976,11 @@ export default function TutorialTour({
       setIsClicking(false);
     }, 220);
     return undefined;
-  }, [open, pausedByOverlay, step.id, step.phases, phaseIndex]);
+  }, [open, pausedByOverlay, isCuteContactStep, step.id, step.phases, phaseIndex]);
 
   // Smooth 60fps progress bar + phase scheduler (pauses cleanly when paused or hidden behind update modal)
   useEffect(() => {
-    if (!open || pausedByOverlay || !autoPlay || finished) return undefined;
+    if (!open || pausedByOverlay || !autoPlay || finished || isCuteContactStep) return undefined;
 
     lastFrameRef.current = performance.now();
     let rafId = 0;
@@ -791,6 +1011,7 @@ export default function TutorialTour({
       }
 
       if (elapsedRef.current >= dur) {
+        if (isClosingRef.current) return;
         if (stepIndex < TUTORIAL_STEPS.length - 1) {
           elapsedRef.current = 0;
           lastPhaseRef.current = -1;
@@ -811,11 +1032,151 @@ export default function TutorialTour({
     return () => cancelAnimationFrame(rafId);
   }, [open, pausedByOverlay, autoPlay, finished, step, stepIndex]);
 
-  // Keyboard shortcuts: Left / Right / Space / Escape
+  const spotlightRect = useMemo(() => {
+    if (!targetRect || isCuteContactStep) return null;
+    const pad = 8;
+    const top = Math.max(4, targetRect.top - pad);
+    const left = Math.max(4, targetRect.left - pad);
+    const width = Math.min(viewport.width - left - 4, targetRect.width + pad * 2);
+    const height = Math.min(viewport.height - top - 4, targetRect.height + pad * 2);
+    return { top, left, width, height };
+  }, [targetRect, isCuteContactStep, viewport.width, viewport.height]);
+
+  const popover = useMemo(
+    () =>
+      computePopoverLayout({
+        targetRect: spotlightRect,
+        viewport,
+        cardWidth: 452,
+        cardHeight: cardSize.height || 486,
+        padding: 14,
+        gap: 14,
+      }),
+    [spotlightRect, viewport, cardSize.height]
+  );
+
+  const cuteLayout = useMemo(
+    () =>
+      computeCuteBubbleLayout({
+        targetRect,
+        viewport,
+        cardWidth: 312,
+        cardHeight: Math.min(260, cuteCardSize.height || 248),
+        padding: 12,
+        gap: 16,
+        cutoutPadding: 6,
+      }),
+    [targetRect, viewport, cuteCardSize.height]
+  );
+
+  // Sync scrollable state for .ob-cute-body whenever cuteLayout dimensions or visibility change
+  useEffect(() => {
+    if (!open || pausedByOverlay || !isCuteContactStep) {
+      setIsCuteBodyScrollable(false);
+      return undefined;
+    }
+    const checkScrollable = () => {
+      const bodyEl = cuteBodyRef.current;
+      if (!bodyEl) return;
+      const next = isVerticallyScrollable(bodyEl.scrollHeight, bodyEl.clientHeight);
+      setIsCuteBodyScrollable((prev) => (prev === next ? prev : next));
+    };
+    const raf = requestAnimationFrame(checkScrollable);
+    return () => cancelAnimationFrame(raf);
+  }, [
+    open,
+    pausedByOverlay,
+    isCuteContactStep,
+    cuteLayout.maxHeight,
+    cuteLayout.width,
+    cuteLayout.compact,
+    cuteLayout.ultraCompact,
+    cuteLayout.targetVisible,
+  ]);
+
+  const getFocusableElements = useCallback(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return [];
+    const isElementFocusable = (el) => {
+      if (!el || el.disabled) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const list = Array.from(
+      dialog.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter(isElementFocusable);
+
+    if (isCuteContactStep && cuteLayout.targetVisible) {
+      const contactEl = document.querySelector('[data-tour="contact-developer"]');
+      if (contactEl && isElementFocusable(contactEl) && !list.includes(contactEl)) {
+        list.push(contactEl);
+      }
+    }
+    return list;
+  }, [isCuteContactStep, cuteLayout.targetVisible]);
+
+  // Keep keyboard focus inside the active tutorial dialog whenever opening or switching steps
+  useEffect(() => {
+    if (!open || pausedByOverlay || isClosing) return undefined;
+    const raf = requestAnimationFrame(() => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const active = document.activeElement;
+      const contactEl = isCuteContactStep
+        ? document.querySelector('[data-tour="contact-developer"]')
+        : null;
+      const insideDialog = dialog.contains(active) || (contactEl && active === contactEl);
+      if (!insideDialog || active === document.body) {
+        if (isCuteContactStep && cuteCtaRef.current) {
+          cuteCtaRef.current.focus();
+        } else {
+          const focusables = getFocusableElements();
+          if (focusables.length > 0) {
+            focusables[0].focus();
+          } else {
+            dialog.focus();
+          }
+        }
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, pausedByOverlay, isClosing, stepIndex, isCuteContactStep, getFocusableElements]);
+
+  // Keyboard shortcuts: Tab (focus trap) / Left / Right / Space / Escape
   useEffect(() => {
     if (!open || pausedByOverlay) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
+      if (isClosingRef.current) {
+        if (
+          e.key === 'Tab' ||
+          e.key === 'Escape' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowLeft' ||
+          e.key === ' '
+        ) {
+          e.preventDefault();
+        }
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusableElements();
+        e.preventDefault();
+        if (focusables.length > 0) {
+          const currentIndex = focusables.indexOf(document.activeElement);
+          const nextIdx = getNextFocusIndex({
+            currentIndex,
+            total: focusables.length,
+            shiftKey: e.shiftKey,
+          });
+          focusables[nextIdx]?.focus();
+        } else {
+          dialogRef.current?.focus();
+        }
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         handleClose(false);
       } else if (e.key === 'ArrowRight') {
@@ -825,6 +1186,7 @@ export default function TutorialTour({
         e.preventDefault();
         if (stepIndex > 0) goToStep(stepIndex - 1);
       } else if (e.key === ' ') {
+        if (isCuteContactStep) return;
         e.preventDefault();
         if (finished) {
           goToStep(0);
@@ -834,28 +1196,259 @@ export default function TutorialTour({
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, pausedByOverlay, stepIndex, finished, goToStep, handleClose]);
-
-  const popover = useMemo(
-    () =>
-      computePopoverLayout({
-        targetRect,
-        viewport,
-        cardWidth: 452,
-        cardHeight: cardSize.height || 486,
-        padding: 14,
-        gap: 14,
-      }),
-    [targetRect, viewport, cardSize.height]
-  );
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    open,
+    pausedByOverlay,
+    isCuteContactStep,
+    stepIndex,
+    finished,
+    goToStep,
+    handleClose,
+    getFocusableElements,
+  ]);
 
   if (!open || pausedByOverlay) return null;
 
-  const activePhase = step.phases[phaseIndex] || step.phases[0];
+  const activePhase = step.phases?.[phaseIndex] || step.phases?.[0];
   const stepDone = Boolean(completionMap[step.id]);
+  const configTotal = Object.keys(completionMap).length;
   const completedCount = Object.values(completionMap).filter(Boolean).length;
+
+  if (isCuteContactStep) {
+    const cutout = cuteLayout.cutoutRect;
+    const cutoutVisible = cuteLayout.targetVisible && cutout && cutout.width > 0 && cutout.height > 0;
+    const cutoutTop = cutoutVisible ? cutout.top : 0;
+    const cutoutLeft = cutoutVisible ? cutout.left : 0;
+    const cutoutRight = cutoutVisible ? cutout.left + cutout.width : 0;
+    const cutoutBottom = cutoutVisible ? cutout.top + cutout.height : 0;
+    const cutoutWidth = cutoutVisible ? cutout.width : 0;
+    const cutoutHeight = cutoutVisible ? cutout.height : 0;
+
+    const exitClass = isClosing ? 'ob-cute-exiting' : '';
+    const cardStateClasses = [
+      'ob-cute-card z-[58]',
+      cuteLayout.compact ? 'is-compact' : '',
+      cuteLayout.ultraCompact ? 'is-ultra-compact' : '',
+      exitClass,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const cardPositionStyle =
+      cuteLayout.placement === 'top' && cuteLayout.bottom !== null
+        ? {
+            bottom: `${cuteLayout.bottom}px`,
+            left: `${cuteLayout.left}px`,
+            width: `${cuteLayout.width}px`,
+            maxHeight: `${cuteLayout.maxHeight}px`,
+          }
+        : {
+            top: `${cuteLayout.top}px`,
+            left: `${cuteLayout.left}px`,
+            width: `${cuteLayout.width}px`,
+            maxHeight: `${cuteLayout.maxHeight}px`,
+          };
+
+    return (
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="fixed inset-0 z-[55] pointer-events-none"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ob-cute-title"
+        aria-describedby="ob-cute-desc"
+      >
+        {cutoutVisible ? (
+          <>
+            {/* 4-strip cutout mask: allows real pointer clicks through to [data-tour="contact-developer"] */}
+            <div
+              className={`ob-cute-mask-strip ${exitClass}`}
+              style={{ top: 0, left: 0, right: 0, height: `${cutoutTop}px` }}
+              aria-hidden="true"
+            />
+            <div
+              className={`ob-cute-mask-strip ${exitClass}`}
+              style={{ top: `${cutoutBottom}px`, left: 0, right: 0, bottom: 0 }}
+              aria-hidden="true"
+            />
+            <div
+              className={`ob-cute-mask-strip ${exitClass}`}
+              style={{
+                top: `${cutoutTop}px`,
+                left: 0,
+                width: `${cutoutLeft}px`,
+                height: `${cutoutHeight}px`,
+              }}
+              aria-hidden="true"
+            />
+            <div
+              className={`ob-cute-mask-strip ${exitClass}`}
+              style={{
+                top: `${cutoutTop}px`,
+                left: `${cutoutRight}px`,
+                right: 0,
+                height: `${cutoutHeight}px`,
+              }}
+              aria-hidden="true"
+            />
+            {/* Non-blocking cute dashed highlight & breathing halo */}
+            <div
+              className={`ob-cute-highlight z-[56] ${exitClass}`}
+              style={{
+                top: `${cutoutTop}px`,
+                left: `${cutoutLeft}px`,
+                width: `${cutoutWidth}px`,
+                height: `${cutoutHeight}px`,
+              }}
+              aria-hidden="true"
+            />
+          </>
+        ) : (
+          <div
+            className={`fixed inset-0 pointer-events-auto ${exitClass}`}
+            style={{ background: 'var(--ob-mask-bg)' }}
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Cute Feedback Bubble Card */}
+        <div ref={cuteCardRef} className={cardStateClasses} style={cardPositionStyle}>
+          {cuteLayout.showArrow && cuteLayout.arrowSide === 'bottom' && (
+            <div
+              aria-hidden="true"
+              className="absolute -bottom-[7px] w-3 h-3 rotate-45 pointer-events-none"
+              style={{
+                left: `${Math.max(14, cuteLayout.arrowOffset - 6)}px`,
+                background: 'var(--ob-card-bg)',
+                borderRight: '1px solid var(--ob-card-border)',
+                borderBottom: '1px solid var(--ob-card-border)',
+              }}
+            />
+          )}
+          {cuteLayout.showArrow && cuteLayout.arrowSide === 'left' && (
+            <div
+              aria-hidden="true"
+              className="absolute -left-[7px] w-3 h-3 rotate-45 pointer-events-none"
+              style={{
+                top: `${Math.max(14, cuteLayout.arrowOffset - 6)}px`,
+                background: 'var(--ob-card-bg)',
+                borderLeft: '1px solid var(--ob-card-border)',
+                borderBottom: '1px solid var(--ob-card-border)',
+              }}
+            />
+          )}
+
+          {/* Header: Step Badge + Close */}
+          <div className="ob-cute-header">
+            <span className="ob-cute-badge t2y-mono">
+              最后一步 · {step.num}/{TUTORIAL_STEPS.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleClose(false)}
+              disabled={isClosing}
+              className="w-7 h-7 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--ob-cute-accent-soft)] cursor-pointer shrink-0"
+              style={{ color: 'var(--ob-text-secondary)' }}
+              aria-label="关闭并完成引导"
+              title="关闭并完成引导（Esc）"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Cute Cat Sticker + Copy (Scrollable inside flex container when viewport is short) */}
+          <div
+            ref={cuteBodyRef}
+            className="ob-cute-body"
+            {...(isCuteBodyScrollable
+              ? { tabIndex: 0, role: 'region', 'aria-label': '引导说明内容' }
+              : {})}
+          >
+            <div className="flex items-start gap-3">
+              <CuteCatSticker />
+              <div className="min-w-0 flex-1 space-y-1.5 pt-0.5">
+                <h3
+                  id="ob-cute-title"
+                  className="ob-cute-title text-[15.5px] font-bold leading-snug tracking-tight"
+                  style={{ color: 'var(--ob-text-primary)' }}
+                >
+                  {step.title}
+                </h3>
+                <p
+                  id="ob-cute-desc"
+                  className="ob-cute-desc text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--ob-text-secondary)' }}
+                >
+                  {cuteLayout.targetVisible ? (
+                    <>
+                      使用中遇到任何问题或好点子，点击左下角「
+                      <strong className="font-bold" style={{ color: 'var(--ob-text-primary)' }}>
+                        联系开发人员
+                      </strong>
+                      」就能直接反馈，我们会火速赶来～
+                    </>
+                  ) : (
+                    <>
+                      使用中遇到任何问题或好点子，打开左下角菜单找到「
+                      <strong className="font-bold" style={{ color: 'var(--ob-text-primary)' }}>
+                        联系开发人员
+                      </strong>
+                      」就能随时反馈哦～
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Footer Actions (Pinned, never clipped) */}
+          <div className="ob-cute-footer">
+            <button
+              type="button"
+              onClick={() => goToStep(stepIndex - 1)}
+              disabled={isClosing}
+              className="ob-cute-secondary"
+              title="上一步（←）"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              上一步
+            </button>
+            <button
+              ref={cuteCtaRef}
+              type="button"
+              onClick={() => handleClose(true)}
+              disabled={isClosing}
+              className="ob-cute-cta"
+            >
+              {step.ctaLabel || '好哒，开始使用！'}
+            </button>
+          </div>
+        </div>
+
+        {isClosing && (
+          <div
+            className="ob-cute-closing-shield z-[59]"
+            aria-hidden="true"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+          />
+        )}
+      </div>
+    );
+  }
 
   const renderScene = () => {
     switch (step.id) {
@@ -878,6 +1471,8 @@ export default function TutorialTour({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-[55]"
       role="dialog"
       aria-modal="true"
@@ -887,32 +1482,32 @@ export default function TutorialTour({
       <div
         className="fixed inset-0"
         style={{
-          background: targetRect ? 'transparent' : 'rgba(13, 15, 14, 0.56)',
+          background: spotlightRect ? 'transparent' : 'rgba(13, 15, 14, 0.56)',
         }}
       />
 
       {/* Animated Spotlight Cutout over Real App Element */}
-      {targetRect && (
+      {spotlightRect && (
         <>
           <div
             className="t2y-tour-spotlight"
             style={{
-              top: `${targetRect.top}px`,
-              left: `${targetRect.left}px`,
-              width: `${targetRect.width}px`,
-              height: `${targetRect.height}px`,
+              top: `${spotlightRect.top}px`,
+              left: `${spotlightRect.left}px`,
+              width: `${spotlightRect.width}px`,
+              height: `${spotlightRect.height}px`,
             }}
           />
           <div
             className="fixed z-[56] pointer-events-none px-2.5 py-1 rounded-full bg-[#151816]/90 text-white text-[11px] font-medium border border-white/20 shadow-md flex items-center gap-1.5 whitespace-nowrap"
             style={{
-              top: `${targetRect.top > 40 ? targetRect.top - 32 : targetRect.top + targetRect.height + 8}px`,
-              left: `${Math.max(12, Math.min(viewport.width - 210, targetRect.left))}px`,
+              top: `${spotlightRect.top > 40 ? spotlightRect.top - 32 : spotlightRect.top + spotlightRect.height + 8}px`,
+              left: `${Math.max(12, Math.min(viewport.width - 210, spotlightRect.left))}px`,
             }}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-[#60a5fa]" />
             <span>
-              当前页面：{step.tabLabel} · 步骤 {step.num}/6
+              当前页面：{step.tabLabel} · 步骤 {step.num}/{TUTORIAL_STEPS.length}
             </span>
           </div>
         </>
@@ -947,7 +1542,7 @@ export default function TutorialTour({
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="t2y-mono text-[10.5px] text-[var(--subtle)] hidden sm:inline">
-              就绪 {completedCount}/6
+              就绪 {completedCount}/{configTotal}
             </span>
             <button
               type="button"
@@ -964,7 +1559,11 @@ export default function TutorialTour({
         {/* Scrollable Body */}
         <div className="p-4 space-y-3.5 overflow-y-auto">
           {/* Interactive Stepper Pills */}
-          <div className="grid grid-cols-6 gap-1.5" aria-label="教程步骤导航">
+          <div
+            className="grid gap-1.5"
+            style={{ gridTemplateColumns: `repeat(${TUTORIAL_STEPS.length}, minmax(0, 1fr))` }}
+            aria-label="教程步骤导航"
+          >
             {TUTORIAL_STEPS.map((item, idx) => {
               const active = idx === stepIndex;
               const done = Boolean(completionMap[item.id]);

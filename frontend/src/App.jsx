@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Archive,
   ArrowDownToLine,
@@ -26,7 +27,7 @@ import {
   getLocalDateKey,
   shouldRunDailyUpdateCheck,
 } from './taskPresentation';
-import { TUTORIAL_STORAGE_KEY, shouldAutoOpenTutorial } from './tutorialTour';
+import { TUTORIAL_STEPS, TUTORIAL_STORAGE_KEY, shouldAutoOpenTutorial } from './tutorialTour';
 import DashboardView from './components/DashboardView';
 import ProfilesView from './components/ProfilesView';
 import BacklogView from './components/BacklogView';
@@ -336,6 +337,11 @@ export default function App() {
   }, [onboardingCompleted]);
 
   const handleContactDev = async () => {
+    if (tutorialOpen) {
+      flushSync(() => {
+        handleCloseTutorial({ stayOnCurrentTab: true });
+      });
+    }
     try {
       const res = await api.openUrl(FEISHU_CONTACT_URL);
       if (!res?.ok) window.open(FEISHU_CONTACT_URL, '_blank', 'noopener,noreferrer');
@@ -490,11 +496,14 @@ export default function App() {
               <PlayCircle className="w-3.5 h-3.5 shrink-0 text-[var(--blue)]" strokeWidth={1.85} />
               <span className="hidden lg:inline truncate">动画教程</span>
             </span>
-            <span className="hidden lg:inline t2y-mono text-[10px] text-[var(--subtle)]">6步</span>
+            <span className="hidden lg:inline t2y-mono text-[10px] text-[var(--subtle)]">
+              {TUTORIAL_STEPS.length}步
+            </span>
           </button>
 
           <button
             type="button"
+            data-tour="contact-developer"
             onClick={handleContactDev}
             title="联系开发人员"
             aria-label="联系开发人员"
