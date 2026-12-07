@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.api.state import AppContext, get_ctx
 from backend.config import find_ffmpeg_binary, get_app_root
-from backend.db.models import BitBrowserTestRequest, ProxyTestRequest
+from backend.db.models import BitBrowserTestRequest, ProxyTestRequest, TikTokAccessTestRequest
 from backend.services.dedup_engine import (
     SCENIC_PRESETS,
     normalize_dedup_options,
@@ -32,6 +32,7 @@ from backend.services.tiktok_service import (
     mask_proxy_url,
     normalize_proxy_url,
     test_proxy_connectivity,
+    test_tiktok_collector_access,
     try_unlink_unleased_media,
 )
 from backend.services.updater import UpdaterError, check_for_update, download_and_apply_update
@@ -98,6 +99,8 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
             patch["proxy_url"] = ""
     if "bitbrowser_host" in patch:
         patch["bitbrowser_host"] = str(patch.get("bitbrowser_host") or "").strip() or "127.0.0.1"
+    if "tiktok_collector_browser_id" in patch:
+        patch["tiktok_collector_browser_id"] = str(patch.get("tiktok_collector_browser_id") or "").strip()
     if "update_repo" in patch:
         patch["update_repo"] = str(patch.get("update_repo") or "").strip() or DEFAULT_UPDATE_REPO
     if "dedup_options" in patch and isinstance(patch["dedup_options"], dict):
@@ -206,6 +209,65 @@ async def test_proxy(payload: ProxyTestRequest, ctx: AppContext = Depends(get_ct
         )
     else:
         ctx.log_bus.warn(f"代理连通性测试异常: {res['message']}", module="settings")
+    return res
+
+
+@router.post("/test-tiktok-access")
+async def test_tiktok_access(
+    payload: TikTokAccessTestRequest, ctx: AppContext = Depends(get_ctx)
+) -> dict[str, Any]:
+    """One-click check for BitBrowser warm-collector session and/or proxy guest access to TikTok."""
+    settings = ctx.db.get_settings()
+    profiles = ctx.db.list_profiles()
+    profile_names = {
+        str(p.get("browser_id") or "").strip(): str(p.get("name") or "").strip()
+        for p in profiles
+        if p.get("browser_id")
+    }
+    candidate_ids = [str(p["browser_id"]).strip() for p in profiles if p.get("browser_id")]
+
+    effective_bid = (
+        str(payload.browser_id or "").strip()
+        if payload.browser_id is not None
+        else str(settings.get("tiktok_collector_browser_id") or "").strip()
+    )
+    effective_proxy = (
+        str(payload.proxy_url or "").strip()
+        if payload.proxy_url is not None
+        else str(settings.get("proxy_url") or "").strip()
+    )
+    effective_cookie = str(settings.get("tiktok_cookie") or "").strip()
+
+    saved_host = str(settings.get("bitbrowser_host") or "127.0.0.1").strip() or "127.0.0.1"
+    saved_port = int(settings.get("bitbrowser_port", 54345))
+    req_host = str(payload.host or "").strip() if payload.host is not None else saved_host
+    req_port = int(payload.port) if payload.port is not None else saved_port
+    if (req_host and req_host != saved_host) or req_port != saved_port:
+        adapter = BitBrowserAdapter(
+            host=req_host or saved_host,
+            port=req_port,
+            timeout=10.0,
+            default_headless=bool(settings.get("bitbrowser_headless", True)),
+        )
+    else:
+        adapter = ctx.get_browser_adapter()
+
+    res = await test_tiktok_collector_access(
+        mode=payload.mode,
+        browser_adapter=adapter,
+        browser_id=effective_bid,
+        candidate_profile_ids=candidate_ids,
+        proxy_url=effective_proxy,
+        cookie=effective_cookie,
+        sample_username=payload.sample_username or "tiktok",
+    )
+    used_bid = str(res.get("browser_id") or "").strip()
+    res["profile_name"] = profile_names.get(used_bid, "")
+
+    if res.get("ok"):
+        ctx.log_bus.success(f"TikTok 采集通道检测通过: {res.get('message', '')}", module="settings")
+    else:
+        ctx.log_bus.warn(f"TikTok 采集通道检测异常: {res.get('message', '')}", module="settings")
     return res
 
 

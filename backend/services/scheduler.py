@@ -22,11 +22,14 @@ from backend.services.dedup_engine import (
 )
 from backend.services.log_bus import LogBus
 from backend.services.tiktok_service import (
+    clear_collector_profile_cooldown,
     download_watermark_free_video,
     expected_download_path,
     fetch_creator_videos,
     has_verified_local_download,
     hold_media_lease,
+    is_collector_failover_error,
+    mark_collector_profile_cooldown,
     open_bitbrowser_cdp_session,
     try_unlink_unleased_media,
 )
@@ -214,37 +217,118 @@ class AutomationScheduler:
 
         cookie = settings.get("tiktok_cookie", "") or ""
         if self._fetch_videos_fn is fetch_creator_videos and creators:
-            candidate_ids = [c["browser_id"] for c in creators if c.get("browser_id")]
-            async with open_bitbrowser_cdp_session(
-                self.get_browser_adapter(),
-                candidate_profile_ids=candidate_ids,
-                on_error=lambda msg: self.log_bus.warn(f"定时监控无法接入比特浏览器通道: {msg}", module="monitor"),
-            ) as cdp_ws:
-                for creator in creators:
-                    try:
-                        videos = await asyncio.to_thread(
-                            self._fetch_videos_fn,
-                            username=creator["username"],
-                            sec_uid=creator["sec_uid"],
-                            count=20,
-                            proxy_url=settings.get("proxy_url", ""),
-                            cookie=cookie,
-                            max_duration=float(settings.get("shorts_max_duration", 180)),
-                            vertical_only=bool(settings.get("shorts_vertical_only", False)),
-                            cdp_ws_endpoint=cdp_ws,
-                        )
-                    except Exception as exc:
-                        errors += 1
-                        self.log_bus.error(
-                            f"轮询博主 @{creator['username'] or creator['sec_uid'][:12]} 失败: {exc}",
-                            browser_id=creator["browser_id"],
-                            profile_name=creator["profile_name"],
+            preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
+            all_profile_ids = [
+                str(p["browser_id"]).strip() for p in self.db.list_profiles() if p.get("browser_id")
+            ]
+            candidate_ids = list(
+                dict.fromkeys([c["browser_id"] for c in creators if c.get("browser_id")] + all_profile_ids)
+            )
+            pending_creators = list(creators)
+            tried_bids: set[str] = set()
+            max_windows = 1 if preferred_bid else 2
+            deferred_error: tuple[dict[str, Any], Exception] | None = None
+            preferred_warned = False
+
+            for attempt in range(max_windows):
+                if not pending_creators:
+                    break
+                selected_bid = ""
+
+                def _on_sel_poll(bid: str) -> None:
+                    nonlocal selected_bid
+                    selected_bid = bid
+
+                switch_requested = False
+                async with open_bitbrowser_cdp_session(
+                    self.get_browser_adapter(),
+                    candidate_profile_ids=candidate_ids,
+                    preferred_browser_id=preferred_bid,
+                    exclude_browser_ids=tried_bids,
+                    on_selected=_on_sel_poll,
+                    on_error=lambda msg: self.log_bus.warn(f"定时监控无法接入比特浏览器通道: {msg}", module="monitor"),
+                ) as cdp_ws:
+                    if attempt > 0 and not cdp_ws:
+                        if deferred_error is not None:
+                            failed_creator, failed_exc = deferred_error
+                            deferred_error = None
+                            errors += 1
+                            self.log_bus.error(
+                                f"轮询博主 @{failed_creator['username'] or failed_creator['sec_uid'][:12]} 失败: {failed_exc}",
+                                browser_id=failed_creator["browser_id"],
+                                profile_name=failed_creator["profile_name"],
+                                module="monitor",
+                            )
+                            if pending_creators and pending_creators[0] is failed_creator:
+                                pending_creators = pending_creators[1:]
+                        if not pending_creators:
+                            break
+                    elif attempt > 0 and cdp_ws:
+                        deferred_error = None
+                        self.log_bus.info(
+                            f"定时监控已自动切换至备用采集窗口 ({selected_bid[:8]}) 继续轮询",
                             module="monitor",
                         )
-                        continue
-                    enq, base = self._process_polled_creator_videos(creator, videos, settings)
-                    new_enqueued += enq
-                    baselines_set += base
+
+                    if selected_bid:
+                        tried_bids.add(selected_bid)
+
+                    idx = 0
+                    while idx < len(pending_creators):
+                        creator = pending_creators[idx]
+                        try:
+                            videos = await asyncio.to_thread(
+                                self._fetch_videos_fn,
+                                username=creator["username"],
+                                sec_uid=creator["sec_uid"],
+                                count=20,
+                                proxy_url=settings.get("proxy_url", ""),
+                                cookie=cookie,
+                                max_duration=float(settings.get("shorts_max_duration", 180)),
+                                vertical_only=bool(settings.get("shorts_vertical_only", False)),
+                                cdp_ws_endpoint=cdp_ws,
+                            )
+                        except Exception as exc:
+                            is_cdp_fail, effective_cat = is_collector_failover_error(exc)
+                            if is_cdp_fail and selected_bid:
+                                cool_sec = mark_collector_profile_cooldown(
+                                    selected_bid, str(exc), category=effective_cat
+                                )
+                                if preferred_bid:
+                                    if not preferred_warned:
+                                        preferred_warned = True
+                                        self.log_bus.warn(
+                                            f"专用采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if effective_cat == 'risk_control' else '超时'}，"
+                                            "请检查该窗口代理节点、过一次滑块或登录 1 个 TikTok 小号（全局共用）。",
+                                            module="monitor",
+                                        )
+                                elif attempt + 1 < max_windows:
+                                    self.log_bus.warn(
+                                        f"采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if effective_cat == 'risk_control' else '超时'}，"
+                                        f"已冷却 {int(cool_sec)}s 并尝试切换下一个可用窗口",
+                                        module="monitor",
+                                    )
+                                    deferred_error = (creator, exc)
+                                    pending_creators = pending_creators[idx:]
+                                    switch_requested = True
+                                    break
+                            errors += 1
+                            self.log_bus.error(
+                                f"轮询博主 @{creator['username'] or creator['sec_uid'][:12]} 失败: {exc}",
+                                browser_id=creator["browser_id"],
+                                profile_name=creator["profile_name"],
+                                module="monitor",
+                            )
+                            idx += 1
+                            continue
+                        if selected_bid:
+                            clear_collector_profile_cooldown(selected_bid)
+                        enq, base = self._process_polled_creator_videos(creator, videos, settings)
+                        new_enqueued += enq
+                        baselines_set += base
+                        idx += 1
+                    if not switch_requested:
+                        pending_creators = []
             self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
             return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
 
@@ -664,9 +748,11 @@ class AutomationScheduler:
                                 **dl_kwargs,
                             )
                         else:
+                            preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
                             async with open_bitbrowser_cdp_session(
                                 self.get_browser_adapter(),
                                 candidate_profile_ids=[bid],
+                                preferred_browser_id=preferred_bid,
                                 on_error=lambda msg: self.log_bus.warn(
                                     f"下载阶段无法接入比特浏览器通道: {msg}",
                                     browser_id=bid,

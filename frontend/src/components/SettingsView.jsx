@@ -15,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../api';
+import { formatCollectorProfileOption, formatTikTokAccessProbe } from '../taskPresentation.js';
 import DedupForm, { DEFAULT_DEDUP_OPTS } from './DedupForm';
 import { InfoTip } from './Tooltip';
 
@@ -63,6 +64,7 @@ function previewPublishMetadata(pub) {
 
 export default function SettingsView({
   settings,
+  profiles = [],
   onSaved,
   ffmpegInstallProgress,
   appVersion = '1.0.0',
@@ -79,6 +81,8 @@ export default function SettingsView({
   const [saving, setSaving] = useState(false);
   const [testingBit, setTestingBit] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
+  const [testingTikTokAccess, setTestingTikTokAccess] = useState(false);
+  const [tiktokAccessResult, setTikTokAccessResult] = useState(null);
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmPreview, setLlmPreview] = useState(null);
   const [uploadingPip, setUploadingPip] = useState(false);
@@ -171,6 +175,30 @@ export default function SettingsView({
       notify(err.message, 'error');
     } finally {
       setTestingProxy(false);
+    }
+  };
+
+  const handleTestTikTokAccess = async () => {
+    setTestingTikTokAccess(true);
+    setTikTokAccessResult(null);
+    try {
+      const res = await api.testTikTokAccess({
+        mode: 'auto',
+        browser_id: String(form.tiktok_collector_browser_id || '').trim(),
+        proxy_url: form.proxy_url || '',
+        host: form.bitbrowser_host || '127.0.0.1',
+        port: numberOrDefault(form.bitbrowser_port, 54345),
+        sample_username: 'tiktok',
+      });
+      setTikTokAccessResult(res);
+      notify(
+        res.message || (res.ok ? 'TikTok 采集通道就绪' : 'TikTok 采集通道检测未通过'),
+        res.ok ? 'success' : res.category === 'risk_control' ? 'warn' : 'error'
+      );
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setTestingTikTokAccess(false);
     }
   };
 
@@ -297,6 +325,74 @@ export default function SettingsView({
                 checked={form.bitbrowser_headless !== false}
                 onChange={(e) => setForm({ ...form, bitbrowser_headless: e.target.checked })}
               />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[12px] font-semibold">
+                  <label htmlFor="tiktok-collector-select">TikTok 采集专用窗口</label>
+                  <InfoTip content="留空则自动选择（优先复用已打开窗口，遇风控或超时会自动切换 1 次备用窗口）。多 YouTube 账号场景推荐单独建 1 个不登 YouTube 的比特浏览器窗口作为全局采集窗口，所有账号共用它，无需每个窗口都登 TikTok。" />
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestTikTokAccess}
+                  disabled={testingTikTokAccess}
+                  className="text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-50"
+                >
+                  {testingTikTokAccess ? '检测中…' : '一键检测 TikTok 采集'}
+                </button>
+              </div>
+              <select
+                id="tiktok-collector-select"
+                value={form.tiktok_collector_browser_id || ''}
+                onChange={(e) =>
+                  setForm({ ...form, tiktok_collector_browser_id: e.target.value })
+                }
+                className="input-field text-[12.5px]"
+              >
+                <option value="">自动选择（优先复用已打开窗口）</option>
+                {form.tiktok_collector_browser_id &&
+                  !profiles.some(
+                    (p) => String(p.browser_id || '') === String(form.tiktok_collector_browser_id)
+                  ) && (
+                    <option value={form.tiktok_collector_browser_id}>
+                      已保存窗口（未在当前列表） · {String(form.tiktok_collector_browser_id).slice(0, 12)}
+                    </option>
+                  )}
+                {profiles.map((p) => (
+                  <option key={p.browser_id} value={p.browser_id}>
+                    {formatCollectorProfileOption(p)}
+                  </option>
+                ))}
+              </select>
+              {(() => {
+                const probe = formatTikTokAccessProbe(tiktokAccessResult);
+                if (!probe) return null;
+                const chipClass =
+                  probe.tone === 'ok'
+                    ? 'chip-green'
+                    : probe.tone === 'warn'
+                    ? 'chip-amber'
+                    : 'chip-red';
+                return (
+                  <div className="rounded-[8px] border border-[var(--line)] bg-[var(--soft)] p-2.5 space-y-1 text-[12px]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={`chip ${chipClass}`}>{probe.statusLabel}</span>
+                      <span className="chip t2y-mono">{probe.channelLabel}</span>
+                      {probe.msTokenLabel && (
+                        <span className="chip t2y-mono">{probe.msTokenLabel}</span>
+                      )}
+                      {probe.latencyLabel && (
+                        <span className="chip t2y-mono">{probe.latencyLabel}</span>
+                      )}
+                    </div>
+                    {probe.message && <p className="text-[var(--text)] leading-snug">{probe.message}</p>}
+                    {probe.advice && (
+                      <p className="text-[11.5px] text-[var(--muted)] leading-snug">{probe.advice}</p>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="space-y-1">

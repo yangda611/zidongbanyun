@@ -227,3 +227,83 @@ export function shouldApplySecUidJobUpdate(currentJob, incomingJob) {
   }
   return false;
 }
+
+export function formatCollectorProfileOption(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const bid = String(profile.browser_id || '').trim();
+  const name = String(profile.name || '').trim() || bid || '未命名窗口';
+  const shortId = bid.length > 8 ? bid.slice(0, 8) : bid;
+  const proxyRaw = String(profile.proxy_info || '').trim();
+  const proxyLabel = proxyRaw ? maskProxyDisplay(proxyRaw) : '';
+  const parts = [name];
+  if (shortId && name !== bid) {
+    parts.push(`#${shortId}`);
+  }
+  if (proxyLabel) {
+    parts.push(proxyLabel);
+  }
+  return parts.join(' · ');
+}
+
+export function formatTikTokAccessProbe(result) {
+  if (!result || typeof result !== 'object') return null;
+  const ok = Boolean(result.ok);
+  const category = String(result.category || (ok ? 'ok' : 'unknown'));
+  const modeUsed = String(result.mode_used || 'auto');
+  const hasLatency =
+    result.latency_ms !== null && result.latency_ms !== undefined && result.latency_ms !== '';
+  const latencyMs = hasLatency ? Number(result.latency_ms) : NaN;
+  const latencyLabel = Number.isFinite(latencyMs) && latencyMs >= 0 ? `${Math.round(latencyMs)}ms` : '';
+  const bid = String(result.browser_id || '').trim();
+  const profileName = String(result.profile_name || '').trim();
+  const shortId = bid.length > 8 ? bid.slice(0, 8) : bid;
+  let channelLabel = '直连';
+  if (modeUsed === 'bitbrowser') {
+    channelLabel = profileName
+      ? `比特浏览器 · ${profileName}`
+      : shortId
+      ? `比特浏览器 · ${shortId}`
+      : '比特浏览器';
+  } else if (modeUsed === 'proxy') {
+    const disp = String(result.proxy_display || '').trim();
+    channelLabel = disp ? `代理 · ${maskProxyDisplay(disp)}` : '代理';
+  }
+
+  const msLen = Number(result.ms_token_len || 0);
+  const msTokenLabel =
+    modeUsed === 'bitbrowser'
+      ? msLen > 0
+        ? `msToken ${msLen}位${result.ms_token_ok ? ' (OK)' : ' (偏短)'}`
+        : 'msToken 未检出'
+      : '';
+
+  const tone = ok
+    ? result.mode_used === 'bitbrowser' && result.ms_token_ok === false
+      ? 'warn'
+      : 'ok'
+    : category === 'risk_control'
+    ? 'warn'
+    : 'error';
+
+  const statusLabel = ok
+    ? '可免登录采集'
+    : category === 'risk_control'
+    ? '触发风控/验证'
+    : category === 'network_error'
+    ? '网络/连接异常'
+    : category === 'business_error'
+    ? '测试账号异常'
+    : '检测未通过';
+
+  return {
+    ok,
+    tone,
+    category,
+    statusLabel,
+    channelLabel,
+    msTokenLabel,
+    latencyLabel,
+    message: String(result.message || ''),
+    advice: String(result.advice || ''),
+  };
+}

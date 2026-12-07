@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import {
+  formatTikTokAccessProbe,
   maskProxyDisplay,
   resolveSecUidProxyMode,
   shouldApplySecUidJobUpdate,
@@ -75,6 +76,8 @@ export default function SecUidView({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [targetProfileId, setTargetProfileId] = useState('');
   const [lastBoundInfo, setLastBoundInfo] = useState(null);
+  const [testingAccess, setTestingAccess] = useState(false);
+  const [accessProbe, setAccessProbe] = useState(null);
 
   const activeJobIdRef = useRef(null);
   const jobStateRef = useRef(null);
@@ -270,6 +273,33 @@ export default function SecUidView({
     }
   };
 
+  const handleTestAccess = async () => {
+    if (testingAccess) return;
+    setTestingAccess(true);
+    setAccessProbe(null);
+    const trimmedOverride = proxyOverride.trim();
+    try {
+      const payload = trimmedOverride
+        ? { mode: 'proxy', proxy_url: trimmedOverride, sample_username: 'tiktok' }
+        : { mode: 'auto', sample_username: 'tiktok' };
+      const res = await api.testTikTokAccess(payload);
+      setAccessProbe(res);
+      notify(
+        res.message || (res.ok ? '采集通道可用' : '采集通道检测异常'),
+        res.ok ? 'success' : res.category === 'risk_control' ? 'warn' : 'error'
+      );
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setTestingAccess(false);
+    }
+  };
+
+  const formattedAccessProbe = useMemo(
+    () => formatTikTokAccessProbe(accessProbe),
+    [accessProbe]
+  );
+
   const handleBindToProfile = async () => {
     if (!targetProfileId) {
       notify('请选择目标指纹浏览器窗口', 'warn');
@@ -343,18 +373,75 @@ export default function SecUidView({
               {proxyModeLabel}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              setRawInput('@ridhztempesto\nhttps://www.tiktok.com/@mrbeast\nkhaby.lame')
-            }
-            className="btn-ghost btn-compact"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            填入示例
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleTestAccess}
+              disabled={testingAccess || running}
+              className="btn-ghost btn-compact"
+              title={
+                proxyInfo.mode === 'override'
+                  ? '检测当前填写的临时代理能否免登录访问 TikTok'
+                  : '检测比特浏览器常驻采集窗口 / 当前全局配置能否免登录访问 TikTok'
+              }
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${testingAccess ? 'animate-spin' : ''}`} />
+              {testingAccess ? '检测中…' : '检测采集通道'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setRawInput('@ridhztempesto\nhttps://www.tiktok.com/@mrbeast\nkhaby.lame')
+              }
+              className="btn-ghost btn-compact"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              填入示例
+            </button>
+          </div>
         </div>
         <div className="panel-body space-y-4">
+          {formattedAccessProbe && (
+            <div className="rounded-[8px] border border-[var(--line)] bg-[var(--soft)] px-3 py-2 flex flex-wrap items-start justify-between gap-2 text-[12px]">
+              <div className="space-y-1 min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`chip ${
+                      formattedAccessProbe.tone === 'ok'
+                        ? 'chip-green'
+                        : formattedAccessProbe.tone === 'warn'
+                        ? 'chip-amber'
+                        : 'chip-red'
+                    }`}
+                  >
+                    {formattedAccessProbe.statusLabel}
+                  </span>
+                  <span className="chip t2y-mono">{formattedAccessProbe.channelLabel}</span>
+                  {formattedAccessProbe.msTokenLabel && (
+                    <span className="chip t2y-mono">{formattedAccessProbe.msTokenLabel}</span>
+                  )}
+                  {formattedAccessProbe.latencyLabel && (
+                    <span className="chip t2y-mono">{formattedAccessProbe.latencyLabel}</span>
+                  )}
+                </div>
+                {formattedAccessProbe.message && (
+                  <p className="text-[var(--text)] leading-snug">{formattedAccessProbe.message}</p>
+                )}
+                {formattedAccessProbe.advice && (
+                  <p className="text-[11.5px] text-[var(--muted)] leading-snug">
+                    {formattedAccessProbe.advice}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAccessProbe(null)}
+                className="text-[11.5px] text-[var(--muted)] hover:text-[var(--text)] shrink-0"
+              >
+                收起
+              </button>
+            </div>
+          )}
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold">
               <label htmlFor="secuid-input">用户名或 TikTok 主页链接</label>

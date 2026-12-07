@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import uuid
 from pathlib import Path
@@ -29,6 +30,7 @@ from backend.services.tiktok_service import (
     _sanitize_exc_text,
     acquire_media_lease,
     batch_fetch_sec_uids,
+    clear_collector_profile_cooldown,
     download_watermark_free_video,
     expected_download_path,
     extend_media_grace,
@@ -36,6 +38,8 @@ from backend.services.tiktok_service import (
     filter_shorts_videos,
     has_verified_local_download,
     hold_media_lease,
+    is_collector_failover_error,
+    mark_collector_profile_cooldown,
     mask_proxy_url,
     normalize_tiktok_username,
     open_bitbrowser_cdp_session,
@@ -51,6 +55,177 @@ router = APIRouter(prefix="/api/tiktok", tags=["tiktok"])
 
 class DryRunRequest(BaseModel):
     force_dedup: bool | None = None
+
+
+async def _call_batch_fetch_sec_uids(
+    cleaned: list[str],
+    *,
+    proxy_url: str,
+    cookie: str,
+    cdp_ws_endpoint: str,
+    concurrency: int,
+    cancel_event: Any = None,
+    on_progress: Any = None,
+    cdp_diagnostics: dict[str, Any] | None = None,
+    defer_fallback_on_cdp_failure: bool = False,
+) -> list[dict[str, Any]]:
+    kwargs: dict[str, Any] = {
+        "proxy_url": proxy_url,
+        "cookie": cookie,
+        "cdp_ws_endpoint": cdp_ws_endpoint,
+        "concurrency": concurrency,
+    }
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    if on_progress is not None:
+        kwargs["on_progress"] = on_progress
+    try:
+        sig = inspect.signature(batch_fetch_sec_uids)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_varkw or "cdp_diagnostics" in sig.parameters:
+            kwargs["cdp_diagnostics"] = cdp_diagnostics
+        if has_varkw or "defer_fallback_on_cdp_failure" in sig.parameters:
+            kwargs["defer_fallback_on_cdp_failure"] = defer_fallback_on_cdp_failure
+    except (TypeError, ValueError):
+        pass
+    return await batch_fetch_sec_uids(cleaned, **kwargs)
+
+
+async def _run_secuid_batch_with_cdp(
+    ctx: AppContext,
+    settings: dict[str, Any],
+    cleaned: list[str],
+    *,
+    effective_proxy: str,
+    effective_cookie: str,
+    concurrency: int,
+    cancel_event: Any = None,
+    on_progress: Any = None,
+) -> list[dict[str, Any]]:
+    """Run batch secUid resolution through BitBrowser CDP with bounded auto failover (max 2 windows)."""
+    preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
+    candidate_ids = [str(p["browser_id"]).strip() for p in ctx.db.list_profiles() if p.get("browser_id")]
+    max_windows = 1 if preferred_bid else 2
+    tried_bids: set[str] = set()
+    deferred_from_attempt0 = False
+    preserved_results: dict[int, dict[str, Any]] = {}
+    last_results: list[dict[str, Any]] = []
+
+    def _merge_results(subset_indices: list[int], subset_res: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: list[dict[str, Any] | None] = [None] * len(cleaned)
+        for orig_idx, item in preserved_results.items():
+            if 0 <= orig_idx < len(merged):
+                merged[orig_idx] = item
+        for pos, orig_idx in enumerate(subset_indices):
+            if pos < len(subset_res):
+                merged[orig_idx] = subset_res[pos]
+        return [m for m in merged if m is not None]
+
+    for attempt in range(max_windows):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        active_indices = [i for i in range(len(cleaned)) if i not in preserved_results]
+        if not active_indices:
+            return _merge_results([], [])
+        active_inputs = [cleaned[i] for i in active_indices]
+        mapped_progress = (
+            (lambda sub_idx, item, idxs=active_indices: on_progress(idxs[sub_idx], item))
+            if on_progress is not None
+            else None
+        )
+        selected_bid = ""
+
+        def _on_sel(bid: str) -> None:
+            nonlocal selected_bid
+            selected_bid = bid
+
+        diag: dict[str, Any] = {}
+        can_failover = (not preferred_bid) and (attempt + 1 < max_windows)
+
+        async with open_bitbrowser_cdp_session(
+            ctx.get_browser_adapter(),
+            candidate_profile_ids=candidate_ids,
+            preferred_browser_id=preferred_bid,
+            exclude_browser_ids=tried_bids,
+            cancel_event=cancel_event,
+            on_selected=_on_sel,
+            on_error=lambda msg: ctx.log_bus.warn(
+                f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"
+            ),
+        ) as cdp_ws:
+            if not cdp_ws:
+                if attempt == 0 or deferred_from_attempt0:
+                    sub_res = await _call_batch_fetch_sec_uids(
+                        active_inputs,
+                        proxy_url=effective_proxy,
+                        cookie=effective_cookie,
+                        cdp_ws_endpoint="",
+                        concurrency=concurrency,
+                        cancel_event=cancel_event,
+                        on_progress=mapped_progress,
+                    )
+                    return _merge_results(active_indices, sub_res)
+                return last_results
+
+            if selected_bid:
+                tried_bids.add(selected_bid)
+            if attempt == 0:
+                label = f"（专用窗口 {selected_bid[:8]}）" if preferred_bid and selected_bid else ""
+                ctx.log_bus.info(f"已接入比特浏览器通道加速解析 TikTok 主页{label}", module="secuid")
+            else:
+                ctx.log_bus.info(
+                    f"已自动切换至备用比特浏览器采集窗口 ({selected_bid[:8]}) 重试解析",
+                    module="secuid",
+                )
+
+            defer_now = bool(can_failover and selected_bid)
+            sub_res = await _call_batch_fetch_sec_uids(
+                active_inputs,
+                proxy_url=effective_proxy,
+                cookie=effective_cookie,
+                cdp_ws_endpoint=cdp_ws,
+                concurrency=concurrency,
+                cancel_event=cancel_event,
+                on_progress=mapped_progress,
+                cdp_diagnostics=diag,
+                defer_fallback_on_cdp_failure=defer_now,
+            )
+            last_results = _merge_results(active_indices, sub_res)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return last_results
+
+        any_ok = any(r.get("status") == "success" for r in last_results)
+        outcome = str(diag.get("outcome") or "")
+        if any_ok:
+            if selected_bid:
+                clear_collector_profile_cooldown(selected_bid)
+            return last_results
+
+        if outcome in ("risk_control", "network_error") and selected_bid:
+            err_hint = str(diag.get("error") or outcome)
+            cool_sec = mark_collector_profile_cooldown(selected_bid, err_hint, category=outcome)
+            if preferred_bid:
+                ctx.log_bus.warn(
+                    f"专用采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if outcome == 'risk_control' else '超时'}：{err_hint}。"
+                    "请检查该窗口代理节点、手动过一次滑块，或在该窗口登录 1 个 TikTok 小号（全局共用）。",
+                    module="secuid",
+                )
+                return last_results
+            if can_failover:
+                for sub_i in diag.get("terminal_indices") or ():
+                    if 0 <= sub_i < len(active_indices) and sub_i < len(sub_res):
+                        preserved_results[active_indices[sub_i]] = sub_res[sub_i]
+                deferred_from_attempt0 = defer_now
+                ctx.log_bus.warn(
+                    f"采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if outcome == 'risk_control' else '超时'}，"
+                    f"已冷却 {int(cool_sec)}s 并尝试切换下一个可用窗口",
+                    module="secuid",
+                )
+                continue
+        return last_results
+
+    return last_results
 
 
 @router.post("/secuid/batch")
@@ -94,7 +269,7 @@ async def resolve_sec_uids(
     )
 
     if proxy_mode == "override":
-        results = await batch_fetch_sec_uids(
+        results = await _call_batch_fetch_sec_uids(
             cleaned,
             proxy_url=effective_proxy,
             cookie=effective_cookie,
@@ -102,21 +277,14 @@ async def resolve_sec_uids(
             concurrency=payload.concurrency,
         )
     else:
-        candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
-        async with open_bitbrowser_cdp_session(
-            ctx.get_browser_adapter(),
-            candidate_profile_ids=candidate_ids,
-            on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"),
-        ) as cdp_ws:
-            if cdp_ws:
-                ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
-            results = await batch_fetch_sec_uids(
-                cleaned,
-                proxy_url=effective_proxy,
-                cookie=effective_cookie,
-                cdp_ws_endpoint=cdp_ws,
-                concurrency=payload.concurrency,
-            )
+        results = await _run_secuid_batch_with_cdp(
+            ctx,
+            settings,
+            cleaned,
+            effective_proxy=effective_proxy,
+            effective_cookie=effective_cookie,
+            concurrency=payload.concurrency,
+        )
 
     ok_cnt = sum(1 for r in results if r["status"] == "success")
     ctx.log_bus.success(
@@ -182,7 +350,7 @@ async def create_secuid_job(
                 return
 
             if proxy_mode == "override":
-                results = await batch_fetch_sec_uids(
+                results = await _call_batch_fetch_sec_uids(
                     cleaned,
                     proxy_url=effective_proxy,
                     cookie=effective_cookie,
@@ -192,26 +360,16 @@ async def create_secuid_job(
                     on_progress=_on_item_progress,
                 )
             else:
-                candidate_ids = [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
-                async with open_bitbrowser_cdp_session(
-                    ctx.get_browser_adapter(),
-                    candidate_profile_ids=candidate_ids,
+                results = await _run_secuid_batch_with_cdp(
+                    ctx,
+                    settings,
+                    cleaned,
+                    effective_proxy=effective_proxy,
+                    effective_cookie=effective_cookie,
+                    concurrency=payload.concurrency,
                     cancel_event=cancel_event,
-                    on_error=lambda msg: ctx.log_bus.warn(
-                        f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"
-                    ),
-                ) as cdp_ws:
-                    if cdp_ws:
-                        ctx.log_bus.info("已接入比特浏览器通道加速解析 TikTok 主页", module="secuid")
-                    results = await batch_fetch_sec_uids(
-                        cleaned,
-                        proxy_url=effective_proxy,
-                        cookie=effective_cookie,
-                        cdp_ws_endpoint=cdp_ws,
-                        concurrency=payload.concurrency,
-                        cancel_event=cancel_event,
-                        on_progress=_on_item_progress,
-                    )
+                    on_progress=_on_item_progress,
+                )
 
             final_snap = ctx.secuid_jobs.complete_job(job_id, results)
             if final_snap is not None:
@@ -328,56 +486,131 @@ async def fetch_history_videos(
     errors: list[str] = []
 
     cookie = settings.get("tiktok_cookie", "") or ""
-    candidate_ids = [
-        t["browser_id"] for t in targets if t.get("browser_id")
-    ] or [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+    preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
+    all_profile_ids = [str(p["browser_id"]).strip() for p in ctx.db.list_profiles() if p.get("browser_id")]
+    candidate_ids = list(
+        dict.fromkeys([t["browser_id"] for t in targets if t.get("browser_id")] + all_profile_ids)
+    )
 
-    async with open_bitbrowser_cdp_session(
-        ctx.get_browser_adapter(),
-        candidate_profile_ids=candidate_ids,
-        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="backlog"),
-    ) as cdp_ws:
-        for creator in targets:
-            try:
-                candidates = await asyncio.to_thread(
-                    fetch_creator_video_candidates,
-                    username=creator.get("username", ""),
-                    sec_uid=creator.get("sec_uid", ""),
-                    count=payload.count,
-                    proxy_url=settings.get("proxy_url", ""),
-                    cookie=cookie,
-                    cdp_ws_endpoint=cdp_ws,
-                )
-                videos = filter_shorts_videos(
-                    candidates,
-                    max_duration=float(settings.get("shorts_max_duration", 180)),
-                    vertical_only=bool(settings.get("shorts_vertical_only", False)),
-                )
-                stats = ctx.db.upsert_videos(
-                    videos,
-                    default_target_browser_id=creator.get("browser_id", ""),
-                    creator_id=creator.get("id"),
-                    source_mode="backlog",
-                    default_selection_status="unselected",
-                )
-                total_inserted += stats["inserted"]
-                total_updated += stats["updated"]
-                total_fetched_raw += len(candidates)
-                total_filtered_out += len(candidates) - len(videos)
-                ctx.log_bus.success(
-                    f"拉取历史视频完成 @{creator.get('username') or creator.get('sec_uid', '')[:12]}：新增 {stats['inserted']} 条，更新 {stats['updated']} 条",
-                    browser_id=creator.get("browser_id", ""),
-                    profile_name=creator.get("profile_name", ""),
+    pending_targets = list(targets)
+    tried_bids: set[str] = set()
+    max_windows = 1 if preferred_bid else 2
+    deferred_error: tuple[dict[str, Any], str] | None = None
+    preferred_warned = False
+
+    for attempt in range(max_windows):
+        if not pending_targets:
+            break
+        selected_bid = ""
+
+        def _on_sel_backlog(bid: str) -> None:
+            nonlocal selected_bid
+            selected_bid = bid
+
+        switch_requested = False
+        async with open_bitbrowser_cdp_session(
+            ctx.get_browser_adapter(),
+            candidate_profile_ids=candidate_ids,
+            preferred_browser_id=preferred_bid,
+            exclude_browser_ids=tried_bids,
+            on_selected=_on_sel_backlog,
+            on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="backlog"),
+        ) as cdp_ws:
+            if attempt > 0 and not cdp_ws:
+                if deferred_error is not None:
+                    failed_creator, err_text = deferred_error
+                    deferred_error = None
+                    errors.append(err_text)
+                    ctx.log_bus.error(
+                        f"拉取历史视频失败: {err_text}",
+                        browser_id=failed_creator.get("browser_id", ""),
+                        profile_name=failed_creator.get("profile_name", ""),
+                        module="backlog",
+                    )
+                    if pending_targets and pending_targets[0] is failed_creator:
+                        pending_targets = pending_targets[1:]
+                if not pending_targets:
+                    break
+            elif attempt > 0 and cdp_ws:
+                deferred_error = None
+                ctx.log_bus.info(
+                    f"已自动切换至备用比特浏览器采集窗口 ({selected_bid[:8]}) 继续拉取历史视频",
                     module="backlog",
                 )
-            except TikTokServiceError as exc:
-                errors.append(str(exc))
-                ctx.log_bus.error(
-                    f"拉取历史视频失败: {exc}",
-                    browser_id=creator.get("browser_id", ""),
-                    profile_name=creator.get("profile_name", ""),
-                    module="backlog",
-                )
+
+            if selected_bid:
+                tried_bids.add(selected_bid)
+
+            idx = 0
+            while idx < len(pending_targets):
+                creator = pending_targets[idx]
+                try:
+                    candidates = await asyncio.to_thread(
+                        fetch_creator_video_candidates,
+                        username=creator.get("username", ""),
+                        sec_uid=creator.get("sec_uid", ""),
+                        count=payload.count,
+                        proxy_url=settings.get("proxy_url", ""),
+                        cookie=cookie,
+                        cdp_ws_endpoint=cdp_ws,
+                    )
+                    videos = filter_shorts_videos(
+                        candidates,
+                        max_duration=float(settings.get("shorts_max_duration", 180)),
+                        vertical_only=bool(settings.get("shorts_vertical_only", False)),
+                    )
+                    stats = ctx.db.upsert_videos(
+                        videos,
+                        default_target_browser_id=creator.get("browser_id", ""),
+                        creator_id=creator.get("id"),
+                        source_mode="backlog",
+                        default_selection_status="unselected",
+                    )
+                    total_inserted += stats["inserted"]
+                    total_updated += stats["updated"]
+                    total_fetched_raw += len(candidates)
+                    total_filtered_out += len(candidates) - len(videos)
+                    if selected_bid:
+                        clear_collector_profile_cooldown(selected_bid)
+                    ctx.log_bus.success(
+                        f"拉取历史视频完成 @{creator.get('username') or creator.get('sec_uid', '')[:12]}：新增 {stats['inserted']} 条，更新 {stats['updated']} 条",
+                        browser_id=creator.get("browser_id", ""),
+                        profile_name=creator.get("profile_name", ""),
+                        module="backlog",
+                    )
+                    idx += 1
+                except TikTokServiceError as exc:
+                    should_failover, cat = is_collector_failover_error(exc)
+                    if should_failover and selected_bid:
+                        cool_sec = mark_collector_profile_cooldown(selected_bid, str(exc), category=cat)
+                        if preferred_bid:
+                            if not preferred_warned:
+                                preferred_warned = True
+                                ctx.log_bus.warn(
+                                    f"专用采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if cat == 'risk_control' else '超时'}，"
+                                    "请检查该窗口代理节点、过一次滑块或登录 1 个 TikTok 小号（全局共用）。",
+                                    module="backlog",
+                                )
+                        elif attempt + 1 < max_windows:
+                            ctx.log_bus.warn(
+                                f"采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if cat == 'risk_control' else '超时'}，"
+                                f"已冷却 {int(cool_sec)}s 并尝试切换下一个可用窗口",
+                                module="backlog",
+                            )
+                            deferred_error = (creator, str(exc))
+                            pending_targets = pending_targets[idx:]
+                            switch_requested = True
+                            break
+                    errors.append(str(exc))
+                    ctx.log_bus.error(
+                        f"拉取历史视频失败: {exc}",
+                        browser_id=creator.get("browser_id", ""),
+                        profile_name=creator.get("profile_name", ""),
+                        module="backlog",
+                    )
+                    idx += 1
+            if not switch_requested:
+                pending_targets = []
 
     if len(errors) == len(targets):
         raise HTTPException(status_code=502, detail=" ; ".join(errors))
@@ -559,9 +792,11 @@ async def dry_run_video_preview(
                         **dl_kwargs,
                     )
                 else:
+                    preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
                     async with open_bitbrowser_cdp_session(
                         ctx.get_browser_adapter(),
                         candidate_profile_ids=candidate_ids,
+                        preferred_browser_id=preferred_bid,
                         on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="dry_run"),
                     ) as cdp_ws:
                         if cdp_ws:

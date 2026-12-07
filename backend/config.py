@@ -127,6 +127,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "bitbrowser_host": "127.0.0.1",
     "bitbrowser_port": 54345,
     "bitbrowser_headless": True,
+    "tiktok_collector_browser_id": "",
     "proxy_url": "",
     "tiktok_cookie": "",
     "shorts_max_duration": 180,

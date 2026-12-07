@@ -177,6 +177,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ proxy_url: proxyUrl }),
     }),
+  testTikTokAccess: (payload = {}) =>
+    request('/api/settings/test-tiktok-access', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   testLlm: (payload) =>
     request('/api/settings/test-llm', {
       method: 'POST',

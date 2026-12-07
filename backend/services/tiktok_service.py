@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection, Mapping
 from contextlib import asynccontextmanager, contextmanager
 import importlib.util
 import inspect
@@ -27,6 +28,7 @@ import yt_dlp
 from backend.services.dedup_engine import MediaError, verify_video_integrity
 from backend.services.tiktok_signer import (
     build_base_params,
+    encode_browser_query,
     generate_device_id,
     parse_cookie_string,
     sign_tiktok_web_query,
@@ -207,11 +209,132 @@ def _get_cached_stream_urls(video_id: str) -> list[str]:
     return list(urls)
 
 
+MIN_TIKTOK_MSTOKEN_LENGTH = 144
+COLLECTOR_COOLDOWN_RISK_SECONDS = 300.0
+COLLECTOR_COOLDOWN_NETWORK_SECONDS = 90.0
+_HEAVY_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+_YTDLP_SEC_UID_RE = re.compile(r"MS4wLjABAAAA[\w-]{64}")
+_BUSINESS_STATUS_CODES = frozenset({10202, 10204, 10217, 10221, 10222})
+_RISK_STATUS_CODES = frozenset({10000, 10101, 2483})
+_BUSINESS_HTTP_STATUSES = frozenset({404, 410, 451})
+_RISK_HTTP_STATUSES = frozenset({401, 403, 405, 412, 429})
+_NETWORK_HTTP_STATUSES = frozenset({407, 408, 502, 503, 504, 520, 521, 522, 523, 524})
+_MARKER_SCAN_CHARS = 4096
+
+_COLLECTOR_COOLDOWNS_LOCK = threading.Lock()
+_COLLECTOR_COOLDOWNS: dict[str, tuple[float, str, str]] = {}
+_WARM_TAB_LOCKS_GUARD = threading.Lock()
+_WARM_TAB_LOCKS: dict[str, threading.Lock] = {}
+
+
+def mark_collector_profile_cooldown(
+    browser_id: str,
+    reason: str = "",
+    *,
+    category: str = "risk_control",
+    seconds: float | None = None,
+) -> float:
+    """Place a BitBrowser collector profile into temporary cooldown and return duration seconds."""
+    bid = str(browser_id or "").strip()
+    if not bid:
+        return 0.0
+    if seconds is None:
+        duration = (
+            COLLECTOR_COOLDOWN_NETWORK_SECONDS
+            if category == "network_error"
+            else COLLECTOR_COOLDOWN_RISK_SECONDS
+        )
+    else:
+        duration = max(0.0, float(seconds))
+    if duration <= 0.0:
+        clear_collector_profile_cooldown(bid)
+        return 0.0
+    until = time.monotonic() + duration
+    with _COLLECTOR_COOLDOWNS_LOCK:
+        _COLLECTOR_COOLDOWNS[bid] = (until, str(reason or "").strip(), str(category or "risk_control"))
+    return duration
+
+
+def get_collector_profile_cooldown(browser_id: str) -> dict[str, Any] | None:
+    """Return active cooldown metadata for ``browser_id``, or ``None`` if healthy/expired."""
+    bid = str(browser_id or "").strip()
+    if not bid:
+        return None
+    now = time.monotonic()
+    with _COLLECTOR_COOLDOWNS_LOCK:
+        entry = _COLLECTOR_COOLDOWNS.get(bid)
+        if not entry:
+            return None
+        until, reason, category = entry
+        remaining = until - now
+        if remaining <= 0.0:
+            _COLLECTOR_COOLDOWNS.pop(bid, None)
+            return None
+        return {
+            "browser_id": bid,
+            "remaining_seconds": round(remaining, 1),
+            "reason": reason,
+            "category": category,
+        }
+
+
+def is_collector_profile_cooling(browser_id: str) -> bool:
+    return get_collector_profile_cooldown(browser_id) is not None
+
+
+def clear_collector_profile_cooldown(browser_id: str) -> None:
+    bid = str(browser_id or "").strip()
+    if not bid:
+        return
+    with _COLLECTOR_COOLDOWNS_LOCK:
+        _COLLECTOR_COOLDOWNS.pop(bid, None)
+
+
+def reset_collector_cooldowns() -> None:
+    with _COLLECTOR_COOLDOWNS_LOCK:
+        _COLLECTOR_COOLDOWNS.clear()
+
+
+@asynccontextmanager
+async def _hold_warm_tab_lock(
+    cdp_ws_endpoint: str,
+    *,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 30.0,
+):
+    """Cross-event-loop & cross-thread lock guarding warm collector tab acquisition."""
+    key = str(cdp_ws_endpoint or "").strip().lower()
+    with _WARM_TAB_LOCKS_GUARD:
+        tlock = _WARM_TAB_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _WARM_TAB_LOCKS[key] = tlock
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    acquired = False
+    while not acquired:
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError()
+        acquired = tlock.acquire(blocking=False)
+        if acquired:
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError("等待 TikTok 常驻采集标签页锁超时")
+        await asyncio.sleep(0.05)
+    try:
+        yield
+    finally:
+        if acquired:
+            tlock.release()
+
+
 @asynccontextmanager
 async def open_bitbrowser_cdp_session(
     browser_adapter: Any | None,
     *,
     candidate_profile_ids: list[str] | None = None,
+    preferred_browser_id: str = "",
+    exclude_browser_ids: Collection[str] | None = None,
+    on_selected: Callable[[str], None] | None = None,
     on_error: Callable[[str], None] | None = None,
     startup_timeout: float = 15.0,
     cancel_event: threading.Event | None = None,
@@ -239,30 +362,58 @@ async def open_bitbrowser_cdp_session(
         yield ""
         return
 
+    preferred = str(preferred_browser_id or "").strip()
+    excluded = {str(x).strip() for x in (exclude_browser_ids or ()) if str(x).strip()}
+
     target_bid = ""
     opened_by_us = False
     ws_endpoint = ""
     keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
 
     async def _startup() -> tuple[str, bool, str]:
-        bid = ""
-        opened = False
         alive_ids: list[str] = []
         if hasattr(browser_adapter, "list_alive_profile_ids"):
-            alive_ids = await browser_adapter.list_alive_profile_ids()
-        if alive_ids:
-            bid = alive_ids[0]
-            opened = False
-        elif candidate_profile_ids:
-            bid = next((str(b).strip() for b in candidate_profile_ids if str(b).strip()), "")
-            opened = bool(bid)
+            raw_alive = await browser_adapter.list_alive_profile_ids()
+            alive_ids = [str(b).strip() for b in (raw_alive or []) if str(b).strip()]
+        alive_set = set(alive_ids)
+
+        ordered: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw_id: Any) -> None:
+            val = str(raw_id or "").strip()
+            if val and val not in seen and val not in excluded:
+                seen.add(val)
+                ordered.append(val)
+
+        if preferred:
+            # Explicit dedicated collector profile always takes strict priority (never fall back to unrelated windows).
+            bid = "" if preferred in excluded else preferred
         else:
-            profiles = await browser_adapter.list_profiles(page_size=5)
-            if profiles:
-                bid = profiles[0].browser_id
-                opened = True
+            for item in alive_ids:
+                _push(item)
+            for item in (candidate_profile_ids or ()):
+                _push(item)
+
+            has_healthy = any(not is_collector_profile_cooling(item) for item in ordered)
+            if (not ordered or not has_healthy) and hasattr(browser_adapter, "list_profiles"):
+                try:
+                    profiles = await browser_adapter.list_profiles(page_size=20)
+                except Exception:
+                    if not ordered:
+                        raise
+                    profiles = []
+                for prof in (profiles or []):
+                    _push(getattr(prof, "browser_id", ""))
+
+            non_cooling = [item for item in ordered if not is_collector_profile_cooling(item)]
+            cooling = [item for item in ordered if is_collector_profile_cooling(item)]
+            ranked = non_cooling + cooling
+            bid = ranked[0] if ranked else ""
+
         if not bid:
             return "", False, ""
+        opened = bid not in alive_set
         session = await browser_adapter.open_profile(bid)
         return bid, opened, str(session.ws_endpoint or "")
 
@@ -296,6 +447,12 @@ async def open_bitbrowser_cdp_session(
     if startup_failed_or_cancelled or not target_bid or not ws_endpoint:
         yield ""
         return
+
+    if on_selected:
+        try:
+            on_selected(target_bid)
+        except Exception:
+            pass
 
     try:
         yield ws_endpoint
@@ -331,12 +488,22 @@ class TikTokProxyError(TikTokServiceError):
 
 
 class _TikTokPageBlocked(TikTokServiceError):
-    pass
+    def __init__(self, message: str, *, category: str = "risk_control", reason: str = ""):
+        super().__init__(message)
+        self.category = category
+        self.reason = reason
+
+
+class _TikTokBusinessError(TikTokServiceError):
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.category = "business_error"
 
 
 _ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 _INVISIBLE_FORMATTERS = ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u200e", "\u200f")
-_PROXY_CREDENTIAL_RE = re.compile(r"(://)([^/@\s]+)@")
+_PROXY_CREDENTIAL_RE = re.compile(r"(://)([^/\s,'\"\])]+)@")
 
 
 def normalize_proxy_url(raw_proxy: str | None) -> str:
@@ -483,6 +650,813 @@ _TIKTOK_BLOCKED_HEADING = re.compile(
     r"<(?:title|h1)\b[^>]*>\s*(?:access denied|403 forbidden|account (?:banned|suspended)|账号已封禁|访问被拒绝)",
     re.IGNORECASE,
 )
+_TIKTOK_CAPTCHA_STRUCTURAL_RE = re.compile(
+    r'(?:id|class)=["\'][^"\']*(?:captcha_container|secsdk-captcha|tt-captcha|captcha-verify|tiktok-verify-page)[^"\']*["\']'
+    r'|<iframe\b[^>]*\bsrc=["\'][^"\']*(?:captcha|verifycenter)[^"\']*["\']'
+    r'|<title\b[^>]*>[^<]*(?:captcha|verify to continue|security verification)[^<]*</title>',
+    re.IGNORECASE,
+)
+_TIKTOK_CAPTCHA_TEXT_RE = re.compile(
+    r"(?:secsdk-captcha|tt-captcha|captcha-verify|verifycenter|captcha_container|tiktok-verify-page|verify_event|"
+    r"drag the slider to fit the puzzle|verify to continue)",
+    re.IGNORECASE,
+)
+
+
+def _header_value_ci(headers: Mapping[str, str] | None, name: str) -> str:
+    if not headers:
+        return ""
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v or "").strip()
+    return ""
+
+
+def _coerce_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
+def _login_redirect_message(proxy_used: bool) -> str:
+    if proxy_used:
+        return "当前代理 IP 触发 TikTok 强制登录跳转（请更换更干净的代理节点、保持比特浏览器采集窗口运行，或在设置中配置 Cookie）"
+    return "当前直连 IP 触发 TikTok 强制登录跳转（请保持比特浏览器运行以自动借用访客会话，或在设置中配置代理/Cookie）"
+
+
+def _is_captcha_html(html: str) -> bool:
+    if not html:
+        return False
+    if _TIKTOK_HYDRATION_SCRIPT.search(html):
+        # Even if hydrated shell exists, check structural captcha containers only (never user descriptions).
+        return bool(_TIKTOK_CAPTCHA_STRUCTURAL_RE.search(html[:16384]))
+    head = html[:_MARKER_SCAN_CHARS]
+    if _TIKTOK_CAPTCHA_STRUCTURAL_RE.search(head):
+        return True
+    if len(html) <= _MARKER_SCAN_CHARS and _TIKTOK_CAPTCHA_TEXT_RE.search(head):
+        return True
+    return False
+
+
+def classify_tiktok_outcome(
+    *,
+    status_code: int | None = None,
+    headers: Mapping[str, str] | None = None,
+    payload: Any = None,
+    body_text: str = "",
+    final_url: str = "",
+    exc: BaseException | None = None,
+    proxy_used: bool = False,
+) -> dict[str, str]:
+    """Classify a TikTok HTTP/CDP response into ok, business_error, risk_control, network_error, or unknown.
+
+    Mirrors DTK's rule ordering: inspect structured JSON envelopes before scanning raw body markers
+    so normal video descriptions mentioning words like "captcha" never false-positive.
+    """
+    if exc is not None:
+        if isinstance(exc, _TikTokBusinessError):
+            return {"category": "business_error", "reason": "business_exception", "message": str(exc)}
+        if isinstance(exc, _TikTokPageBlocked):
+            return {
+                "category": getattr(exc, "category", "risk_control") or "risk_control",
+                "reason": getattr(exc, "reason", "") or "page_blocked",
+                "message": str(exc),
+            }
+        if isinstance(exc, httpx.HTTPStatusError):
+            status_code = exc.response.status_code if exc.response is not None else status_code
+        elif isinstance(
+            exc,
+            (
+                TikTokProxyError,
+                httpx.ProxyError,
+                httpx.ConnectError,
+                httpx.TimeoutException,
+                ssl.SSLError,
+                TimeoutError,
+            ),
+        ):
+            return {"category": "network_error", "reason": type(exc).__name__.lower(), "message": str(exc)}
+
+    url_low = str(final_url or "").lower()
+    if url_low:
+        path_parts = urlparse(url_low).path.split("/")
+        if "login" in path_parts or "enter_method=mandatory" in url_low:
+            return {
+                "category": "risk_control",
+                "reason": "login_redirect",
+                "message": _login_redirect_message(proxy_used),
+            }
+        if {"blocked", "banned", "account-banned"}.intersection(path_parts):
+            return {
+                "category": "risk_control",
+                "reason": "page_blocked",
+                "message": "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+            }
+
+    orcas_gate = _header_value_ci(headers, "tt_orcas_res")
+
+    # 1. Inspect structured JSON envelope first (never scan captions of valid JSON payloads).
+    if isinstance(payload, Mapping):
+        env_code = _coerce_int(payload.get("statusCode"))
+        if env_code is None:
+            env_code = _coerce_int(payload.get("status_code"))
+        if env_code in _BUSINESS_STATUS_CODES:
+            if env_code == 10222:
+                return {
+                    "category": "business_error",
+                    "reason": f"status_{env_code}",
+                    "message": "该 TikTok 账号为私密账号，无法免登录采集 (statusCode=10222)",
+                }
+            return {
+                "category": "business_error",
+                "reason": f"status_{env_code}",
+                "message": f"账号不存在或已被封禁 (statusCode={env_code})",
+            }
+        if env_code in _RISK_STATUS_CODES:
+            if env_code == 2483:
+                return {
+                    "category": "risk_control",
+                    "reason": "status_2483",
+                    "message": "TikTok 要求先登录账号才能访问该接口 (statusCode=2483)",
+                }
+            return {
+                "category": "risk_control",
+                "reason": f"status_{env_code}",
+                "message": f"TikTok 触发风控/人机验证 (statusCode={env_code})，请在采集窗口过一次验证码或更换更干净的代理节点",
+            }
+        if payload.get("verify_event") or payload.get("captcha"):
+            return {
+                "category": "risk_control",
+                "reason": "captcha",
+                "message": "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。",
+            }
+        if env_code == -1:
+            return {
+                "category": "risk_control",
+                "reason": "tt_orcas_res" if orcas_gate else "status_-1",
+                "message": "TikTok 拒绝了当前请求签名或访客会话 (statusCode=-1)",
+            }
+
+        user_info = payload.get("userInfo")
+        has_sec_uid = isinstance(user_info, Mapping) and bool(
+            isinstance(user_info.get("user"), Mapping) and str(user_info["user"].get("secUid") or "").strip()
+        )
+        has_items = isinstance(payload.get("itemList"), list)
+        if has_sec_uid or has_items:
+            return {"category": "ok", "reason": "ok", "message": ""}
+        if orcas_gate:
+            return {
+                "category": "risk_control",
+                "reason": "tt_orcas_res",
+                "message": "TikTok 返回网关风控标记 (tt_orcas_res)，当前签名或访客令牌未通过校验",
+            }
+        if env_code == 0 and payload:
+            return {"category": "ok", "reason": "status_0", "message": ""}
+
+    # 2. HTTP status codes
+    if status_code is not None:
+        if status_code in _BUSINESS_HTTP_STATUSES:
+            return {
+                "category": "business_error",
+                "reason": f"http_{status_code}",
+                "message": f"账号或资源不存在 (HTTP {status_code})",
+            }
+        if status_code in _NETWORK_HTTP_STATUSES:
+            return {
+                "category": "network_error",
+                "reason": f"http_{status_code}",
+                "message": f"网络或代理网关异常 (HTTP {status_code})",
+            }
+        if status_code in _RISK_HTTP_STATUSES:
+            return {
+                "category": "risk_control",
+                "reason": f"http_{status_code}",
+                "message": f"TikTok 拒绝访问或触发限流 (HTTP {status_code})，请更换更干净的代理节点或稍后重试",
+            }
+
+    # 3. tt_orcas_res header on empty / hollow / non-JSON response
+    text_stripped = (body_text or "").strip()
+    if orcas_gate and (not text_stripped or not isinstance(payload, Mapping)):
+        return {
+            "category": "risk_control",
+            "reason": "tt_orcas_res",
+            "message": "TikTok 返回空响应并带有网关风控标记 (tt_orcas_res)",
+        }
+
+    # 4. Raw body markers (only scanned on bounded prefix when structured OK envelope is absent)
+    if text_stripped:
+        head = text_stripped[:_MARKER_SCAN_CHARS]
+        if _TIKTOK_BLOCKED_HEADING.search(head):
+            return {
+                "category": "risk_control",
+                "reason": "page_blocked",
+                "message": "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+            }
+        if _is_captcha_html(text_stripped):
+            return {
+                "category": "risk_control",
+                "reason": "captcha",
+                "message": "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。",
+            }
+    elif status_code == 200:
+        return {
+            "category": "unknown",
+            "reason": "empty_body",
+            "message": "TikTok 返回 HTTP 200 空响应",
+        }
+
+    if status_code == 200 and payload is not None:
+        if isinstance(payload, Mapping):
+            env_code = _coerce_int(payload.get("statusCode"))
+            if env_code is None:
+                env_code = _coerce_int(payload.get("status_code"))
+            if payload and env_code in (None, 0):
+                return {"category": "ok", "reason": "ok", "message": ""}
+            return {
+                "category": "unknown",
+                "reason": f"status_{env_code}" if env_code is not None else "empty_json",
+                "message": (
+                    f"TikTok 返回未识别状态码 (statusCode={env_code})"
+                    if env_code is not None
+                    else "TikTok 返回空 JSON 响应"
+                ),
+            }
+        return {"category": "ok", "reason": "ok", "message": ""}
+
+    return {
+        "category": "unknown",
+        "reason": f"http_{status_code}" if status_code is not None else "unknown",
+        "message": f"TikTok 返回异常响应 (HTTP {status_code})" if status_code is not None else "TikTok 返回异常响应",
+    }
+
+
+_CDP_NETWORK_ERROR_MARKERS = (
+    "超时",
+    "timeout",
+    "timed_out",
+    "err_proxy_",
+    "err_tunnel_",
+    "err_connection_",
+    "err_name_not_resolved",
+    "err_ssl_",
+    "econnrefused",
+    "target page, context or browser has been closed",
+)
+_CDP_RISK_ERROR_MARKERS = ("登录", "验证码", "captcha", "access denied", "页面访问受限")
+
+
+def is_collector_failover_error(exc: BaseException) -> tuple[bool, str]:
+    """Return ``(should_failover, category)`` for a creator fetch/poll exception."""
+    outcome = classify_tiktok_outcome(exc=exc)
+    cat = outcome.get("category", "unknown")
+    if cat == "business_error":
+        return False, cat
+    if cat in ("risk_control", "network_error"):
+        return True, cat
+    low = str(exc or "").lower()
+    if "playwright_cdp:" in low:
+        if any(m in low for m in _CDP_RISK_ERROR_MARKERS):
+            return True, "risk_control"
+        if any(m in low for m in _CDP_NETWORK_ERROR_MARKERS):
+            return True, "network_error"
+    return False, cat
+
+
+def _context_supports_warm_collector(context: Any) -> bool:
+    """Return True for full Playwright BrowserContext instances supporting warm collector tabs."""
+    return hasattr(context, "pages") and callable(getattr(context, "cookies", None))
+
+
+def _is_tiktok_hostname(url: str) -> bool:
+    host = (urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
+    return host == "tiktok.com" or host.endswith(".tiktok.com")
+
+
+def _check_tiktok_url_block(url: str) -> _TikTokPageBlocked | None:
+    low = str(url or "").lower()
+    if not low:
+        return None
+    parts = urlparse(low).path.split("/")
+    if "login" in parts or "enter_method=mandatory" in low:
+        return _TikTokPageBlocked(
+            "TikTok 跳转到登录页，请在比特浏览器中登录 TikTok 或更换更干净的代理节点后重试。",
+            reason="login_redirect",
+        )
+    if {"blocked", "banned", "account-banned"}.intersection(parts):
+        return _TikTokPageBlocked(
+            "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+            reason="page_blocked",
+        )
+    return None
+
+
+async def _attach_heavy_resource_blocker(page: Any) -> None:
+    """Block image/media/font loads on collector tabs while keeping document/script/xhr/fetch intact."""
+    if getattr(page, "_t2y_resource_blocker_attached", False):
+        return
+    route_fn = getattr(page, "route", None)
+    if not callable(route_fn):
+        return
+
+    async def _route_handler(route: Any) -> None:
+        try:
+            req = getattr(route, "request", None)
+            rtype = str(getattr(req, "resource_type", "") or "").lower()
+            if rtype in _HEAVY_RESOURCE_TYPES:
+                await route.abort()
+                return
+            await route.continue_()
+        except Exception:
+            try:
+                await route.continue_()
+            except Exception:
+                pass
+
+    try:
+        await route_fn("**/*", _route_handler)
+        try:
+            setattr(page, "_t2y_resource_blocker_attached", True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+_PAUSE_VIDEOS_JS = """() => {
+  try {
+    document.querySelectorAll('video').forEach((v) => {
+      try { v.pause(); v.muted = true; } catch (_) {}
+    });
+  } catch (_) {}
+}"""
+
+_COLLECTOR_STATE_JS = """() => {
+  const fetchStr = (() => {
+    try { return Function.prototype.toString.call(window.fetch); } catch (_) { return ''; }
+  })();
+  const sdkPatched = Boolean(fetchStr) && !fetchStr.includes('[native code]');
+  const captchaSelectors = [
+    '#captcha_container',
+    '.secsdk-captcha-wrapper',
+    '.captcha-verify-container',
+    '[id*="captcha-verify"]',
+    '.tiktok-verify-page',
+    'iframe[src*="captcha"]',
+    'iframe[src*="verifycenter"]'
+  ];
+  let isCaptcha = false;
+  try {
+    for (const sel of captchaSelectors) {
+      const el = document.querySelector(sel);
+      if (el) {
+        const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 1, height: 1 };
+        const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        if (!style || (style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0))) {
+          isCaptcha = true;
+          break;
+        }
+      }
+    }
+  } catch (_) {}
+  let deviceId = '';
+  try {
+    const el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');
+    if (el && el.textContent) {
+      const m = el.textContent.match(/"wid":"(\\d{16,22})"/);
+      if (m) deviceId = m[1];
+    }
+  } catch (_) {}
+  let tz = '';
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) {}
+  return {
+    sdkPatched,
+    isCaptcha,
+    userAgent: (typeof navigator !== 'undefined' && navigator.userAgent) ? String(navigator.userAgent) : '',
+    language: (typeof navigator !== 'undefined' && navigator.language) ? String(navigator.language) : '',
+    timezone: String(tz || ''),
+    screenWidth: (typeof screen !== 'undefined' && screen.width) ? Number(screen.width) : 1920,
+    screenHeight: (typeof screen !== 'undefined' && screen.height) ? Number(screen.height) : 1080,
+    deviceId,
+    title: (typeof document !== 'undefined' && document.title) ? String(document.title) : '',
+    url: (typeof location !== 'undefined' && location.href) ? String(location.href) : ''
+  };
+}"""
+
+_IN_PAGE_FETCH_JS = """async (arg) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch (_) {}
+  }, arg.timeoutMs || 10000);
+  try {
+    const resp = await window.fetch(arg.url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { 'Accept': 'application/json, text/plain, */*' },
+      signal: controller.signal
+    });
+    const text = await resp.text();
+    let orcas = '';
+    try { orcas = resp.headers.get('tt_orcas_res') || ''; } catch (_) {}
+    return {
+      ok: Boolean(resp.ok),
+      status: Number(resp.status || 0),
+      url: String(resp.url || arg.url),
+      redirected: Boolean(resp.redirected),
+      tt_orcas_res: String(orcas),
+      text: String(text || ''),
+      error: '',
+      aborted: false
+    };
+  } catch (err) {
+    const name = err && err.name ? String(err.name) : '';
+    const msg = err && err.message ? String(err.message) : String(err || '');
+    return {
+      ok: false,
+      status: 0,
+      url: String(arg.url || ''),
+      redirected: false,
+      tt_orcas_res: '',
+      text: '',
+      error: msg,
+      aborted: name === 'AbortError'
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}"""
+
+
+async def _read_tiktok_cookie_map(context: Any) -> dict[str, str]:
+    cookies_fn = getattr(context, "cookies", None)
+    if not callable(cookies_fn):
+        return {}
+    try:
+        items = await cookies_fn(["https://www.tiktok.com"])
+    except TypeError:
+        try:
+            items = await cookies_fn()
+        except Exception:
+            return {}
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for c in items or []:
+        if not isinstance(c, Mapping):
+            continue
+        domain = str(c.get("domain") or "").lower().lstrip(".")
+        if domain and not (domain == "tiktok.com" or domain.endswith(".tiktok.com")):
+            continue
+        name = str(c.get("name") or "").strip()
+        val = str(c.get("value") or "")
+        if name and (name not in out or len(val) > len(out[name])):
+            out[name] = val
+    return out
+
+
+async def _probe_collector_page_state(page: Any, context: Any) -> dict[str, Any]:
+    cookies = await _read_tiktok_cookie_map(context)
+    ms_token = cookies.get("msToken", "")
+    state: dict[str, Any] = {}
+    eval_fn = getattr(page, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            raw = await eval_fn(_COLLECTOR_STATE_JS)
+            if isinstance(raw, Mapping):
+                state = dict(raw)
+        except Exception:
+            state = {}
+    device_id = str(state.get("deviceId") or "").strip()
+    if not device_id:
+        for ck in ("tt_webid_v2", "tt_webid"):
+            cand = cookies.get(ck, "").strip()
+            if cand.isdigit() and 16 <= len(cand) <= 22:
+                device_id = cand
+                break
+    ms_len = len(ms_token)
+    sdk_patched = bool(state.get("sdkPatched"))
+    return {
+        "ready": bool(sdk_patched and ms_len >= MIN_TIKTOK_MSTOKEN_LENGTH),
+        "ms_token_len": ms_len,
+        "ms_token_ok": ms_len >= MIN_TIKTOK_MSTOKEN_LENGTH,
+        "sdk_patched": sdk_patched,
+        "has_ttwid": bool(cookies.get("ttwid")),
+        "is_captcha": bool(state.get("isCaptcha")),
+        "title": str(state.get("title") or ""),
+        "user_agent": str(state.get("userAgent") or "").strip() or DEFAULT_HEADERS["User-Agent"],
+        "language": str(state.get("language") or "").strip() or "en-US",
+        "timezone": str(state.get("timezone") or "").strip() or "America/Los_Angeles",
+        "screen_width": int(state.get("screenWidth") or 1920),
+        "screen_height": int(state.get("screenHeight") or 1080),
+        "device_id": device_id,
+        "url": str(state.get("url") or getattr(page, "url", "") or ""),
+    }
+
+
+async def _wait_for_tiktok_collector_ready(
+    page: Any,
+    context: Any,
+    *,
+    timeout_seconds: float = 15.0,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Wait until TikTok's webmssdk patches window.fetch and issues a >=144-char msToken."""
+    deadline = time.monotonic() + max(0.5, float(timeout_seconds))
+    delay = 0.35
+    last_state: dict[str, Any] = {
+        "ready": False,
+        "ms_token_len": 0,
+        "ms_token_ok": False,
+        "sdk_patched": False,
+        "has_ttwid": False,
+        "is_captcha": False,
+        "title": "",
+        "user_agent": DEFAULT_HEADERS["User-Agent"],
+        "language": "en-US",
+        "timezone": "America/Los_Angeles",
+        "screen_width": 1920,
+        "screen_height": 1080,
+        "device_id": "",
+        "url": str(getattr(page, "url", "") or ""),
+    }
+    while True:
+        if cancel_event and cancel_event.is_set():
+            return last_state
+        blocked = _check_tiktok_url_block(str(getattr(page, "url", "") or ""))
+        if blocked is not None:
+            raise blocked
+        state = await _probe_collector_page_state(page, context)
+        last_state = state
+        blocked = _check_tiktok_url_block(state.get("url", ""))
+        if blocked is not None:
+            raise blocked
+        title_low = state.get("title", "").lower()
+        if state.get("is_captcha") or any(k in title_low for k in ("captcha", "verify to continue", "security verification")):
+            raise _TikTokPageBlocked(
+                "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。",
+                reason="captcha",
+            )
+        if any(k in title_low for k in ("access denied", "403 forbidden", "account banned", "account suspended")):
+            raise _TikTokPageBlocked(
+                "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+                reason="page_blocked",
+            )
+        if state["ready"]:
+            return state
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return last_state
+        await asyncio.sleep(min(delay, rem))
+        delay = min(0.8, delay * 1.35)
+
+
+async def _safe_close_page(page: Any) -> None:
+    close_fn = getattr(page, "close", None)
+    if callable(close_fn):
+        try:
+            await close_fn()
+        except Exception:
+            pass
+
+
+async def _acquire_warm_collector_tab(
+    context: Any,
+    cdp_ws_endpoint: str,
+    *,
+    ready_timeout: float = 15.0,
+    nav_timeout_ms: int = 20000,
+    cancel_event: threading.Event | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Reuse or open one persistent tagged TikTok collector tab inside the Chromium context."""
+    async with _hold_warm_tab_lock(cdp_ws_endpoint, cancel_event=cancel_event):
+        existing_pages = list(getattr(context, "pages", None) or [])
+        for candidate in existing_pages:
+            if cancel_event and cancel_event.is_set():
+                return None, {}
+            is_closed_fn = getattr(candidate, "is_closed", None)
+            if callable(is_closed_fn):
+                try:
+                    if is_closed_fn():
+                        continue
+                except Exception:
+                    continue
+            cand_url = str(getattr(candidate, "url", "") or "")
+            if not _is_tiktok_hostname(cand_url):
+                continue
+            eval_fn = getattr(candidate, "evaluate", None)
+            if not callable(eval_fn):
+                continue
+            try:
+                is_tagged = bool(
+                    await asyncio.wait_for(
+                        eval_fn("() => Boolean(window.__t2yCollectorTab)"),
+                        timeout=3.0,
+                    )
+                )
+            except Exception:
+                continue
+            if not is_tagged:
+                continue
+            if _check_tiktok_url_block(cand_url) is not None:
+                await _safe_close_page(candidate)
+                continue
+            try:
+                state = await asyncio.wait_for(
+                    _probe_collector_page_state(candidate, context),
+                    timeout=5.0,
+                )
+            except Exception:
+                await _safe_close_page(candidate)
+                continue
+            if state.get("is_captcha") or _check_tiktok_url_block(state.get("url", "")) is not None:
+                await _safe_close_page(candidate)
+                continue
+            if state.get("sdk_patched"):
+                if not state.get("ms_token_ok"):
+                    try:
+                        state = await _wait_for_tiktok_collector_ready(
+                            candidate,
+                            context,
+                            timeout_seconds=min(4.0, float(ready_timeout)),
+                            cancel_event=cancel_event,
+                        )
+                    except _TikTokPageBlocked:
+                        await _safe_close_page(candidate)
+                        raise
+                state["reused"] = True
+                return candidate, state
+            await _safe_close_page(candidate)
+
+        if cancel_event and cancel_event.is_set():
+            return None, {}
+
+        page = await context.new_page()
+        try:
+            await _attach_heavy_resource_blocker(page)
+            await page.goto(
+                "https://www.tiktok.com/",
+                wait_until="domcontentloaded",
+                timeout=nav_timeout_ms,
+            )
+            if cancel_event and cancel_event.is_set():
+                await _safe_close_page(page)
+                return None, {}
+            blocked = _check_tiktok_url_block(str(getattr(page, "url", "") or ""))
+            if blocked is not None:
+                raise blocked
+            eval_fn = getattr(page, "evaluate", None)
+            if callable(eval_fn):
+                try:
+                    await eval_fn(_PAUSE_VIDEOS_JS)
+                    await eval_fn("() => { window.__t2yCollectorTab = true; }")
+                except Exception:
+                    pass
+            state = await _wait_for_tiktok_collector_ready(
+                page,
+                context,
+                timeout_seconds=ready_timeout,
+                cancel_event=cancel_event,
+            )
+            if cancel_event and cancel_event.is_set():
+                await _safe_close_page(page)
+                return None, {}
+            state["reused"] = False
+            return page, state
+        except Exception:
+            await _safe_close_page(page)
+            raise
+
+
+def _build_page_base_params(meta: Mapping[str, Any]) -> dict[str, str]:
+    browser_lang = str(meta.get("language") or "en-US").strip() or "en-US"
+    lang_primary = browser_lang.split("-", 1)[0].split("_", 1)[0].lower() or "en"
+    region = "US"
+    if "-" in browser_lang:
+        reg_part = browser_lang.split("-", 1)[1].split("-", 1)[0].upper()
+        if len(reg_part) == 2 and reg_part.isalpha():
+            region = reg_part
+    params = build_base_params(
+        user_agent=str(meta.get("user_agent") or DEFAULT_HEADERS["User-Agent"]),
+        device_id=str(meta.get("device_id") or ""),
+        region=region,
+        language=lang_primary,
+        browser_language=browser_lang,
+        timezone=str(meta.get("timezone") or "America/Los_Angeles"),
+    )
+    sw = int(meta.get("screen_width") or 1920)
+    sh = int(meta.get("screen_height") or 1080)
+    if sw > 0:
+        params["screen_width"] = str(sw)
+    if sh > 0:
+        params["screen_height"] = str(sh)
+    return params
+
+
+async def _in_page_tiktok_fetch_json(
+    page: Any,
+    path: str,
+    params: Mapping[str, Any],
+    *,
+    timeout_ms: int = 10000,
+) -> tuple[dict[str, Any], Any, dict[str, str]]:
+    """Invoke same-origin window.fetch inside the warm tab so genuine webmssdk signs the request."""
+    query = encode_browser_query((str(k), str(v)) for k, v in params.items())
+    full_url = f"https://www.tiktok.com{path}?{query}" if query else f"https://www.tiktok.com{path}"
+    try:
+        raw = await asyncio.wait_for(
+            page.evaluate(_IN_PAGE_FETCH_JS, {"url": full_url, "timeoutMs": int(timeout_ms)}),
+            timeout=max(2.0, float(timeout_ms) / 1000.0 + 3.0),
+        )
+    except TimeoutError:
+        return (
+            {"ok": False, "status": 0, "url": full_url, "aborted": True, "error": "timeout"},
+            None,
+            {"category": "network_error", "reason": "timeout", "message": "TikTok 页内接口请求超时"},
+        )
+    if not isinstance(raw, Mapping):
+        return {}, None, {"category": "unknown", "reason": "invalid_eval_result", "message": "页内请求返回格式异常"}
+    res = dict(raw)
+    if res.get("aborted"):
+        return res, None, {"category": "network_error", "reason": "timeout", "message": "TikTok 页内接口请求超时"}
+    if res.get("error") and not res.get("status"):
+        return res, None, {"category": "network_error", "reason": "fetch_error", "message": str(res["error"])}
+    text = str(res.get("text") or "")
+    payload: Any = None
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except Exception:
+            payload = None
+    headers = {"tt_orcas_res": str(res.get("tt_orcas_res") or "")} if res.get("tt_orcas_res") else {}
+    outcome = classify_tiktok_outcome(
+        status_code=int(res.get("status") or 0) or None,
+        headers=headers,
+        payload=payload,
+        body_text=text,
+        final_url=str(res.get("url") or ""),
+        proxy_used=True,
+    )
+    return res, payload, outcome
+
+
+def _parse_user_detail_payload(data: Mapping[str, Any], fallback_username: str) -> dict[str, Any] | None:
+    ui = data.get("userInfo") or {}
+    if not isinstance(ui, Mapping):
+        return None
+    u = ui.get("user") or {}
+    st = ui.get("stats") or {}
+    if not isinstance(u, Mapping):
+        return None
+    sec_uid = str(u.get("secUid") or "").strip()
+    if not sec_uid:
+        return None
+    return {
+        "sec_uid": sec_uid,
+        "username": str(u.get("uniqueId") or fallback_username),
+        "display_name": str(u.get("nickname") or ""),
+        "avatar_url": str(u.get("avatarThumb") or u.get("avatarMedium") or ""),
+        "video_count": int((st.get("videoCount") if isinstance(st, Mapping) else 0) or 0),
+    }
+
+
+def _parse_post_item_record(
+    item: Mapping[str, Any],
+    *,
+    fallback_username: str = "",
+    sec_uid: str = "",
+) -> dict[str, Any] | None:
+    vid = str(item.get("id") or "").strip()
+    if not vid:
+        return None
+    _cache_item_stream_urls(dict(item))
+    author_info = item.get("author") or {}
+    author_uname = str(author_info.get("uniqueId") or fallback_username or "") if isinstance(author_info, Mapping) else str(fallback_username or "")
+    video_info = item.get("video") or {}
+    stats = item.get("stats") or {}
+    return {
+        "video_id": vid,
+        "sec_uid": sec_uid,
+        "author_username": author_uname,
+        "title": str(item.get("desc") or f"TikTok Video {vid}").strip(),
+        "description": str(item.get("desc") or "").strip(),
+        "duration": float((video_info.get("duration") if isinstance(video_info, Mapping) else 0) or 0),
+        "width": int((video_info.get("width") if isinstance(video_info, Mapping) else 0) or 0),
+        "height": int((video_info.get("height") if isinstance(video_info, Mapping) else 0) or 0),
+        "create_time": int(item.get("createTime") or 0),
+        "play_count": int((stats.get("playCount") if isinstance(stats, Mapping) else 0) or 0),
+        "digg_count": int((stats.get("diggCount") if isinstance(stats, Mapping) else 0) or 0),
+        "cover_url": str(
+            ((video_info.get("originCover") or video_info.get("cover")) if isinstance(video_info, Mapping) else "") or ""
+        ),
+        "video_url": f"https://www.tiktok.com/@{author_uname or 'user'}/video/{vid}",
+    }
 
 
 async def _wait_for_tiktok_page_ready(
@@ -498,11 +1472,9 @@ async def _wait_for_tiktok_page_ready(
             while True:
                 if cancel_event and cancel_event.is_set():
                     raise MediaError("下载任务已取消")
-                path = urlparse(page.url).path.lower().split("/")
-                if "login" in path:
-                    raise _TikTokPageBlocked("TikTok 跳转到登录页，请在比特浏览器中登录 TikTok 后重试。")
-                if {"blocked", "banned", "account-banned"}.intersection(path):
-                    raise _TikTokPageBlocked("TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。")
+                blocked = _check_tiktok_url_block(str(getattr(page, "url", "") or ""))
+                if blocked is not None:
+                    raise blocked
                 if captured_signal.is_set():
                     return ""
                 try:
@@ -516,7 +1488,15 @@ async def _wait_for_tiktok_page_ready(
                         raise
                 else:
                     if _TIKTOK_BLOCKED_HEADING.search(html):
-                        raise _TikTokPageBlocked("TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。")
+                        raise _TikTokPageBlocked(
+                            "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+                            reason="page_blocked",
+                        )
+                    if _is_captcha_html(html):
+                        raise _TikTokPageBlocked(
+                            "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。",
+                            reason="captcha",
+                        )
                     if _TIKTOK_HYDRATION_SCRIPT.search(html):
                         return html
                     if captured_signal.is_set():
@@ -615,8 +1595,16 @@ def _parse_user_from_html(html: str, *, structured_only: bool = False) -> dict[s
         default_scope = blob.get("__DEFAULT_SCOPE__") or {}
         user_detail = default_scope.get("webapp.user-detail") or {}
         status_code = user_detail.get("statusCode")
-        if structured_only and status_code in (10202, 10221):
-            raise _TikTokPageBlocked(f"账号不存在或已被封禁 (statusCode={status_code})")
+        if structured_only and status_code in _BUSINESS_STATUS_CODES:
+            if status_code == 10222:
+                raise _TikTokBusinessError(
+                    "该 TikTok 账号为私密账号，无法免登录采集 (statusCode=10222)",
+                    status_code=10222,
+                )
+            raise _TikTokBusinessError(
+                f"账号不存在或已被封禁 (statusCode={status_code})",
+                status_code=int(status_code),
+            )
         user_info = user_detail.get("userInfo") or {}
         user_obj = user_info.get("user") or {}
         stats_obj = user_info.get("stats") or {}
@@ -665,15 +1653,24 @@ def _parse_user_from_html(html: str, *, structured_only: bool = False) -> dict[s
 def sanitize_proxy_text(text: str, norm_proxy: str = "") -> str:
     """Mask proxy credentials (including socks5h:// upgrades and raw URL user:pass@) in error/log text."""
     out = str(text or "")
-    if norm_proxy:
-        masked = mask_proxy_url(norm_proxy)
-        if masked and masked != norm_proxy:
-            out = out.replace(norm_proxy, masked)
-        ytdlp_proxy = proxy_for_ytdlp(norm_proxy)
-        if ytdlp_proxy and ytdlp_proxy != norm_proxy:
-            ytdlp_masked = mask_proxy_url(ytdlp_proxy)
-            if ytdlp_masked and ytdlp_masked != ytdlp_proxy:
-                out = out.replace(ytdlp_proxy, ytdlp_masked)
+    raw_proxy = (norm_proxy or "").strip()
+    if raw_proxy:
+        candidates = [raw_proxy]
+        try:
+            normalized = normalize_proxy_url(raw_proxy)
+            if normalized and normalized not in candidates:
+                candidates.append(normalized)
+        except TikTokProxyError:
+            pass
+        for cand in candidates:
+            masked = mask_proxy_url(cand)
+            if masked and masked != cand:
+                out = out.replace(cand, masked)
+            ytdlp_proxy = proxy_for_ytdlp(cand)
+            if ytdlp_proxy and ytdlp_proxy != cand:
+                ytdlp_masked = mask_proxy_url(ytdlp_proxy)
+                if ytdlp_masked and ytdlp_masked != ytdlp_proxy:
+                    out = out.replace(ytdlp_proxy, ytdlp_masked)
     return _PROXY_CREDENTIAL_RE.sub(r"\1***@", out)
 
 
@@ -900,120 +1897,253 @@ async def _resolve_sec_uids_via_cdp(
     concurrency: int = 5,
     cancel_event: threading.Event | None = None,
     on_item_done: Callable[[str, dict[str, Any]], None] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+    defer_risk_errors: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Load TikTok profile pages inside BitBrowser CDP and extract full structured user metadata."""
+    """Resolve TikTok user metadata inside BitBrowser CDP (warm in-page fetch first, full-page fallback)."""
     if not usernames or not cdp_ws_endpoint or (cancel_event and cancel_event.is_set()):
         return {}
 
     from playwright.async_api import async_playwright
 
     resolved: dict[str, dict[str, Any]] = {}
+    risk_deferred: dict[str, dict[str, Any]] = {}
+    hard_blocked_error = ""
+    warm_network_failures = 0
+    warm_risk_failures = 0
+    page_timeout_count = 0
+
+    def _has_any_success() -> bool:
+        return any(bool(v.get("sec_uid")) for v in resolved.values())
+
+    def _record(uname: str, data: dict[str, Any], *, is_risk: bool = False) -> None:
+        if is_risk and defer_risk_errors:
+            risk_deferred[uname] = data
+            return
+        resolved[uname] = data
+        if on_item_done:
+            on_item_done(uname, data)
+
     async with async_playwright() as p:
         browser = await p.chromium.connect_over_cdp(cdp_ws_endpoint, timeout=20000)
         try:
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-            async def _resolve_one(uname: str) -> None:
-                if cancel_event and cancel_event.is_set():
-                    return
-                page = await context.new_page()
-                captured_user: dict[str, Any] = {}
-                captured_signal = asyncio.Event()
-
-                async def _on_resp(
-                    resp: Any,
-                    *,
-                    user: dict[str, Any] = captured_user,
-                    signal: asyncio.Event = captured_signal,
-                    username: str = uname,
-                ) -> None:
-                    if "/api/user/detail/" not in (resp.url or ""):
-                        return
-                    try:
-                        data = await resp.json()
-                        status_code = data.get("statusCode")
-                        if status_code in (10202, 10221):
-                            user["error"] = f"账号不存在或已被封禁 (statusCode={status_code})"
-                            signal.set()
-                            return
-                        ui = data.get("userInfo") or {}
-                        u = ui.get("user") or {}
-                        st = ui.get("stats") or {}
-                        if u.get("secUid"):
-                            user.update(
-                                {
-                                    "sec_uid": str(u["secUid"]),
-                                    "username": str(u.get("uniqueId") or username),
-                                    "display_name": str(u.get("nickname") or ""),
-                                    "avatar_url": str(u.get("avatarThumb") or u.get("avatarMedium") or ""),
-                                    "video_count": int(st.get("videoCount") or 0),
-                                }
-                            )
-                            signal.set()
-                    except Exception:
-                        pass
-
-                page.on("response", _on_resp)
+            # Primary Scheme A+ fast path: persistent warm single tab + in-page window.fetch JSON API
+            if _context_supports_warm_collector(context):
                 try:
-                    await page.goto(
-                        f"https://www.tiktok.com/@{uname}",
-                        wait_until="domcontentloaded",
-                        timeout=15000,
-                    )
-                    if cancel_event and cancel_event.is_set():
-                        return
-                    html = await _wait_for_tiktok_page_ready(
-                        page,
-                        captured_signal,
-                        timeout_seconds=12.0,
+                    warm_page, warm_meta = await _acquire_warm_collector_tab(
+                        context,
+                        cdp_ws_endpoint,
+                        ready_timeout=15.0,
+                        nav_timeout_ms=20000,
                         cancel_event=cancel_event,
                     )
-                    parsed = captured_user or _parse_user_from_html(html, structured_only=True)
-                    if parsed and (parsed.get("sec_uid") or parsed.get("error")):
-                        resolved[uname] = parsed
-                        if on_item_done:
-                            on_item_done(uname, parsed)
+                    if diagnostics is not None and warm_meta:
+                        diagnostics["ms_token_len"] = warm_meta.get("ms_token_len", 0)
+                        diagnostics["ms_token_ok"] = bool(warm_meta.get("ms_token_ok"))
+                        diagnostics["sdk_patched"] = bool(warm_meta.get("sdk_patched"))
+                        diagnostics["tab_reused"] = bool(warm_meta.get("reused"))
+                    if warm_page is not None and not (cancel_event and cancel_event.is_set()):
+                        base_params = _build_page_base_params(warm_meta)
+                        fetch_sem = asyncio.Semaphore(max(1, min(int(concurrency), 3, len(usernames))))
+
+                        async def _fetch_one(uname: str) -> None:
+                            nonlocal warm_network_failures, warm_risk_failures
+                            if cancel_event and cancel_event.is_set():
+                                return
+                            async with fetch_sem:
+                                if cancel_event and cancel_event.is_set():
+                                    return
+                                try:
+                                    req_params = {**base_params, "secUid": "", "uniqueId": uname}
+                                    _, payload, outcome = await _in_page_tiktok_fetch_json(
+                                        warm_page,
+                                        "/api/user/detail/",
+                                        req_params,
+                                        timeout_ms=10000,
+                                    )
+                                except Exception:
+                                    warm_network_failures += 1
+                                    return
+
+                                cat = outcome.get("category", "unknown")
+                                reason = outcome.get("reason", "")
+                                if cat == "ok" and isinstance(payload, Mapping):
+                                    parsed = _parse_user_detail_payload(payload, uname)
+                                    if parsed:
+                                        _record(uname, parsed)
+                                        if diagnostics is not None:
+                                            diagnostics["in_page_hits"] = int(diagnostics.get("in_page_hits", 0)) + 1
+                                    return
+                                if cat == "business_error":
+                                    _record(uname, {"error": outcome.get("message") or "账号不存在或已被封禁"})
+                                    return
+                                if cat == "risk_control":
+                                    # Soft gate (tt_orcas_res / status_-1) falls back to full-page navigation.
+                                    if reason in ("tt_orcas_res", "status_-1"):
+                                        return
+                                    warm_risk_failures += 1
+                                    if diagnostics is not None:
+                                        diagnostics["outcome"] = "risk_control"
+                                        diagnostics["reason"] = reason
+                                        diagnostics["error"] = outcome.get("message") or "TikTok 触发风控"
+                                    _record(
+                                        uname,
+                                        {"error": outcome.get("message") or "TikTok 触发风控"},
+                                        is_risk=True,
+                                    )
+                                    return
+                                if cat == "network_error":
+                                    warm_network_failures += 1
+
+                        await asyncio.gather(*(_fetch_one(u) for u in usernames))
                 except _TikTokPageBlocked as exc:
-                    err_dict = {"error": str(exc)}
-                    resolved[uname] = err_dict
-                    if on_item_done:
-                        on_item_done(uname, err_dict)
-                except Exception:
-                    # Soft miss (timeout / closed target / cancel / no secUid):
-                    # Do NOT emit terminal "failed" here so HTTP fallback can still resolve it.
-                    pass
-                finally:
-                    try:
-                        page.remove_listener("response", _on_resp)
-                    except Exception:
-                        pass
-                    try:
-                        await page.close()
-                    except Exception:
-                        pass
+                    hard_blocked_error = str(exc)
+                    if diagnostics is not None:
+                        diagnostics["outcome"] = "risk_control"
+                        diagnostics["reason"] = getattr(exc, "reason", "") or "page_blocked"
+                        diagnostics["error"] = hard_blocked_error
+                    for uname in usernames:
+                        if uname not in resolved:
+                            _record(uname, {"error": hard_blocked_error}, is_risk=True)
+                except Exception as exc:
+                    warm_network_failures += 1
+                    if diagnostics is not None and "outcome" not in diagnostics:
+                        diagnostics["warm_error"] = str(exc)
 
-            if len(usernames) > 1 and int(concurrency) > 1:
-                sem = asyncio.Semaphore(max(1, min(int(concurrency), 4, len(usernames))))
+            # Fallback full-page navigation for any soft misses (or minimal mock BrowserContexts)
+            remaining = [
+                u for u in usernames
+                if u not in resolved
+                and u not in risk_deferred
+                and not hard_blocked_error
+                and not (defer_risk_errors and warm_risk_failures > 0 and not _has_any_success())
+            ]
+            if remaining and not (cancel_event and cancel_event.is_set()):
+                page_blocked_count = 0
 
-                async def _bounded_resolve(uname: str) -> None:
+                async def _resolve_one(uname: str) -> None:
+                    nonlocal page_blocked_count, page_timeout_count
                     if cancel_event and cancel_event.is_set():
                         return
-                    async with sem:
+                    page = await context.new_page()
+                    captured_user: dict[str, Any] = {}
+                    captured_signal = asyncio.Event()
+
+                    async def _on_resp(
+                        resp: Any,
+                        *,
+                        user: dict[str, Any] = captured_user,
+                        signal: asyncio.Event = captured_signal,
+                        username: str = uname,
+                    ) -> None:
+                        if "/api/user/detail/" not in (resp.url or ""):
+                            return
+                        try:
+                            data = await resp.json()
+                            if not isinstance(data, Mapping):
+                                return
+                            outcome = classify_tiktok_outcome(payload=data, proxy_used=True)
+                            if outcome["category"] == "business_error":
+                                user["error"] = outcome["message"]
+                                signal.set()
+                                return
+                            parsed = _parse_user_detail_payload(data, username)
+                            if parsed:
+                                user.update(parsed)
+                                signal.set()
+                        except Exception:
+                            pass
+
+                    page.on("response", _on_resp)
+                    try:
+                        await _attach_heavy_resource_blocker(page)
+                        await page.goto(
+                            f"https://www.tiktok.com/@{uname}",
+                            wait_until="domcontentloaded",
+                            timeout=15000,
+                        )
                         if cancel_event and cancel_event.is_set():
                             return
+                        html = await _wait_for_tiktok_page_ready(
+                            page,
+                            captured_signal,
+                            timeout_seconds=12.0,
+                            cancel_event=cancel_event,
+                        )
+                        parsed = captured_user or _parse_user_from_html(html, structured_only=True)
+                        if parsed and (parsed.get("sec_uid") or parsed.get("error")):
+                            _record(uname, parsed)
+                    except _TikTokBusinessError as exc:
+                        _record(uname, {"error": str(exc)})
+                    except _TikTokPageBlocked as exc:
+                        page_blocked_count += 1
+                        if diagnostics is not None:
+                            diagnostics["outcome"] = "risk_control"
+                            diagnostics["reason"] = getattr(exc, "reason", "") or "page_blocked"
+                            diagnostics["error"] = str(exc)
+                        _record(uname, {"error": str(exc)}, is_risk=True)
+                    except TimeoutError:
+                        page_timeout_count += 1
+                    except Exception:
+                        # Soft miss (closed target / cancel / no secUid): leave for HTTP fallback.
+                        pass
+                    finally:
+                        try:
+                            page.remove_listener("response", _on_resp)
+                        except Exception:
+                            pass
+                        await _safe_close_page(page)
+
+                if len(remaining) > 1 and int(concurrency) > 1:
+                    sem = asyncio.Semaphore(max(1, min(int(concurrency), 4, len(remaining))))
+
+                    async def _bounded_resolve(uname: str) -> None:
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        async with sem:
+                            if cancel_event and cancel_event.is_set():
+                                return
+                            await _resolve_one(uname)
+
+                    await asyncio.gather(*(_bounded_resolve(u) for u in remaining))
+                else:
+                    for uname in remaining:
+                        if cancel_event and cancel_event.is_set():
+                            break
                         await _resolve_one(uname)
 
-                await asyncio.gather(*(_bounded_resolve(u) for u in usernames))
-            else:
-                for uname in usernames:
-                    if cancel_event and cancel_event.is_set():
-                        break
-                    await _resolve_one(uname)
+                if (
+                    diagnostics is not None
+                    and "outcome" not in diagnostics
+                    and not _has_any_success()
+                    and (page_timeout_count > 0 or warm_network_failures > 0)
+                ):
+                    diagnostics["outcome"] = "network_error"
+                    diagnostics["error"] = "比特浏览器加载 TikTok 页面超时"
         finally:
             try:
                 await browser.close()
             except Exception:
                 pass
+
+    # If at least one user succeeded in this batch, caller will NOT fail over to another window,
+    # so flush any deferred risk errors instead of dropping them into slow HTTP fallback.
+    if risk_deferred and _has_any_success():
+        for uname, data in risk_deferred.items():
+            if uname not in resolved:
+                resolved[uname] = data
+                if on_item_done:
+                    on_item_done(uname, data)
+
+    if diagnostics is not None and "outcome" not in diagnostics:
+        if _has_any_success():
+            diagnostics["outcome"] = "ok"
+        elif warm_risk_failures > 0 or risk_deferred:
+            diagnostics["outcome"] = "risk_control"
+        elif warm_network_failures > 0 or page_timeout_count > 0:
+            diagnostics["outcome"] = "network_error"
     return resolved
 
 
@@ -1137,7 +2267,8 @@ def fetch_sec_uid_single(
                     if resp.status_code == 404:
                         return _failed_sec_uid_result(raw_input, username, "账号不存在 (HTTP 404)")
                     resp.raise_for_status()
-                    parsed = _parse_user_from_html(resp.text)
+                    html = resp.text or ""
+                    parsed = _parse_user_from_html(html)
                     if parsed and parsed.get("sec_uid"):
                         return _success_sec_uid_result(raw_input, username, parsed)
 
@@ -1173,7 +2304,9 @@ def fetch_sec_uid_single(
 
                     final_url = str(resp.url or "").lower()
                     if "/login" in final_url or "enter_method=mandatory" in final_url:
-                        last_error = "当前直连 IP 触发 TikTok 强制登录跳转（请保持比特浏览器运行以自动借用访客会话，或在设置中配置代理/Cookie）"
+                        last_error = _login_redirect_message(bool(norm_proxy))
+                    elif _is_captcha_html(html):
+                        last_error = "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。"
                     else:
                         last_error = "页面未返回 secUid（可能触发 TikTok 风控，建议保持比特浏览器运行或配置代理/Cookie）"
                     break
@@ -1261,6 +2394,8 @@ async def batch_fetch_sec_uids(
     concurrency: int = 5,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, dict[str, Any]], None] | None = None,
+    cdp_diagnostics: dict[str, Any] | None = None,
+    defer_fallback_on_cdp_failure: bool = False,
 ) -> list[dict[str, Any]]:
     """Resolve multiple TikTok usernames/URLs into secUids (BitBrowser CDP primary when live, HTTP/DTK fallback)."""
     cleaned = [line.strip() for line in inputs if line and line.strip()]
@@ -1313,6 +2448,7 @@ async def batch_fetch_sec_uids(
                     on_progress(i, results[i])
 
     # Primary when BitBrowser CDP is available so TikTok uses the browser session.
+    diag: dict[str, Any] = cdp_diagnostics if cdp_diagnostics is not None else {}
     if cdp_ws_endpoint:
         pending_usernames = list(
             dict.fromkeys(normalized[i] for i in range(len(cleaned)) if results[i] is None)
@@ -1321,20 +2457,43 @@ async def batch_fetch_sec_uids(
             try:
                 sig = inspect.signature(_resolve_sec_uids_via_cdp)
                 if "on_item_done" in sig.parameters:
+                    cdp_kwargs: dict[str, Any] = {
+                        "concurrency": concurrency,
+                        "cancel_event": cancel_event,
+                        "on_item_done": _apply_cdp_result,
+                    }
+                    if "diagnostics" in sig.parameters:
+                        cdp_kwargs["diagnostics"] = diag
+                    if "defer_risk_errors" in sig.parameters:
+                        cdp_kwargs["defer_risk_errors"] = defer_fallback_on_cdp_failure
                     cdp_map = await _resolve_sec_uids_via_cdp(
                         pending_usernames,
                         cdp_ws_endpoint,
-                        concurrency=concurrency,
-                        cancel_event=cancel_event,
-                        on_item_done=_apply_cdp_result,
+                        **cdp_kwargs,
                     )
                 else:
                     cdp_map = await _resolve_sec_uids_via_cdp(pending_usernames, cdp_ws_endpoint)
-            except Exception:
+            except Exception as exc:
+                diag.setdefault("outcome", "network_error")
+                diag.setdefault("error", sanitize_proxy_text(str(exc), norm_proxy))
                 cdp_map = {}
             for uname, parsed in (cdp_map or {}).items():
                 if parsed:
                     _apply_cdp_result(uname, parsed)
+
+    if (
+        defer_fallback_on_cdp_failure
+        and not (cancel_event and cancel_event.is_set())
+        and diag.get("outcome") in ("risk_control", "network_error")
+        and not any(r is not None and r.get("status") == "success" for r in results)
+    ):
+        # Preserve already-terminal items (e.g. invalid input or 10202 business_error) by index
+        # so the caller can skip re-querying them during window failover.
+        diag["terminal_indices"] = [i for i, r in enumerate(results) if r is not None]
+        return [
+            r if r is not None else _failed_sec_uid_result(cleaned[i], normalized[i], str(diag.get("error") or "采集窗口触发风控或超时"))
+            for i, r in enumerate(results)
+        ]
 
     if cancel_event and cancel_event.is_set():
         for idx in range(len(cleaned)):
@@ -1435,6 +2594,29 @@ async def batch_fetch_sec_uids(
 # 3. Creator Video List Fetching
 # ============================================================
 
+def _is_deterministic_ytdlp_error(exc: BaseException) -> bool:
+    """Return True when retrying yt-dlp immediately cannot succeed."""
+    if isinstance(exc, TikTokProxyError):
+        return True
+    low = str(exc or "").lower()
+    markers = (
+        "unable to extract secondary user id",
+        "account is private",
+        "does not have any videos posted",
+        "not found",
+        "http error 404",
+        "http error 410",
+        "http error 451",
+        "login required",
+        "log into an account",
+        "socksio",
+        "unsupported url",
+        "unsupported proxy",
+        "不支持的代理协议",
+    )
+    return any(m in low for m in markers)
+
+
 def _extract_via_ytdlp(
     username: str,
     sec_uid: str,
@@ -1442,7 +2624,16 @@ def _extract_via_ytdlp(
     proxy_url: str = "",
     cookie: str = "",
 ) -> list[dict[str, Any]]:
-    target_url = f"https://www.tiktok.com/@{username}" if username else f"https://www.tiktok.com/user/{sec_uid}"
+    clean_sec_uid = (sec_uid or "").strip()
+    clean_username = (username or "").strip().lstrip("@")
+    # Verified against installed yt_dlp.extractor.tiktok.TikTokUserIE._real_extract:
+    # tiktokuser:<sec_uid> skips _download_webpage completely when sec_uid matches MS4wLjABAAAA[\w-]{64}.
+    if clean_sec_uid and _YTDLP_SEC_UID_RE.fullmatch(clean_sec_uid):
+        target_url = f"tiktokuser:{clean_sec_uid}"
+    elif clean_username:
+        target_url = f"https://www.tiktok.com/@{clean_username}"
+    else:
+        target_url = f"https://www.tiktok.com/user/{clean_sec_uid}"
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -1450,8 +2641,10 @@ def _extract_via_ytdlp(
         "playlistend": count,
         "socket_timeout": 25,
     }
-    if proxy_url:
-        ydl_opts["proxy"] = proxy_url.strip()
+    norm_proxy = normalize_proxy_url(proxy_url) if (proxy_url and proxy_url.strip()) else ""
+    if norm_proxy:
+        validate_proxy_runtime(norm_proxy)
+        ydl_opts["proxy"] = proxy_for_ytdlp(norm_proxy)
     if cookie:
         ydl_opts["http_headers"] = {"Cookie": cookie.strip(), **DEFAULT_HEADERS}
     else:
@@ -1523,9 +2716,14 @@ def _extract_via_web_api(
     }
     if cookie and cookie.strip():
         headers["Cookie"] = cookie.strip()
-    client_kwargs: dict[str, Any] = {"timeout": 20.0, "headers": headers, "follow_redirects": True}
-    if proxy_url and proxy_url.strip():
-        client_kwargs["proxy"] = proxy_url.strip()
+    norm_proxy = normalize_proxy_url(proxy_url) if (proxy_url and proxy_url.strip()) else ""
+    if norm_proxy:
+        validate_proxy_runtime(norm_proxy)
+    client_kwargs = _build_httpx_client_kwargs(
+        proxy_url=norm_proxy,
+        timeout=20.0,
+        headers=headers,
+    )
 
     videos: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1533,6 +2731,8 @@ def _extract_via_web_api(
     base_p = build_base_params(user_agent=ua, device_id=dev_id)
 
     with httpx.Client(**client_kwargs) as client:
+        if hasattr(client, "_cookies"):
+            client._cookies = _StatelessNoOpCookies()
         seq = 1
         while len(videos) < count:
             batch = min(35, count - len(videos))
@@ -1549,9 +2749,26 @@ def _extract_via_web_api(
             signed_query = sign_tiktok_web_query(params, ua, ms_token=ms_token, sequence=seq)
             seq += 1
             resp = client.get(f"https://www.tiktok.com/api/post/item_list/?{signed_query}")
-            if resp.status_code != 200 or not resp.text.strip() or not resp.text.lstrip().startswith("{"):
+            raw_text = resp.text or ""
+            payload: Any = None
+            if raw_text.lstrip().startswith("{"):
+                try:
+                    payload = resp.json()
+                except Exception:
+                    payload = None
+            outcome = classify_tiktok_outcome(
+                status_code=resp.status_code,
+                headers=resp.headers,
+                payload=payload,
+                body_text=raw_text,
+                final_url=str(resp.url or ""),
+                proxy_used=bool(norm_proxy),
+            )
+            if outcome["category"] == "business_error":
+                raise _TikTokBusinessError(outcome["message"])
+            if outcome["category"] != "ok" or not isinstance(payload, Mapping):
                 break
-            data = resp.json()
+            data = payload
             items = data.get("itemList") or []
             if not items:
                 break
@@ -1611,85 +2828,236 @@ def filter_shorts_videos(
     return filtered
 
 
+async def _extract_via_playwright_cdp_page(
+    context: Any,
+    username: str,
+    sec_uid: str,
+    count: int,
+    *,
+    ready_timeout: float = 25.0,
+) -> list[dict[str, Any]]:
+    """Fallback full-page navigation & response capture inside BitBrowser CDP."""
+    target_url = f"https://www.tiktok.com/@{username}" if username else f"https://www.tiktok.com/user/{sec_uid}"
+    captured_items: list[dict[str, Any]] = []
+    captured_signal = asyncio.Event()
+    seen_ids: set[str] = set()
+    has_more = True
+
+    page = await context.new_page()
+    try:
+        async def _on_response(resp: Any) -> None:
+            nonlocal has_more
+            if "/api/post/item_list/" not in (resp.url or ""):
+                return
+            try:
+                data = await resp.json()
+                if not isinstance(data, Mapping):
+                    return
+                for item in data.get("itemList") or []:
+                    if not isinstance(item, Mapping):
+                        continue
+                    vid = str(item.get("id") or "").strip()
+                    if not vid or vid in seen_ids:
+                        continue
+                    seen_ids.add(vid)
+                    rec = _parse_post_item_record(item, fallback_username=username, sec_uid=sec_uid)
+                    if rec is not None:
+                        captured_items.append(rec)
+                if not data.get("hasMore", True):
+                    has_more = False
+                if "itemList" in data or "hasMore" in data:
+                    captured_signal.set()
+            except Exception:
+                pass
+
+        page.on("response", _on_response)
+        await _attach_heavy_resource_blocker(page)
+        await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+        await _wait_for_tiktok_page_ready(page, captured_signal, timeout_seconds=ready_timeout)
+        for _ in range(min(32, count // 15 + 3)):
+            if len(captured_items) >= count or not has_more:
+                break
+            await page.mouse.wheel(0, 2400)
+            await asyncio.sleep(1.5)
+        return captured_items[:count]
+    finally:
+        await _safe_close_page(page)
+
+
+async def _extract_via_warm_in_page_fetch(
+    context: Any,
+    cdp_ws_endpoint: str,
+    username: str,
+    sec_uid: str,
+    count: int,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Fetch creator videos via same-origin window.fetch on the persistent warm collector tab.
+
+    Returns ``(handled, videos)``. When ``handled`` is False, callers should fall back to
+    full-page navigation. Explicit business/risk blocks raise ``_TikTokBusinessError`` /
+    ``_TikTokPageBlocked``.
+    """
+    warm_page, warm_meta = await _acquire_warm_collector_tab(
+        context,
+        cdp_ws_endpoint,
+        ready_timeout=15.0,
+        nav_timeout_ms=20000,
+    )
+    if warm_page is None:
+        return False, []
+
+    base_params = _build_page_base_params(warm_meta)
+    resolved_sec_uid = (sec_uid or "").strip()
+    resolved_username = (username or "").strip().lstrip("@")
+
+    if not resolved_sec_uid and resolved_username:
+        _, detail_payload, detail_outcome = await _in_page_tiktok_fetch_json(
+            warm_page,
+            "/api/user/detail/",
+            {**base_params, "secUid": "", "uniqueId": resolved_username},
+            timeout_ms=10000,
+        )
+        cat = detail_outcome.get("category", "unknown")
+        reason = detail_outcome.get("reason", "")
+        if cat == "business_error":
+            raise _TikTokBusinessError(detail_outcome.get("message") or "账号不存在或已被封禁")
+        if cat == "risk_control" and reason not in ("tt_orcas_res", "status_-1"):
+            raise _TikTokPageBlocked(
+                detail_outcome.get("message") or "TikTok 触发风控或登录验证",
+                reason=reason,
+            )
+        if cat == "ok" and isinstance(detail_payload, Mapping):
+            parsed = _parse_user_detail_payload(detail_payload, resolved_username)
+            if parsed and parsed.get("sec_uid"):
+                resolved_sec_uid = parsed["sec_uid"]
+                resolved_username = parsed.get("username") or resolved_username
+        if not resolved_sec_uid:
+            return False, []
+
+    if not resolved_sec_uid:
+        return False, []
+
+    videos: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    cursor = "0"
+    got_valid_envelope = False
+    max_pages = max(1, min(32, (count + 34) // 35 + 2))
+
+    for page_idx in range(max_pages):
+        if len(videos) >= count:
+            break
+        batch = min(35, count - len(videos))
+        params = {
+            **base_params,
+            "secUid": resolved_sec_uid,
+            "cursor": cursor,
+            "count": str(batch),
+            "coverFormat": "2",
+            "needPinnedItemIds": "true",
+            "locate_item_id": "",
+            "post_item_list_request_type": "0",
+        }
+        _, payload, outcome = await _in_page_tiktok_fetch_json(
+            warm_page,
+            "/api/post/item_list/",
+            params,
+            timeout_ms=12000,
+        )
+        cat = outcome.get("category", "unknown")
+        reason = outcome.get("reason", "")
+        if cat == "business_error":
+            raise _TikTokBusinessError(outcome.get("message") or "账号不存在或已被封禁")
+        if cat == "risk_control":
+            if reason in ("tt_orcas_res", "status_-1"):
+                if videos:
+                    break
+                return False, []
+            if videos:
+                break
+            raise _TikTokPageBlocked(
+                outcome.get("message") or "TikTok 触发风控或登录验证",
+                reason=reason,
+            )
+        if cat != "ok" or not isinstance(payload, Mapping):
+            if videos:
+                break
+            return False, []
+
+        env_code = _coerce_int(payload.get("statusCode"))
+        if env_code is None:
+            env_code = _coerce_int(payload.get("status_code"))
+        raw_items = payload.get("itemList")
+        if not isinstance(raw_items, list):
+            if videos:
+                break
+            if env_code == 0 and payload.get("hasMore") is False:
+                return True, []
+            return False, []
+
+        got_valid_envelope = True
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            vid = str(item.get("id") or "").strip()
+            if not vid or vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+            rec = _parse_post_item_record(
+                item,
+                fallback_username=resolved_username,
+                sec_uid=resolved_sec_uid,
+            )
+            if rec is not None:
+                videos.append(rec)
+
+        if not payload.get("hasMore"):
+            break
+        next_cursor = str(payload.get("cursor") or "")
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+        if page_idx + 1 < max_pages and len(videos) < count:
+            await asyncio.sleep(random.uniform(0.25, 0.55))
+
+    if videos:
+        return True, videos[:count]
+    if got_valid_envelope:
+        return True, []
+    return False, []
+
+
 def _extract_via_playwright_cdp(
     username: str,
     sec_uid: str,
     count: int,
     cdp_ws_endpoint: str,
 ) -> list[dict[str, Any]]:
-    """Render a TikTok profile page inside an existing BitBrowser CDP session."""
+    """Fetch creator videos inside BitBrowser CDP (warm in-page fetch first, full-page fallback)."""
     if not cdp_ws_endpoint:
         return []
 
     async def _run() -> list[dict[str, Any]]:
         from playwright.async_api import async_playwright
 
-        target_url = f"https://www.tiktok.com/@{username}" if username else f"https://www.tiktok.com/user/{sec_uid}"
-        captured_items: list[dict[str, Any]] = []
-        captured_signal = asyncio.Event()
-        seen_ids: set[str] = set()
-        has_more = True
-
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(cdp_ws_endpoint, timeout=20000)
             try:
                 context = browser.contexts[0] if browser.contexts else await browser.new_context()
-                page = await context.new_page()
-                try:
-                    async def _on_response(resp: Any) -> None:
-                        nonlocal has_more
-                        if "/api/post/item_list/" not in (resp.url or ""):
-                            return
-                        try:
-                            data = await resp.json()
-                            for item in data.get("itemList") or []:
-                                vid = str(item.get("id") or "").strip()
-                                if not vid or vid in seen_ids:
-                                    continue
-                                seen_ids.add(vid)
-                                _cache_item_stream_urls(item)
-                                author_info = item.get("author") or {}
-                                author_uname = str(author_info.get("uniqueId") or username or "")
-                                video_info = item.get("video") or {}
-                                stats = item.get("stats") or {}
-                                captured_items.append(
-                                    {
-                                        "video_id": vid,
-                                        "sec_uid": sec_uid,
-                                        "author_username": author_uname,
-                                        "title": str(item.get("desc") or f"TikTok Video {vid}").strip(),
-                                        "description": str(item.get("desc") or "").strip(),
-                                        "duration": float(video_info.get("duration") or 0),
-                                        "width": int(video_info.get("width") or 0),
-                                        "height": int(video_info.get("height") or 0),
-                                        "create_time": int(item.get("createTime") or 0),
-                                        "play_count": int(stats.get("playCount") or 0),
-                                        "digg_count": int(stats.get("diggCount") or 0),
-                                        "cover_url": str(video_info.get("originCover") or video_info.get("cover") or ""),
-                                        "video_url": f"https://www.tiktok.com/@{author_uname or 'user'}/video/{vid}",
-                                    }
-                                )
-                            if not data.get("hasMore", True):
-                                has_more = False
-                            if "itemList" in data or "hasMore" in data:
-                                captured_signal.set()
-                        except Exception:
-                            pass
-
-                    page.on("response", _on_response)
-                    await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                    await _wait_for_tiktok_page_ready(page, captured_signal)
-                    for _ in range(min(32, count // 15 + 3)):
-                        if len(captured_items) >= count or not has_more:
-                            break
-                        await page.mouse.wheel(0, 2400)
-                        await asyncio.sleep(1.5)
-                    return captured_items[:count]
-                finally:
+                if _context_supports_warm_collector(context):
                     try:
-                        await page.close()
+                        handled, items = await _extract_via_warm_in_page_fetch(
+                            context, cdp_ws_endpoint, username, sec_uid, count
+                        )
+                        if handled:
+                            return items
+                    except (_TikTokPageBlocked, _TikTokBusinessError):
+                        raise
                     except Exception:
+                        # Soft failure during warm in-page fetch; fall through to full-page navigation.
                         pass
+                return await _extract_via_playwright_cdp_page(
+                    context, username, sec_uid, count, ready_timeout=25.0
+                )
             finally:
                 try:
                     await browser.close()
@@ -1697,6 +3065,17 @@ def _extract_via_playwright_cdp(
                     pass
 
     return asyncio.run(_run())
+
+
+def _dedupe_error_messages(errors: list[str], proxy_url: str = "") -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for err in errors:
+        clean = sanitize_proxy_text(str(err or "").strip(), proxy_url)
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
 
 
 def fetch_creator_video_candidates(
@@ -1719,10 +3098,10 @@ def fetch_creator_video_candidates(
     if cdp_ws_endpoint:
         try:
             videos = _extract_via_playwright_cdp(username, sec_uid, count, cdp_ws_endpoint)
-        except _TikTokPageBlocked:
+        except (_TikTokPageBlocked, _TikTokBusinessError):
             raise
         except Exception as exc:
-            errors.append(f"playwright_cdp: {exc}")
+            errors.append(f"playwright_cdp: {sanitize_proxy_text(str(exc), proxy_url)}")
 
     # Fallback 1: DTK signed /api/post/item_list/ when cookie available
     if not videos and sec_uid and cookie and cookie.strip():
@@ -1737,10 +3116,12 @@ def fetch_creator_video_candidates(
                 user_agent=user_agent,
                 device_id=device_id,
             )
+        except _TikTokBusinessError:
+            raise
         except Exception as exc:
-            errors.append(f"web_api: {exc}")
+            errors.append(f"web_api: {sanitize_proxy_text(str(exc), proxy_url)}")
 
-    # Fallback 2: yt-dlp
+    # Fallback 2: yt-dlp (skip immediate retry on deterministic errors)
     if not videos:
         for attempt in range(2):
             try:
@@ -1748,7 +3129,9 @@ def fetch_creator_video_candidates(
                 if videos:
                     break
             except Exception as exc:
-                errors.append(f"yt-dlp: {exc}")
+                errors.append(f"yt-dlp: {sanitize_proxy_text(str(exc), proxy_url)}")
+                if _is_deterministic_ytdlp_error(exc):
+                    break
             if attempt == 0:
                 time.sleep(random.uniform(0.5, 1.2))
 
@@ -1764,11 +3147,14 @@ def fetch_creator_video_candidates(
                 user_agent=user_agent,
                 device_id=device_id,
             )
+        except _TikTokBusinessError:
+            raise
         except Exception as exc:
-            errors.append(f"web_api: {exc}")
+            errors.append(f"web_api: {sanitize_proxy_text(str(exc), proxy_url)}")
 
     if not videos and errors:
-        raise TikTokServiceError("获取博主作品列表失败: " + " ; ".join(errors))
+        deduped = _dedupe_error_messages(errors, proxy_url)
+        raise TikTokServiceError("获取博主作品列表失败: " + " ; ".join(deduped))
 
     return videos
 
@@ -2247,3 +3633,375 @@ async def test_proxy_connectivity(proxy_url: str = "") -> dict[str, Any]:
         results["ok"] = False
         results["message"] = f"代理配置无效或连接失败: {_sanitize_exc_text(str(exc), norm_proxy)}"
     return results
+
+
+async def _probe_tiktok_http_guest_access(
+    *,
+    proxy_url: str = "",
+    cookie: str = "",
+    sample_username: str = "tiktok",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Probe whether direct/proxy HTTP can reach a TikTok profile without login wall or TLS timeout."""
+    t0 = time.monotonic()
+    norm_proxy = ""
+    try:
+        norm_proxy = normalize_proxy_url(proxy_url) if (proxy_url and proxy_url.strip()) else ""
+        if norm_proxy:
+            validate_proxy_runtime(norm_proxy)
+    except TikTokProxyError as exc:
+        return {
+            "ok": False,
+            "mode_used": "proxy" if (proxy_url and proxy_url.strip()) else "direct",
+            "category": "network_error",
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+            "browser_id": "",
+            "proxy_display": mask_proxy_url(proxy_url) if (proxy_url and proxy_url.strip()) else "直连",
+            "ms_token_len": 0,
+            "ms_token_ok": False,
+            "sdk_patched": False,
+            "has_ttwid": False,
+            "sample_username": sample_username,
+            "sample_sec_uid_found": False,
+            "message": str(exc),
+            "advice": "请检查代理 URL 协议与格式（支持 http://、https://、socks5://、socks5h://）及依赖是否完整。",
+        }
+
+    proxy_display = mask_proxy_url(norm_proxy) if norm_proxy else "直连"
+    mode_used = "proxy" if norm_proxy else "direct"
+    headers = dict(DEFAULT_HEADERS)
+    if cookie and cookie.strip():
+        headers["Cookie"] = cookie.strip()
+    client_kwargs = _build_httpx_client_kwargs(
+        proxy_url=norm_proxy,
+        timeout=timeout,
+        headers=headers,
+    )
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(f"https://www.tiktok.com/@{sample_username}")
+            ms = int((time.monotonic() - t0) * 1000)
+            html = resp.text or ""
+            outcome = classify_tiktok_outcome(
+                status_code=resp.status_code,
+                headers=resp.headers,
+                body_text=html,
+                final_url=str(resp.url or ""),
+                proxy_used=bool(norm_proxy),
+            )
+            try:
+                parsed = _parse_user_from_html(html, structured_only=True) if resp.status_code == 200 else None
+            except _TikTokBusinessError as biz_exc:
+                return {
+                    "ok": False,
+                    "mode_used": mode_used,
+                    "category": "business_error",
+                    "latency_ms": ms,
+                    "browser_id": "",
+                    "proxy_display": proxy_display,
+                    "ms_token_len": 0,
+                    "ms_token_ok": False,
+                    "sdk_patched": False,
+                    "has_ttwid": False,
+                    "sample_username": sample_username,
+                    "sample_sec_uid_found": False,
+                    "message": str(biz_exc),
+                    "advice": f"测试账号 @{sample_username} 不可访问，可换一个公开账号重试。",
+                }
+            found_sec = bool(parsed and parsed.get("sec_uid"))
+            if found_sec and outcome["category"] != "risk_control":
+                return {
+                    "ok": True,
+                    "mode_used": mode_used,
+                    "category": "ok",
+                    "latency_ms": ms,
+                    "browser_id": "",
+                    "proxy_display": proxy_display,
+                    "ms_token_len": 0,
+                    "ms_token_ok": False,
+                    "sdk_patched": False,
+                    "has_ttwid": False,
+                    "sample_username": sample_username,
+                    "sample_sec_uid_found": True,
+                    "message": f"当前{'代理' if norm_proxy else '直连'}可正常免登录访问 TikTok（耗时 {ms}ms）",
+                    "advice": "如需更高稳定性，建议同时保持比特浏览器运行并指定 1 个采集专用窗口。",
+                }
+            cat = outcome["category"]
+            if cat == "risk_control":
+                advice = (
+                    "建议更换更干净的海外代理节点，或改用比特浏览器采集窗口（必要时在该窗口过一次滑块或登录 1 个小号）。"
+                    if norm_proxy
+                    else "建议配置可用海外代理，或保持比特浏览器运行以借用窗口访客会话。"
+                )
+            elif cat == "business_error":
+                advice = f"测试账号 @{sample_username} 不可访问，可换一个公开账号重试。"
+            else:
+                cat = "risk_control" if resp.status_code == 200 else (cat or "unknown")
+                advice = "页面未返回完整公开数据（可能触发静默风控），建议开启比特浏览器采集窗口或更换节点。"
+            msg = outcome["message"] or f"未能从 @{sample_username} 页面提取 secUid (HTTP {resp.status_code})"
+            return {
+                "ok": False,
+                "mode_used": mode_used,
+                "category": cat,
+                "latency_ms": ms,
+                "browser_id": "",
+                "proxy_display": proxy_display,
+                "ms_token_len": 0,
+                "ms_token_ok": False,
+                "sdk_patched": False,
+                "has_ttwid": False,
+                "sample_username": sample_username,
+                "sample_sec_uid_found": False,
+                "message": sanitize_proxy_text(msg, norm_proxy),
+                "advice": advice,
+            }
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        msg, _ = _classify_transport_error(exc, norm_proxy)
+        return {
+            "ok": False,
+            "mode_used": mode_used,
+            "category": "network_error",
+            "latency_ms": ms,
+            "browser_id": "",
+            "proxy_display": proxy_display,
+            "ms_token_len": 0,
+            "ms_token_ok": False,
+            "sdk_patched": False,
+            "has_ttwid": False,
+            "sample_username": sample_username,
+            "sample_sec_uid_found": False,
+            "message": sanitize_proxy_text(msg, norm_proxy),
+            "advice": "请检查代理客户端是否运行、端口是否正确，或尝试切换 socks5h:// / http:// 节点。",
+        }
+
+
+async def test_tiktok_collector_access(
+    *,
+    mode: str = "auto",
+    browser_adapter: Any | None = None,
+    browser_id: str = "",
+    candidate_profile_ids: list[str] | None = None,
+    proxy_url: str = "",
+    cookie: str = "",
+    sample_username: str = "tiktok",
+    ready_timeout: float = 15.0,
+) -> dict[str, Any]:
+    """One-click readiness check for BitBrowser warm-collector session and/or HTTP proxy."""
+    clean_mode = str(mode or "auto").strip().lower()
+    if clean_mode not in ("auto", "bitbrowser", "proxy"):
+        clean_mode = "auto"
+    raw_sample = normalize_tiktok_username(sample_username)
+    clean_sample = raw_sample if (raw_sample and re.fullmatch(r"[\w.-]+", raw_sample)) else "tiktok"
+    preferred_bid = str(browser_id or "").strip()
+    masked_proxy = mask_proxy_url(proxy_url) if (proxy_url and proxy_url.strip()) else "直连"
+
+    if clean_mode == "proxy":
+        return await _probe_tiktok_http_guest_access(
+            proxy_url=proxy_url,
+            cookie=cookie,
+            sample_username=clean_sample,
+        )
+
+    t0 = time.monotonic()
+    bit_error = ""
+    selected_bid = ""
+    bit_reachable = False
+    if browser_adapter is not None:
+        if hasattr(browser_adapter, "is_api_reachable"):
+            try:
+                bit_reachable = await browser_adapter.is_api_reachable(timeout=2.5)
+            except Exception as exc:
+                bit_error = sanitize_proxy_text(str(exc), proxy_url)
+                bit_reachable = False
+        else:
+            bit_reachable = True
+
+    if not bit_reachable:
+        if clean_mode == "bitbrowser":
+            return {
+                "ok": False,
+                "mode_used": "bitbrowser",
+                "category": "network_error",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "browser_id": preferred_bid,
+                "proxy_display": masked_proxy,
+                "ms_token_len": 0,
+                "ms_token_ok": False,
+                "sdk_patched": False,
+                "has_ttwid": False,
+                "sample_username": clean_sample,
+                "sample_sec_uid_found": False,
+                "message": bit_error or "比特浏览器本地 API 不可达，请确认客户端已打开并登录",
+                "advice": "请启动比特浏览器客户端（最小化到托盘即可），并核对系统设置中的 Host/端口（默认 127.0.0.1:54345）。",
+            }
+        http_res = await _probe_tiktok_http_guest_access(
+            proxy_url=proxy_url,
+            cookie=cookie,
+            sample_username=clean_sample,
+        )
+        http_res["message"] = f"比特浏览器未运行，已回退检测{http_res['proxy_display']}：{http_res['message']}"
+        return http_res
+
+    def _on_err(msg: str) -> None:
+        nonlocal bit_error
+        bit_error = sanitize_proxy_text(msg, proxy_url)
+
+    def _on_sel(bid: str) -> None:
+        nonlocal selected_bid
+        selected_bid = bid
+
+    async with open_bitbrowser_cdp_session(
+        browser_adapter,
+        candidate_profile_ids=candidate_profile_ids,
+        preferred_browser_id=preferred_bid,
+        on_selected=_on_sel,
+        on_error=_on_err,
+        startup_timeout=15.0,
+    ) as cdp_ws:
+        if not cdp_ws:
+            return {
+                "ok": False,
+                "mode_used": "bitbrowser",
+                "category": "network_error",
+                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "browser_id": selected_bid or preferred_bid,
+                "proxy_display": "比特浏览器窗口代理",
+                "ms_token_len": 0,
+                "ms_token_ok": False,
+                "sdk_patched": False,
+                "has_ttwid": False,
+                "sample_username": clean_sample,
+                "sample_sec_uid_found": False,
+                "message": bit_error or "未能启动或连接到可用的比特浏览器采集窗口",
+                "advice": "请确认比特浏览器中至少有 1 个有效窗口环境；若指定了专用窗口，请确认该窗口未被删除。",
+            }
+
+        from playwright.async_api import async_playwright
+
+        warm_meta: dict[str, Any] = {}
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(cdp_ws, timeout=20000)
+                try:
+                    context = browser.contexts[0] if browser.contexts else await browser.new_context()
+                    warm_page, warm_meta = await _acquire_warm_collector_tab(
+                        context,
+                        cdp_ws,
+                        ready_timeout=ready_timeout,
+                        nav_timeout_ms=20000,
+                    )
+                    if warm_page is None:
+                        raise RuntimeError("无法创建 TikTok 常驻采集标签页")
+                    base_params = _build_page_base_params(warm_meta)
+                    _, payload, outcome = await _in_page_tiktok_fetch_json(
+                        warm_page,
+                        "/api/user/detail/",
+                        {**base_params, "secUid": "", "uniqueId": clean_sample},
+                        timeout_ms=10000,
+                    )
+                finally:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+        except _TikTokPageBlocked as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            reason = getattr(exc, "reason", "") or "page_blocked"
+            advice = (
+                "请手动打开该采集窗口完成一次滑块验证，或更换更干净的海外代理节点。"
+                if reason == "captcha"
+                else "当前窗口 IP 被 TikTok 强制跳转登录页，建议更换更干净的代理节点，或仅在该采集窗口中登录 1 个 TikTok 小号（全局共用）。"
+            )
+            return {
+                "ok": False,
+                "mode_used": "bitbrowser",
+                "category": "risk_control",
+                "latency_ms": ms,
+                "browser_id": selected_bid or preferred_bid,
+                "proxy_display": "比特浏览器窗口代理",
+                "ms_token_len": int(warm_meta.get("ms_token_len") or 0),
+                "ms_token_ok": bool(warm_meta.get("ms_token_ok")),
+                "sdk_patched": bool(warm_meta.get("sdk_patched")),
+                "has_ttwid": bool(warm_meta.get("has_ttwid")),
+                "sample_username": clean_sample,
+                "sample_sec_uid_found": False,
+                "message": sanitize_proxy_text(str(exc), proxy_url),
+                "advice": advice,
+            }
+        except Exception as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            return {
+                "ok": False,
+                "mode_used": "bitbrowser",
+                "category": "network_error",
+                "latency_ms": ms,
+                "browser_id": selected_bid or preferred_bid,
+                "proxy_display": "比特浏览器窗口代理",
+                "ms_token_len": int(warm_meta.get("ms_token_len") or 0),
+                "ms_token_ok": bool(warm_meta.get("ms_token_ok")),
+                "sdk_patched": bool(warm_meta.get("sdk_patched")),
+                "has_ttwid": bool(warm_meta.get("has_ttwid")),
+                "sample_username": clean_sample,
+                "sample_sec_uid_found": False,
+                "message": f"比特浏览器采集探测失败: {sanitize_proxy_text(str(exc), proxy_url)}",
+                "advice": "请检查该比特浏览器窗口绑定的代理节点是否连通且延迟正常。",
+            }
+
+        ms = int((time.monotonic() - t0) * 1000)
+        ms_len = int(warm_meta.get("ms_token_len") or 0)
+        ms_ok = bool(warm_meta.get("ms_token_ok"))
+        sdk_patched = bool(warm_meta.get("sdk_patched"))
+        has_ttwid = bool(warm_meta.get("has_ttwid"))
+        parsed = _parse_user_detail_payload(payload, clean_sample) if isinstance(payload, Mapping) else None
+        found_sec = bool(parsed and parsed.get("sec_uid"))
+        if outcome.get("category") == "ok" and found_sec:
+            token_note = f"msToken={ms_len}位" if ms_len else "msToken=未检出"
+            clear_collector_profile_cooldown(selected_bid or preferred_bid)
+            return {
+                "ok": True,
+                "mode_used": "bitbrowser",
+                "category": "ok",
+                "latency_ms": ms,
+                "browser_id": selected_bid or preferred_bid,
+                "proxy_display": "比特浏览器窗口代理",
+                "ms_token_len": ms_len,
+                "ms_token_ok": ms_ok,
+                "sdk_patched": sdk_patched,
+                "has_ttwid": has_ttwid,
+                "sample_username": clean_sample,
+                "sample_sec_uid_found": True,
+                "message": f"比特浏览器采集通道就绪，已成功解析 @{clean_sample}（{token_note}，耗时 {ms}ms）",
+                "advice": "当前窗口可直接用于全局免登录批量解析与定时轮询。"
+                if ms_ok
+                else f"接口已正常返回，但当前 msToken 仅 {ms_len} 位（建议 ≥{MIN_TIKTOK_MSTOKEN_LENGTH} 位），若偶发空响应可重试一次。",
+            }
+
+        cat = outcome.get("category") or "unknown"
+        if cat == "ok" and not found_sec:
+            cat = "risk_control"
+        msg = outcome.get("message") or "页内接口未返回 secUid"
+        if not sdk_patched:
+            advice = "页面签名脚本 (webmssdk) 尚未就绪，可能是节点加载过慢，请更换更快的代理节点后重试。"
+        elif not ms_ok:
+            advice = f"msToken 仅 {ms_len} 位（有效访客令牌通常 ≥{MIN_TIKTOK_MSTOKEN_LENGTH} 位），请稍后重试或更换更干净的代理节点。"
+        elif cat == "risk_control":
+            advice = "建议更换更干净的海外代理节点，或在该采集窗口中手动过一次滑块 / 登录 1 个 TikTok 小号（全局共用）。"
+        else:
+            advice = "请打开该采集窗口确认能否正常浏览 https://www.tiktok.com/。"
+        return {
+            "ok": False,
+            "mode_used": "bitbrowser",
+            "category": cat,
+            "latency_ms": ms,
+            "browser_id": selected_bid or preferred_bid,
+            "proxy_display": "比特浏览器窗口代理",
+            "ms_token_len": ms_len,
+            "ms_token_ok": ms_ok,
+            "sdk_patched": sdk_patched,
+            "has_ttwid": has_ttwid,
+            "sample_username": clean_sample,
+            "sample_sec_uid_found": False,
+            "message": sanitize_proxy_text(msg, proxy_url),
+            "advice": advice,
+        }

@@ -146,3 +146,12 @@ class ProxyTestRequest(BaseModel):
 class BitBrowserTestRequest(BaseModel):
     host: str = "127.0.0.1"
     port: int = 54345
+
+
+class TikTokAccessTestRequest(BaseModel):
+    mode: Literal["auto", "bitbrowser", "proxy"] = "auto"
+    browser_id: str | None = None
+    proxy_url: str | None = None
+    host: str | None = None
+    port: int | None = Field(default=None, ge=1, le=65535)
+    sample_username: str = "tiktok"

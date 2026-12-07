@@ -522,6 +522,7 @@ export default function App() {
             <div className={activeTab === 'settings' ? '' : 'hidden'}>
               <SettingsView
                 settings={settings}
+                profiles={profiles}
                 onSaved={(s) => setSettings(s)}
                 ffmpegInstallProgress={ffmpegInstallProgress}
                 appVersion={appVersion}
