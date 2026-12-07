@@ -274,22 +274,41 @@ def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(mode)
 
 
+def _win_long_path(path: Path) -> str:
+    """Return an extended-length Windows path (`\\\\?\\...`) so deep dist-info files never hit MAX_PATH (260)."""
+    s = os.path.abspath(str(path))
+    if os.name != "nt" or s.startswith("\\\\?\\"):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + s[2:]
+    return "\\\\?\\" + s
+
+
 def safe_extract_zip(zip_path: Path, dest_dir: Path, *, exe_name: str = "zidongbanyun.exe") -> Path:
-    """Extract release zip safely (guarding Zip-Slip & symlinks) and verify onedir manifest (EXE + _internal/)."""
+    """Extract release zip safely (guarding Zip-Slip, symlinks & Windows MAX_PATH) and verify onedir manifest."""
     try:
         if dest_dir.exists():
-            shutil.rmtree(dest_dir, ignore_errors=True)
-        dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(_win_long_path(dest_dir), ignore_errors=True)
+        os.makedirs(_win_long_path(dest_dir), exist_ok=True)
         resolved_dest = dest_dir.resolve()
 
         with zipfile.ZipFile(zip_path, "r") as zf:
-            for member in zf.infolist():
+            members = zf.infolist()
+            for member in members:
                 if _is_zip_symlink(member):
                     raise UpdaterError(f"更新包包含非法符号链接: {member.filename}")
                 member_path = (resolved_dest / member.filename).resolve()
                 if not member_path.is_relative_to(resolved_dest):
                     raise UpdaterError(f"更新包包含非法路径: {member.filename}")
-            zf.extractall(resolved_dest)
+            for member in members:
+                member_path = (resolved_dest / member.filename).resolve()
+                long_target = _win_long_path(member_path)
+                if member.is_dir():
+                    os.makedirs(long_target, exist_ok=True)
+                else:
+                    os.makedirs(_win_long_path(member_path.parent), exist_ok=True)
+                    with zf.open(member, "r") as src_fh, open(long_target, "wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, length=256 * 1024)
     except UpdaterError:
         raise
     except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
@@ -395,13 +414,32 @@ function Write-UpdateLog([string]$msg) {
     } catch {}
 }
 
+function Remove-TreeSafe([string]$Target) {
+    if (-not $Target) { return }
+    try {
+        if (Test-Path -LiteralPath $Target) {
+            Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction Stop
+            return
+        }
+    } catch {}
+    try {
+        $ext = if ($Target.StartsWith('\\\\?\\')) { $Target } elseif ($Target.StartsWith('\\\\')) { '\\\\?\\UNC\\' + $Target.Substring(2) } else { '\\\\?\\' + $Target }
+        if ([System.IO.Directory]::Exists($ext)) {
+            [System.IO.Directory]::Delete($ext, $true)
+        } elseif ([System.IO.File]::Exists($ext)) {
+            [System.IO.File]::SetAttributes($ext, [System.IO.FileAttributes]::Normal)
+            [System.IO.File]::Delete($ext)
+        }
+    } catch {}
+}
+
 function Move-ItemWithRetry([string]$Src, [string]$Dst) {
-    for ($attempt = 1; $attempt -le 10; $attempt++) {
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
         try {
             Move-Item -LiteralPath $Src -Destination $Dst -Force
             return
         } catch {
-            if ($attempt -eq 10) { throw }
+            if ($attempt -eq 30) { throw }
             Start-Sleep -Milliseconds 600
         }
     }
@@ -481,21 +519,17 @@ try {
                 foreach ($cname in $CopiedNames) {
                     if ($Preserved -contains $cname.ToLowerInvariant()) { continue }
                     $t = Join-Path $AppDir $cname
-                    if (Test-Path -LiteralPath $t) {
-                        Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue
-                    }
+                    Remove-TreeSafe $t
                 }
             }
             if (Test-Path -LiteralPath $BackupDir) {
                 $bakItems = @(Get-ChildItem -LiteralPath $BackupDir -Force)
                 foreach ($bi in $bakItems) {
                     $dest = Join-Path $AppDir $bi.Name
-                    if (Test-Path -LiteralPath $dest) {
-                        Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
-                    }
+                    Remove-TreeSafe $dest
                     Move-ItemWithRetry $bi.FullName $dest
                 }
-                Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-TreeSafe $BackupDir
             }
             Write-UpdateLog "Rollback completed."
         } catch {
@@ -514,13 +548,18 @@ try {
         }
         $BackupDone = $true
 
-        # Phase 2: Copy new manifest items into AppDir
+        # Phase 2: Move (O(1) same-volume rename avoids MAX_PATH) or Copy cross-volume new manifest items into AppDir
+        $sameRoot = ([System.IO.Path]::GetPathRoot($StagedDir)).Equals([System.IO.Path]::GetPathRoot($AppDir), [System.StringComparison]::OrdinalIgnoreCase)
         foreach ($name in $Manifest) {
             if ($Preserved -contains $name.ToLowerInvariant()) { continue }
             $src = Join-Path $StagedDir $name
             $dst = Join-Path $AppDir $name
             $CopiedNames.Add($name)
-            Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+            if ($sameRoot) {
+                Move-ItemWithRetry $src $dst
+            } else {
+                Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+            }
         }
 
         # Phase 3: Launch & wait for new process backend readiness marker BEFORE deleting rollback backup
@@ -575,7 +614,7 @@ try {
 
         $SwapSucceeded = $true
         Write-UpdateLog "Update succeeded; cleaning rollback backup."
-        Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-TreeSafe $BackupDir
     } catch {
         Invoke-Rollback $_.Exception.Message
         if ((-not $LaunchedProc -or $LaunchedProc.HasExited) -and (Test-Path -LiteralPath $ExePath)) {
@@ -588,8 +627,8 @@ try {
         }
     }
 
-    if ($CleanupDir -and (Test-Path -LiteralPath $CleanupDir)) {
-        Remove-Item -LiteralPath $CleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($CleanupDir) {
+        Remove-TreeSafe $CleanupDir
     }
     if (Test-Path -LiteralPath $ConfigPath) {
         Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
@@ -614,6 +653,49 @@ try {
 """
     script_path.write_text(script, encoding="utf-8-sig")
     return script_path
+
+
+def _windows_powershell_exe() -> str:
+    if os.name == "nt":
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        cand = Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if cand.is_file():
+            return str(cand)
+    return "powershell.exe"
+
+
+def spawn_updater_helper(script_path: Path, config_path: Path) -> subprocess.Popen[Any]:
+    """Spawn the hidden detached PowerShell updater script safely on Windows.
+
+    IMPORTANT: Never combine DETACHED_PROCESS with CREATE_NO_WINDOW when launching
+    powershell.exe on Windows 10/11 — CreateProcess silently exits powershell.exe with
+    exit code 0 without running a single line of the script. Use CREATE_NEW_PROCESS_GROUP
+    | CREATE_NO_WINDOW with DEVNULL stdio instead so the helper survives parent exit.
+    """
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    return subprocess.Popen(
+        [
+            _windows_powershell_exe(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+            "-ConfigPath",
+            str(config_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creationflags,
+    )
 
 
 async def download_and_apply_update(
@@ -669,15 +751,15 @@ async def download_and_apply_update(
         valid_dl_url = validate_trusted_github_url(download_url, label="更新包下载地址", repo=norm_repo)
         valid_sha_url = validate_trusted_github_url(sha256_url, label="SHA-256 校验文件地址", repo=norm_repo)
 
-        run_id = uuid.uuid4().hex[:12]
-        work_dir = temp_dir / f"update_staging_{run_id}"
+        run_id = uuid.uuid4().hex[:8]
+        work_dir = temp_dir / f"_u_{run_id}"
         work_dir.mkdir(parents=True, exist_ok=True)
 
         safe_asset_name = Path(asset_name).name if asset_name else ""
         if not safe_asset_name or safe_asset_name in (".", ".."):
             safe_asset_name = "T2Y-update.zip"
         zip_path = work_dir / safe_asset_name
-        extract_dir = work_dir / "extracted"
+        extract_dir = work_dir / "e"
 
         _emit("downloading", 2.0, "正在获取 SHA256SUMS.txt 校验摘要...")
         try:
@@ -757,28 +839,7 @@ async def download_and_apply_update(
                 log_path=updater_log,
                 manifest_names=tuple(manifest),
             )
-            creationflags = 0
-            if os.name == "nt":
-                creationflags = (
-                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    | getattr(subprocess, "DETACHED_PROCESS", 0)
-                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
-            helper_proc = subprocess.Popen(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(script_path),
-                    "-ConfigPath",
-                    str(config_path),
-                ],
-                close_fds=True,
-                creationflags=creationflags,
-            )
+            helper_proc = spawn_updater_helper(script_path, config_path)
             import asyncio as _asyncio
 
             ready_file = script_path.with_suffix(".ready")
@@ -811,6 +872,6 @@ async def download_and_apply_update(
     finally:
         if not handoff_spawned:
             if work_dir and work_dir.exists():
-                shutil.rmtree(work_dir, ignore_errors=True)
+                shutil.rmtree(_win_long_path(work_dir), ignore_errors=True)
             with _UPDATE_LOCK:
                 _UPDATE_HANDOFF_ACTIVE = False

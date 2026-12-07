@@ -632,3 +632,36 @@ def test_dotnet_remote_sources_config_and_instance_lock(tmp_path):
 
     # Browser fallback must NEVER run automatically on updater relaunch
     assert desktop_main._prompt_browser_fallback(RuntimeError("boom"), is_updater_relaunch=True) is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows powershell.exe spawn regression runs on Windows")
+def test_spawn_updater_helper_actually_executes_script_on_windows(tmp_path):
+    """Regression: DETACHED_PROCESS | CREATE_NO_WINDOW caused powershell.exe to exit 0 without running."""
+    app_dir = tmp_path / "app"
+    staged_dir = tmp_path / "staged"
+    (app_dir / "_internal").mkdir(parents=True)
+    (app_dir / "data").mkdir(parents=True)
+    (app_dir / "dummy.txt").write_text("old", encoding="utf-8")
+    (app_dir / "data" / "keep.db").write_bytes(b"db-v1")
+    (staged_dir / "_internal").mkdir(parents=True)
+    (staged_dir / "dummy.txt").write_text("new", encoding="utf-8")
+    (staged_dir / "zidongbanyun.exe.config").write_text("<configuration/>", encoding="utf-8")
+
+    script_path = tmp_path / "apply_spawn_test.ps1"
+    updater.generate_apply_script(
+        script_path,
+        pid=99999999,
+        app_dir=app_dir,
+        staged_dir=staged_dir,
+        exe_name="nonexistent_test_launcher.exe",
+        cleanup_dir=staged_dir,
+        manifest_names=("dummy.txt", "_internal", "zidongbanyun.exe.config"),
+        health_check_seconds=0,
+    )
+    config_path = script_path.with_suffix(".config.json")
+    proc = updater.spawn_updater_helper(script_path, config_path)
+    rc = proc.wait(timeout=30)
+    assert rc == 0
+    assert (app_dir / "dummy.txt").read_text(encoding="utf-8") == "new"
+    assert (app_dir / "zidongbanyun.exe.config").read_text(encoding="utf-8") == "<configuration/>"
+    assert (app_dir / "data" / "keep.db").read_bytes() == b"db-v1"
