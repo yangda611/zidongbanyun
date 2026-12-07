@@ -3,6 +3,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Download,
+  PlayCircle,
   RefreshCw,
   Sparkles,
   X,
@@ -19,6 +20,7 @@ export default function QuickStartWizard({
   onboardingCompleted,
   onComplete,
   onDismiss,
+  onOpenTutorial,
   onReadinessChange,
   ffmpegInstallProgress,
 }) {
@@ -204,6 +206,16 @@ export default function QuickStartWizard({
           </div>
         </div>
         <div className="flex items-center gap-1.5">
+          {onOpenTutorial && (
+            <button
+              type="button"
+              onClick={onOpenTutorial}
+              className="btn-secondary btn-compact"
+            >
+              <PlayCircle className="w-3.5 h-3.5 text-[var(--blue)]" />
+              动画教程
+            </button>
+          )}
           <button
             type="button"
             onClick={runPreflight}

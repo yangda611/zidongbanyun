@@ -40,6 +40,7 @@ export default function DashboardView({
   onboardingCompleted,
   onOnboardingComplete,
   onToggleOnboarding,
+  onOpenTutorial,
   ffmpegInstallProgress,
   notify,
 }) {
@@ -158,12 +159,13 @@ export default function DashboardView({
         onboardingCompleted={onboardingCompleted}
         onComplete={onOnboardingComplete}
         onDismiss={onboardingCompleted ? onToggleOnboarding : null}
+        onOpenTutorial={onOpenTutorial}
         onReadinessChange={setReadiness}
         ffmpegInstallProgress={ffmpegInstallProgress}
       />
 
       {/* Engine Control Bar */}
-      <section className="panel p-4">
+      <section className="panel p-4" data-tour="dashboard-engine">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-[8px] bg-[var(--soft)] border border-[var(--line)] flex items-center justify-center text-[var(--text)] shrink-0">

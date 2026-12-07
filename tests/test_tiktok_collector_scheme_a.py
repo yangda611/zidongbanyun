@@ -1271,3 +1271,141 @@ def test_api_test_tiktok_access_bitbrowser_and_proxy_masking(tmp_path, monkeypat
         assert px["category"] == "network_error"
         assert "topsecret99" not in json.dumps(px, ensure_ascii=False)
         assert "bob" not in json.dumps(px, ensure_ascii=False)
+
+
+def test_download_via_cdp_attaches_mute_guard_and_blocker_with_unroute_retry(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    calls = {"routes": 0, "unroutes": 0, "init_scripts": [], "evals": [], "gotos": []}
+    video_id = "7770001112223334445"
+    stream_url = "https://v16.tiktokcdn.com/fake_no_wm.mp4"
+    mp4_bytes = b"0" * (20 * 1024)
+
+    class _FakeResp:
+        def __init__(self, status=200, headers=None, body=b""):
+            self.status = status
+            self.headers = headers or {}
+            self._body = body
+
+        async def body(self):
+            return self._body
+
+    class _FakeRequest:
+        async def get(self, url, **_kwargs):
+            assert url == stream_url
+            return _FakeResp(
+                status=200,
+                headers={"content-type": "video/mp4", "content-length": str(len(mp4_bytes))},
+                body=mp4_bytes,
+            )
+
+    class _FakePage:
+        def __init__(self):
+            self.url = "about:blank"
+            self.closed = False
+
+        def on(self, _event, _handler):
+            pass
+
+        async def route(self, _pattern, _handler):
+            calls["routes"] += 1
+
+        async def unroute(self, _pattern):
+            calls["unroutes"] += 1
+
+        async def add_init_script(self, script):
+            calls["init_scripts"].append(script)
+
+        async def evaluate(self, script):
+            calls["evals"].append(script)
+
+        async def goto(self, url, **_kwargs):
+            calls["gotos"].append(url)
+            if len(calls["gotos"]) == 1:
+                raise RuntimeError("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+            self.url = url
+
+        async def content(self):
+            payload = {
+                "__DEFAULT_SCOPE__": {
+                    "webapp.video-detail": {
+                        "itemInfo": {
+                            "itemStruct": {
+                                "id": video_id,
+                                "video": {"playAddr": stream_url},
+                            }
+                        }
+                    }
+                }
+            }
+            return (
+                '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">'
+                + json.dumps(payload)
+                + "</script>"
+            )
+
+        async def close(self):
+            self.closed = True
+
+    fake_page = _FakePage()
+
+    class _FakeContext:
+        request = _FakeRequest()
+
+        async def new_page(self):
+            return fake_page
+
+        async def cookies(self, _urls=None):
+            return []
+
+    class _FakeBrowser:
+        contexts = [_FakeContext()]
+
+        async def close(self):
+            pass
+
+    class _FakeChromium:
+        async def connect_over_cdp(self, _ws, timeout=20000):
+            return _FakeBrowser()
+
+    class _FakePlaywrightCM:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=_FakeChromium())
+
+        async def __aexit__(self, *exc):
+            return False
+
+    fake_pw_mod = types.ModuleType("playwright.async_api")
+    fake_pw_mod.async_playwright = lambda: _FakePlaywrightCM()
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_mod)
+    monkeypatch.setattr(tiktok_service, "_get_cached_stream_urls", lambda vid: _cache.get(str(vid), []))
+    _cache: dict[str, list[str]] = {}
+    monkeypatch.setattr(
+        tiktok_service,
+        "_cache_item_stream_urls",
+        lambda item: _cache.__setitem__(str(item.get("id")), [item["video"]["playAddr"]]),
+    )
+
+    async def _fast_ready(page, *_args, **_kwargs):
+        return await page.content()
+
+    monkeypatch.setattr(tiktok_service, "_wait_for_tiktok_page_ready", _fast_ready)
+
+    out_path = tmp_path / "out.mp4"
+    mode = tiktok_service._download_via_playwright_cdp(
+        f"https://www.tiktok.com/@demo/video/{video_id}",
+        video_id,
+        out_path,
+        "ws://127.0.0.1:9222/devtools/browser/dl",
+    )
+    assert mode == "cdp_play_addr"
+    assert out_path.read_bytes() == mp4_bytes
+    assert calls["routes"] == 1
+    assert calls["unroutes"] == 1
+    assert len(calls["gotos"]) == 2
+    assert len(calls["init_scripts"]) == 1
+    assert "__t2yMediaMuteGuard" in calls["init_scripts"][0]
+    assert len(calls["evals"]) == 1
+    assert "__t2yMediaMuteGuard" in calls["evals"][0]
+    assert fake_page.closed is True

@@ -14,6 +14,7 @@ import {
   MessageCircle,
   Monitor,
   Moon,
+  PlayCircle,
   RefreshCw,
   Settings,
   Sun,
@@ -25,12 +26,14 @@ import {
   getLocalDateKey,
   shouldRunDailyUpdateCheck,
 } from './taskPresentation';
+import { TUTORIAL_STORAGE_KEY, shouldAutoOpenTutorial } from './tutorialTour';
 import DashboardView from './components/DashboardView';
 import ProfilesView from './components/ProfilesView';
 import BacklogView from './components/BacklogView';
 import SecUidView from './components/SecUidView';
 import QueueHistoryView from './components/QueueHistoryView';
 import SettingsView from './components/SettingsView';
+import TutorialTour from './components/TutorialTour';
 
 const FEISHU_CONTACT_URL =
   'https://www.feishu.cn/invitation/page/add_contact/?token=be0jfdee-efbf-4d3b-bbe0-9faf007d6dce&unique_id=7LBM8he5exzd-W1Em7DW5w==';
@@ -68,6 +71,9 @@ export default function App() {
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const autoCheckedRef = useRef(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const tutorialAutoCheckedRef = useRef(false);
+  const tutorialReturnTabRef = useRef('dashboard');
   const [backlogBrowserFilter, setBacklogBrowserFilter] = useState('');
   const [toasts, setToasts] = useState([]);
   const [authStatus, setAuthStatus] = useState('checking'); // checking | ready | pairing
@@ -270,6 +276,52 @@ export default function App() {
     }
   };
 
+  const handleOpenTutorial = useCallback(() => {
+    tutorialReturnTabRef.current = activeTab;
+    setTutorialOpen(true);
+  }, [activeTab]);
+
+  const handleCloseTutorial = useCallback(({ stayOnCurrentTab = false } = {}) => {
+    setTutorialOpen(false);
+    try {
+      localStorage.setItem(TUTORIAL_STORAGE_KEY, '1');
+    } catch {
+      // ignore storage quota errors
+    }
+    if (!stayOnCurrentTab && tutorialReturnTabRef.current) {
+      setActiveTab(tutorialReturnTabRef.current);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tutorialAutoCheckedRef.current) return;
+    let seenFlag = '';
+    try {
+      seenFlag = localStorage.getItem(TUTORIAL_STORAGE_KEY) || '';
+    } catch {
+      seenFlag = '';
+    }
+    if (
+      !shouldAutoOpenTutorial({
+        seenFlag,
+        authReady: authStatus === 'ready',
+        hasSettings,
+        hasBlockingModal: updateModalOpen,
+      })
+    ) {
+      if (authStatus === 'ready' && hasSettings && seenFlag === '1') {
+        tutorialAutoCheckedRef.current = true;
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      tutorialAutoCheckedRef.current = true;
+      tutorialReturnTabRef.current = activeTab;
+      setTutorialOpen(true);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [authStatus, hasSettings, updateModalOpen, activeTab]);
+
   const handleOpenBacklogForBrowser = (browserId) => {
     setBacklogBrowserFilter(browserId);
     setActiveTab('backlog');
@@ -379,6 +431,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
+                data-tour={`nav-${item.id}`}
                 onClick={() => setActiveTab(item.id)}
                 title={item.label}
                 aria-label={item.label}
@@ -424,6 +477,20 @@ export default function App() {
                 {scheduler.running ? '引擎运行中' : '打开数据目录'}
               </span>
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenTutorial}
+            title="动画教程引导"
+            aria-label="动画教程引导"
+            className="w-full flex items-center justify-center lg:justify-between gap-2 lg:px-2.5 py-2 rounded-[7px] text-[12px] font-medium text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] transition-colors"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <PlayCircle className="w-3.5 h-3.5 shrink-0 text-[var(--blue)]" strokeWidth={1.85} />
+              <span className="hidden lg:inline truncate">动画教程</span>
+            </span>
+            <span className="hidden lg:inline t2y-mono text-[10px] text-[var(--subtle)]">6步</span>
           </button>
 
           <button
@@ -495,6 +562,7 @@ export default function App() {
                 onboardingCompleted={onboardingCompleted}
                 onOnboardingComplete={handleOnboardingFinished}
                 onToggleOnboarding={() => setWizardOpenManual((v) => !v)}
+                onOpenTutorial={handleOpenTutorial}
                 ffmpegInstallProgress={ffmpegInstallProgress}
                 notify={notify}
               />
@@ -555,6 +623,17 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      {/* Interactive Spotlight Animated Onboarding Tour */}
+      <TutorialTour
+        open={tutorialOpen}
+        onClose={handleCloseTutorial}
+        onNavigate={setActiveTab}
+        stats={stats}
+        scheduler={scheduler}
+        settings={settings}
+        pausedByOverlay={updateModalOpen}
+      />
 
       {/* v2rayN-style In-App Update Modal */}
       {updateModalOpen && updateInfo && (

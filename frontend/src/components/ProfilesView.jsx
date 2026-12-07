@@ -379,7 +379,7 @@ export default function ProfilesView({
       <section className="panel overflow-hidden">
         <div className="panel-head">
           <h2 className="text-[15px] font-semibold">浏览器窗口</h2>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2" data-tour="profiles-actions">
             <button type="button" onClick={handleSync} disabled={busy} className="btn-secondary">
               <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
               同步比特浏览器

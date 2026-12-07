@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from backend.adapters.bitbrowser import BitBrowserAdapter
+from backend.adapters.bitbrowser import BitBrowserAdapter, BrowserAdapterError
 from backend.services import youtube_uploader as uploader
 
 
@@ -537,7 +537,7 @@ def test_recently_closed_bitbrowser_waits_for_old_pid_before_headless_open(monke
         assert await close
         assert (await open_).ws_endpoint.endswith("/new")
         assert [url for url, _ in requests] == ["/browser/close", "/browser/pids/all", "/browser/pids/all", "/browser/open"]
-        assert requests[-1][1]["args"] == ["--headless=new"]
+        assert requests[-1][1]["args"] == ["--headless=new", "--mute-audio"]
 
     asyncio.run(run())
 
@@ -609,6 +609,45 @@ def test_bitbrowser_reuses_warm_headless_session_without_extra_open(monkeypatch)
         assert s1.ws_endpoint == s2.ws_endpoint
         # Second call reused warm headless session -> /browser/open only called ONCE!
         assert len(open_calls) == 1
+        assert open_calls[0]["args"] == ["--headless=new", "--mute-audio"]
+        await BitBrowserAdapter.close_all_managed_headless_sessions()
+
+    asyncio.run(run())
+
+
+def test_bitbrowser_headless_mute_args_and_visible_unmuted(monkeypatch):
+    async def run():
+        open_calls = []
+
+        async def post(self, url, payload, **_):
+            if url == "/browser/open":
+                open_calls.append(payload)
+                args = payload.get("args") or []
+                if payload["id"] == "prof-fallback" and "--headless=new" in args:
+                    raise BrowserAdapterError("legacy chrome rejects headless=new")
+                return {"data": {"ws": f"ws://localhost:9876/devtools/browser/{payload['id']}"}}
+            return {"data": {}}
+
+        monkeypatch.setattr(BitBrowserAdapter, "_post", post)
+        adapter = BitBrowserAdapter(default_headless=True)
+
+        # 1) Manual visible launch stays unmuted
+        await adapter.open_profile("prof-visible", headless=False)
+        assert "args" not in open_calls[-1]
+
+        # 2) Fallback from --headless=new to --headless keeps --mute-audio
+        await adapter.open_profile("prof-fallback")
+        assert open_calls[-2]["args"] == ["--headless=new", "--mute-audio"]
+        assert open_calls[-1]["args"] == ["--headless", "--mute-audio"]
+
+        # 3) Explicit --mute-audio is not duplicated
+        await adapter.open_profile("prof-dedupe", args=["--mute-audio", "--window-size=1280,720"])
+        assert open_calls[-1]["args"] == ["--headless=new", "--mute-audio", "--window-size=1280,720"]
+
+        # 4) Explicit --headless flag still appends --mute-audio once
+        await adapter.open_profile("prof-explicit", args=["--headless=new"])
+        assert open_calls[-1]["args"] == ["--headless=new", "--mute-audio"]
+
         await BitBrowserAdapter.close_all_managed_headless_sessions()
 
     asyncio.run(run())

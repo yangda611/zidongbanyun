@@ -383,7 +383,7 @@ export default function SecUidView({
       </div>
 
       {/* Batch Input Panel */}
-      <section className="panel">
+      <section className="panel" data-tour="secuid-input">
         <div className="panel-head">
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-[15px] font-semibold">批量输入</h2>

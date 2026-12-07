@@ -239,12 +239,15 @@ class BitBrowserAdapter(BrowserAdapter):
 
         if use_headless:
             has_headless_flag = any(str(a).startswith("--headless") for a in base_args)
+            has_mute_flag = any(str(a).strip() == "--mute-audio" for a in base_args)
+            muted_args = base_args if has_mute_flag else ["--mute-audio", *base_args]
+            explicit_headless_args = base_args if has_mute_flag else [*base_args, "--mute-audio"]
             attempts: list[tuple[list[str], bool, bool]] = (
-                [(base_args, True, True)]
+                [(explicit_headless_args, True, True)]
                 if has_headless_flag
                 else [
-                    (["--headless=new", *base_args], True, True),
-                    (["--headless", *base_args], True, True),
+                    (["--headless=new", *muted_args], True, True),
+                    (["--headless", *muted_args], True, True),
                     (base_args, False, False),
                 ]
             )

@@ -297,23 +297,23 @@ export default function SettingsView({
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* Card 1: BitBrowser, Proxy & Auto Polling */}
         <section className="panel">
-          <div className="panel-head">
-            <h2 className="text-[15px] font-semibold flex items-center gap-2">
-              <Globe className="w-4 h-4 text-[var(--muted)]" />
-              比特浏览器与定时爬取
-            </h2>
-            <button
-              type="button"
-              onClick={handleTestBit}
-              disabled={testingBit}
-              className="btn-secondary btn-compact"
-            >
-              <Radar className={`w-3.5 h-3.5 ${testingBit ? 'animate-spin' : ''}`} />
-              连接测试
-            </button>
-          </div>
-          <div className="panel-body space-y-3.5">
-            <div className="grid grid-cols-3 gap-3">
+          <div data-tour="settings-bitbrowser">
+            <div className="panel-head">
+              <h2 className="text-[15px] font-semibold flex items-center gap-2">
+                <Globe className="w-4 h-4 text-[var(--muted)]" />
+                比特浏览器与定时爬取
+              </h2>
+              <button
+                type="button"
+                onClick={handleTestBit}
+                disabled={testingBit}
+                className="btn-secondary btn-compact"
+              >
+                <Radar className={`w-3.5 h-3.5 ${testingBit ? 'animate-spin' : ''}`} />
+                连接测试
+              </button>
+            </div>
+            <div className="px-4 pt-4 pb-1 grid grid-cols-3 gap-3">
               <div className="col-span-2 space-y-1">
                 <label className="text-[12px] font-semibold">比特浏览器地址</label>
                 <input
@@ -333,6 +333,8 @@ export default function SettingsView({
                 />
               </div>
             </div>
+          </div>
+          <div className="panel-body space-y-3.5">
 
             <div className="flex items-center justify-between gap-3 py-2 px-3 rounded-[8px] border border-[var(--line)] bg-[var(--soft)]">
               <div className="flex items-center gap-1.5 text-[12.5px] font-medium">
@@ -347,7 +349,7 @@ export default function SettingsView({
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5" data-tour="settings-collector">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 text-[12px] font-semibold">
                   <label htmlFor="tiktok-collector-select">TikTok 采集专用窗口</label>

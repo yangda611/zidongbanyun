@@ -1,0 +1,1156 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  DownloadCloud,
+  Pause,
+  Play,
+  Radar,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Square,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import {
+  TUTORIAL_STEPS,
+  clampStepIndex,
+  computePopoverLayout,
+  evaluateStepCompletion,
+  getActivePhaseIndex,
+} from '../tutorialTour';
+
+const TYPED_DEMO_URL = 'https://www.tiktok.com/@soulserenader';
+
+function PointerCursor({ x, y, clicking }) {
+  return (
+    <div
+      className={`t2y-tour-cursor ${clicking ? 'is-clicking' : ''}`}
+      style={{ left: `${x}%`, top: `${y}%` }}
+    >
+      <svg width="20" height="22" viewBox="0 0 20 22" fill="none" aria-hidden="true">
+        <path
+          d="M2.2 1.8L17.2 11.4L10.3 12.6L6.9 19.2L2.2 1.8Z"
+          fill="#151716"
+          stroke="#ffffff"
+          strokeWidth="1.7"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </div>
+  );
+}
+
+function EnvScene({ phase }) {
+  const connected = phase >= 2;
+  const testing = phase === 1;
+  const installing = phase === 3;
+  const ffmpegDone = phase >= 4;
+  return (
+    <div className="p-2.5 space-y-2 text-[10.5px]">
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold text-[var(--text)]">比特浏览器 API</span>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] border text-[9.5px] font-semibold transition-all ${
+              connected
+                ? 'bg-[var(--green-bg)] text-[var(--green)] border-transparent'
+                : testing
+                ? 'bg-[var(--blue-bg)] text-[var(--blue)] border-[var(--blue)]/40 scale-95'
+                : 'bg-[var(--soft)] text-[var(--text)] border-[var(--line-strong)]'
+            }`}
+          >
+            {connected ? (
+              <>
+                <Check className="w-2.5 h-2.5" />
+                已连通 · 3 窗口
+              </>
+            ) : (
+              <>
+                <Radar className={`w-2.5 h-2.5 ${testing ? 'animate-spin' : ''}`} />
+                {testing ? '检测中…' : '连接测试'}
+              </>
+            )}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 t2y-mono text-[9.5px] text-[var(--muted)]">
+          <div className="col-span-2 px-2 py-1 rounded bg-[var(--soft)] border border-[var(--line)]">
+            127.0.0.1
+          </div>
+          <div className="px-2 py-1 rounded bg-[var(--soft)] border border-[var(--line)]">
+            54345
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <span className="font-semibold text-[var(--text)]">FFmpeg 引擎</span>
+            <span className="ml-1.5 text-[9px] text-[var(--subtle)]">（仅去重时需要）</span>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[9.5px] font-semibold transition-all ${
+              ffmpegDone
+                ? 'bg-[var(--green-bg)] text-[var(--green)]'
+                : installing
+                ? 'bg-[var(--primary)] text-[var(--on-primary)] scale-95'
+                : 'bg-[var(--soft)] text-[var(--text)] border border-[var(--line-strong)]'
+            }`}
+          >
+            {ffmpegDone ? (
+              <>
+                <CheckCircle2 className="w-2.5 h-2.5" />
+                已就绪
+              </>
+            ) : (
+              <>
+                <Download className="w-2.5 h-2.5" />
+                {installing ? '下载安装中…' : '一键安装 FFmpeg'}
+              </>
+            )}
+          </span>
+        </div>
+        <div className="h-1.5 rounded-full bg-[var(--hover)] overflow-hidden">
+          <div
+            className="h-full rounded-full transition-all duration-700"
+            style={{
+              width: ffmpegDone ? '100%' : installing ? '68%' : connected ? '14%' : '0%',
+              background: ffmpegDone ? 'var(--green)' : 'var(--blue)',
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProfilesScene({ phase }) {
+  const synced = phase >= 2;
+  const syncing = phase === 1;
+  const checking = phase === 3;
+  const verified = phase >= 4;
+  return (
+    <div className="p-2.5 space-y-2 text-[10.5px]">
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="font-semibold text-[var(--text)]">浏览器窗口</span>
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] border text-[9.5px] font-semibold transition-transform ${
+              syncing
+                ? 'bg-[var(--blue-bg)] text-[var(--blue)] border-[var(--blue)]/40 scale-95'
+                : 'bg-[var(--surface)] text-[var(--text)] border-[var(--line-strong)]'
+            }`}
+          >
+            <RefreshCw className={`w-2.5 h-2.5 ${syncing ? 'animate-spin' : ''}`} />
+            同步比特浏览器
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] border text-[9.5px] font-semibold transition-transform ${
+              checking
+                ? 'bg-[var(--blue-bg)] text-[var(--blue)] border-[var(--blue)]/40 scale-95'
+                : 'bg-[var(--surface)] text-[var(--text)] border-[var(--line-strong)]'
+            }`}
+          >
+            <Radar className={`w-2.5 h-2.5 ${checking ? 'animate-spin' : ''}`} />
+            一键批量检测
+          </span>
+        </div>
+      </div>
+
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] divide-y divide-[var(--line)] overflow-hidden min-h-[82px]">
+        {!synced ? (
+          <div className="h-[82px] flex items-center justify-center text-[10px] text-[var(--subtle)]">
+            {syncing ? '正在从比特浏览器同步窗口配置…' : '暂无窗口，点击「同步比特浏览器」导入'}
+          </div>
+        ) : (
+          [
+            { name: 'youtebe测试1', proxy: 'socks5://72.1.145.***:5506', id: '#02053cbf' },
+            { name: 'Shorts矩阵2', proxy: 'socks5://45.82.19.***:8080', id: '#9a71c4de' },
+          ].map((row) => (
+            <div
+              key={row.id}
+              className="t2y-tour-pop px-2.5 py-2 flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="font-semibold text-[var(--text)] truncate">
+                  {row.name}{' '}
+                  <span className="t2y-mono text-[9px] text-[var(--subtle)]">{row.id}</span>
+                </div>
+                <div className="t2y-mono text-[9px] text-[var(--muted)] truncate">{row.proxy}</div>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[9px] font-semibold shrink-0 transition-colors ${
+                  verified
+                    ? 'bg-[var(--green-bg)] text-[var(--green)]'
+                    : checking
+                    ? 'bg-[var(--blue-bg)] text-[var(--blue)]'
+                    : 'bg-[var(--soft)] text-[var(--muted)]'
+                }`}
+              >
+                {verified ? '正常 · 已登录' : checking ? '检测中…' : '待检测'}
+              </span>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+function CollectorScene({ phase }) {
+  const dropdownOpen = phase === 1;
+  const selected = phase >= 2;
+  const probing = phase === 3;
+  const probeOk = phase >= 4;
+  return (
+    <div className="p-2.5 space-y-2 text-[10.5px]">
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5 relative">
+        <div className="flex items-center justify-between">
+          <span className="font-semibold text-[var(--text)]">TikTok 采集专用窗口</span>
+          <span
+            className={`text-[9.5px] font-semibold transition-colors ${
+              probing ? 'text-[var(--blue)]' : 'text-[var(--muted)]'
+            }`}
+          >
+            {probing ? '检测中…' : '一键检测 TikTok 采集'}
+          </span>
+        </div>
+        <div
+          className={`px-2 py-1 rounded-[5px] border t2y-mono text-[9.5px] flex items-center justify-between transition-colors ${
+            dropdownOpen
+              ? 'border-[var(--blue)] bg-[var(--blue-bg)]/40 text-[var(--text)]'
+              : 'border-[var(--line)] bg-[var(--soft)] text-[var(--text)]'
+          }`}
+        >
+          <span className="truncate">
+            {selected ? 'youtebe测试1 · #02053cbf · socks5://***' : '自动选择（优先复用已打开窗口）'}
+          </span>
+          <span className="opacity-60 ml-1">▾</span>
+        </div>
+        {dropdownOpen && (
+          <div className="t2y-tour-pop absolute left-2 right-2 top-[52px] z-20 rounded-[6px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-md p-1 space-y-0.5 text-[9.5px] t2y-mono">
+            <div className="px-1.5 py-0.5 rounded text-[var(--muted)]">自动选择</div>
+            <div className="px-1.5 py-0.5 rounded bg-[var(--blue-bg)] text-[var(--blue)] font-semibold">
+              ✓ youtebe测试1 · #02053cbf
+            </div>
+          </div>
+        )}
+        <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[9.5px]">
+          <div
+            className={`px-2 py-1 rounded border flex items-center justify-between transition-colors ${
+              phase === 2
+                ? 'border-[var(--blue)] bg-[var(--blue-bg)]/50'
+                : 'border-[var(--line)] bg-[var(--soft)]'
+            }`}
+          >
+            <span className="text-[var(--muted)]">轮询间隔</span>
+            <strong className="t2y-mono text-[var(--text)]">12 分钟</strong>
+          </div>
+          <div
+            className={`px-2 py-1 rounded border flex items-center justify-between transition-colors ${
+              phase === 2
+                ? 'border-[var(--blue)] bg-[var(--blue-bg)]/50'
+                : 'border-[var(--line)] bg-[var(--soft)]'
+            }`}
+          >
+            <span className="text-[var(--muted)]">随机抖动</span>
+            <strong className="t2y-mono text-[var(--text)]">± 3 分钟</strong>
+          </div>
+        </div>
+      </div>
+
+      {probeOk && (
+        <div className="t2y-tour-pop rounded-[6px] border border-[var(--line)] bg-[var(--green-bg)] text-[var(--green)] px-2.5 py-1.5 flex items-center justify-between text-[9.5px] font-semibold">
+          <span>✓ 可免登录采集 · 比特浏览器</span>
+          <span className="t2y-mono">msToken 144位 (OK)</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SecUidScene({ phase, typedLen }) {
+  const text = phase === 0 ? TYPED_DEMO_URL.slice(0, typedLen) : TYPED_DEMO_URL;
+  const parsing = phase === 1 || phase === 2;
+  const done = phase >= 2;
+  const bound = phase >= 4;
+  return (
+    <div className="p-2.5 space-y-1.5 text-[10px]">
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5">
+        <div className="px-2 py-1 rounded bg-[var(--soft)] border border-[var(--line)] t2y-mono text-[9.5px] text-[var(--text)] min-h-[24px] flex items-center">
+          <span className="truncate">{text}</span>
+          {phase === 0 && (
+            <span className="inline-block w-[1.5px] h-3 bg-[var(--blue)] ml-0.5 animate-pulse" />
+          )}
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="px-1.5 py-0.5 rounded-full bg-[var(--blue-bg)] text-[var(--blue)] text-[8.5px] font-semibold">
+            主通道 · 比特浏览器
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-[5px] bg-[var(--primary)] text-[var(--on-primary)] text-[9.5px] font-semibold transition-transform ${
+              phase === 1 ? 'scale-95' : ''
+            }`}
+          >
+            {phase === 1 ? '解析中…' : '开始批量获取'}
+          </span>
+        </div>
+      </div>
+
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5">
+        <div className="h-1 rounded-full bg-[var(--hover)] overflow-hidden">
+          <div
+            className="h-full rounded-full transition-all duration-500"
+            style={{
+              width: done ? '100%' : parsing ? '55%' : '0%',
+              background: done ? 'var(--green)' : 'var(--blue)',
+            }}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="min-w-0 t2y-mono text-[9px]">
+            {done ? (
+              <span className="text-[var(--text)] font-semibold">
+                @soulserenader · <span className="text-[var(--green)]">50 作品</span>
+              </span>
+            ) : (
+              <span className="text-[var(--subtle)]">等待解析结果…</span>
+            )}
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-[5px] text-[9px] font-semibold shrink-0 transition-all ${
+              bound
+                ? 'bg-[var(--green-bg)] text-[var(--green)]'
+                : done
+                ? 'bg-[var(--primary)] text-[var(--on-primary)]'
+                : 'bg-[var(--soft)] text-[var(--subtle)]'
+            } ${phase === 3 ? 'scale-95' : ''}`}
+          >
+            {bound ? '✓ 已绑定 youtebe测试1' : '一键绑定'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BacklogScene({ phase }) {
+  const modalOpen = phase === 2 || phase === 3;
+  const downloaded = phase === 3;
+  const batchSelected = phase >= 4;
+  const cards = [
+    { id: 1, dur: '1:09', plays: '12.4K', bg: 'linear-gradient(145deg,#334e68,#102a43)' },
+    { id: 2, dur: '0:48', plays: '97.8K', bg: 'linear-gradient(145deg,#4c3556,#1f1626)' },
+    { id: 3, dur: '0:34', plays: '154K', bg: 'linear-gradient(145deg,#2d4c3e,#14241d)' },
+  ];
+  return (
+    <div className="p-2.5 space-y-1.5 text-[10px] relative h-[126px]">
+      <div className="flex items-center justify-between">
+        <span className="text-[9.5px] text-[var(--muted)]">50 条作品 · 点击封面预览/下载</span>
+        <span
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[var(--primary)] text-[var(--on-primary)] text-[9px] font-semibold ${
+            phase === 0 ? 'scale-95' : ''
+          }`}
+        >
+          <DownloadCloud className="w-2.5 h-2.5" />
+          拉取历史视频
+        </span>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        {cards.map((c, idx) => {
+          const checked = batchSelected && idx < 2;
+          const hovered = phase === 1 && idx === 0;
+          return (
+            <div
+              key={c.id}
+              className={`rounded-[6px] overflow-hidden border transition-all ${
+                checked
+                  ? 'border-[var(--blue)] ring-1 ring-[var(--blue)]'
+                  : 'border-[var(--line)]'
+              }`}
+            >
+              <div
+                className="relative h-[68px] flex items-center justify-center text-white"
+                style={{ background: c.bg }}
+              >
+                <span
+                  className={`absolute top-1 right-1 w-3 h-3 rounded-[3px] border flex items-center justify-center text-[8px] ${
+                    checked
+                      ? 'bg-[var(--blue)] border-[var(--blue)] text-white'
+                      : 'bg-white/90 border-black/20'
+                  }`}
+                >
+                  {checked && <Check className="w-2 h-2" strokeWidth={3} />}
+                </span>
+                <span
+                  className={`w-6 h-6 rounded-full bg-black/65 flex items-center justify-center transition-opacity ${
+                    hovered ? 'opacity-100 scale-105' : 'opacity-45'
+                  }`}
+                >
+                  <Play className="w-3 h-3 fill-current ml-0.5" />
+                </span>
+                <span className="absolute bottom-1 left-1 px-1 rounded bg-black/70 t2y-mono text-[8px]">
+                  {c.dur} · {c.plays}
+                </span>
+              </div>
+              <div className="bg-[var(--surface)] px-1.5 py-1 text-[8.5px] font-medium truncate text-[var(--text)]">
+                Short #{c.id}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {modalOpen && (
+        <div className="t2y-tour-pop absolute inset-x-4 top-3 bottom-1 z-20 rounded-[8px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-xl p-2 flex gap-2 items-center">
+          <div
+            className="w-14 h-full rounded-[6px] shrink-0 relative flex items-center justify-center text-white"
+            style={{ background: 'linear-gradient(145deg,#334e68,#102a43)' }}
+          >
+            <Play className="w-4 h-4 fill-current opacity-85" />
+            <div className="absolute bottom-1 inset-x-1 h-1 rounded bg-white/25 overflow-hidden">
+              <div className="h-full w-2/3 bg-white rounded" />
+            </div>
+          </div>
+          <div className="flex-1 min-w-0 space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-semibold text-[10px] truncate">视频预览与下载</span>
+              <span className="px-1.5 py-0.5 rounded-full bg-[var(--green-bg)] text-[var(--green)] text-[8px] font-semibold leading-none">
+                无水印
+              </span>
+            </div>
+            <div className="t2y-mono text-[8.5px] text-[var(--muted)]">
+              1080×1920 · 6.4 MB · 1:09
+            </div>
+            <div className="flex items-center gap-1">
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[8.5px] font-semibold transition-all ${
+                  downloaded
+                    ? 'bg-[var(--green-bg)] text-[var(--green)]'
+                    : 'bg-[var(--primary)] text-[var(--on-primary)]'
+                }`}
+              >
+                {downloaded ? (
+                  <>
+                    <Check className="w-2.5 h-2.5" />
+                    已下载 MP4
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-2.5 h-2.5" />
+                    下载无水印 MP4
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {batchSelected && (
+        <div className="t2y-tour-slide-up absolute bottom-0.5 inset-x-6 z-20 rounded-full border border-[var(--line-strong)] bg-[var(--surface)] shadow-md px-2.5 py-1 flex items-center justify-between text-[8.5px]">
+          <strong className="t2y-mono">已选 2 条</strong>
+          <div className="flex items-center gap-1">
+            <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] border border-[var(--line)] font-semibold">
+              加入待发
+            </span>
+            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--primary)] text-[var(--on-primary)] font-semibold">
+              <Send className="w-2 h-2" />
+              立即发布
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EngineScene({ phase }) {
+  const running = phase >= 1;
+  const lines = [
+    { min: 1, lvl: 'SUCCESS', color: '#a9dbb3', text: '全自动监控与搬运引擎已启动' },
+    { min: 2, lvl: 'INFO', color: '#a7c7e9', text: '已为 @soulserenader 建立监控基线，跳过历史存量' },
+    { min: 3, lvl: 'SUCCESS', color: '#a9dbb3', text: '发现新作品 [77164...] → 已高优先级入队' },
+    { min: 4, lvl: 'SUCCESS', color: '#a9dbb3', text: 'YouTube Shorts 发布成功（日志 7 天自动清理）' },
+  ].filter((l) => phase >= l.min);
+
+  return (
+    <div className="p-2.5 space-y-1.5 text-[10px]">
+      <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <span className="font-semibold text-[var(--text)]">自动任务引擎</span>
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[8.5px] font-semibold ${
+              running
+                ? 'bg-[var(--green-bg)] text-[var(--green)]'
+                : 'bg-[var(--soft)] text-[var(--muted)]'
+            }`}
+          >
+            <i className={`live-dot ${running ? 'running' : ''}`} />
+            {running ? '运行中' : '已暂停'}
+          </span>
+        </div>
+        <span
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[9px] font-semibold transition-all ${
+            running
+              ? 'bg-[var(--red-bg)] text-[var(--red)]'
+              : 'bg-[var(--primary)] text-[var(--on-primary)]'
+          } ${phase === 1 ? 'scale-95' : ''}`}
+        >
+          {running ? <Square className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
+          {running ? '停止全自动任务' : '启动全自动任务'}
+        </span>
+      </div>
+
+      <div className="rounded-[7px] bg-[#161917] border border-[#2a2f2b] p-2 h-[74px] overflow-hidden t2y-mono text-[8.7px] leading-[1.55] space-y-0.5">
+        <div className="flex items-center justify-between text-[#88918a] text-[8px] pb-0.5 border-b border-white/10">
+          <span className="inline-flex items-center gap-1">
+            <Terminal className="w-2.5 h-2.5" />
+            实时运行日志
+          </span>
+          <span>12 ± 3 min 轮询</span>
+        </div>
+        {lines.length === 0 ? (
+          <div className="text-[#6e7770] pt-1">等待启动全自动监控引擎…</div>
+        ) : (
+          lines.map((line, i) => (
+            <div key={i} className="t2y-tour-pop truncate text-[#e7eae6]">
+              <span style={{ color: line.color }} className="font-semibold mr-1.5">
+                [{line.lvl}]
+              </span>
+              {line.text}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function TutorialTour({
+  open,
+  onClose,
+  onNavigate,
+  stats,
+  scheduler,
+  settings,
+  pausedByOverlay = false,
+}) {
+  const [stepIndex, setStepIndex] = useState(0);
+  const [autoPlay, setAutoPlay] = useState(true);
+  const [finished, setFinished] = useState(false);
+  const [phaseIndex, setPhaseIndex] = useState(0);
+  const [typedLen, setTypedLen] = useState(0);
+  const [isClicking, setIsClicking] = useState(false);
+  const [ripple, setRipple] = useState(null);
+  const [targetRect, setTargetRect] = useState(null);
+  const [viewport, setViewport] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+  const [cardSize, setCardSize] = useState({ width: 452, height: 486 });
+  const [preflight, setPreflight] = useState(null);
+  const [videoTotal, setVideoTotal] = useState(0);
+
+  const cardRef = useRef(null);
+  const progressBarRef = useRef(null);
+  const elapsedRef = useRef(0);
+  const lastFrameRef = useRef(0);
+  const lastPhaseRef = useRef(-1);
+  const clickTimerRef = useRef(null);
+
+  const step = TUTORIAL_STEPS[clampStepIndex(stepIndex)] || TUTORIAL_STEPS[0];
+  const isLastStep = stepIndex === TUTORIAL_STEPS.length - 1;
+
+  const completionMap = useMemo(
+    () =>
+      evaluateStepCompletion({
+        stats: { ...(stats || {}), total_videos: Number(stats?.total_videos || videoTotal || 0) },
+        scheduler,
+        settings,
+        preflight,
+      }),
+    [stats, videoTotal, scheduler, settings, preflight]
+  );
+
+  // Reset to step 0 when newly opened & fetch live preflight status for Step 1 badge
+  useEffect(() => {
+    if (!open) return undefined;
+    setStepIndex(0);
+    setAutoPlay(true);
+    setFinished(false);
+    elapsedRef.current = 0;
+    lastPhaseRef.current = -1;
+    setPhaseIndex(0);
+    setTypedLen(0);
+    let cancelled = false;
+    api
+      .getPreflight()
+      .then((res) => {
+        if (!cancelled) setPreflight(res);
+      })
+      .catch(() => {
+        // ignore preflight errors inside tutorial
+      });
+    api
+      .listVideos({ limit: 1 })
+      .then((res) => {
+        if (!cancelled) setVideoTotal(Number(res?.total || 0));
+      })
+      .catch(() => {
+        // ignore video count errors inside tutorial
+      });
+    return () => {
+      cancelled = true;
+      if (clickTimerRef.current) {
+        clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+    };
+  }, [open]);
+
+  const resetStepAnimation = useCallback(() => {
+    elapsedRef.current = 0;
+    lastPhaseRef.current = -1;
+    setPhaseIndex(0);
+    setTypedLen(0);
+    setFinished(false);
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = '0%';
+    }
+  }, []);
+
+  const goToStep = useCallback(
+    (nextIdx) => {
+      const clamped = clampStepIndex(nextIdx);
+      setStepIndex(clamped);
+      resetStepAnimation();
+    },
+    [resetStepAnimation]
+  );
+
+  const handleClose = useCallback(
+    (stayOnCurrentTab = false) => {
+      if (clickTimerRef.current) {
+        clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      onClose({ stayOnCurrentTab, tab: step.tab });
+    },
+    [onClose, step.tab]
+  );
+
+  // Switch active app tab to match the current tutorial step
+  useEffect(() => {
+    if (!open || pausedByOverlay) return;
+    if (onNavigate && step?.tab) {
+      onNavigate(step.tab);
+    }
+  }, [open, pausedByOverlay, step?.tab, onNavigate]);
+
+  // Measure real target element rect & scroll into view smoothly
+  useEffect(() => {
+    if (!open || pausedByOverlay) return undefined;
+
+    const findVisibleTarget = () => {
+      const primary = document.querySelector(`[data-tour="${step.target}"]`);
+      if (primary) {
+        const r = primary.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) return primary;
+      }
+      if (step.fallbackTarget) {
+        const fb = document.querySelector(`[data-tour="${step.fallbackTarget}"]`);
+        if (fb) {
+          const r = fb.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return fb;
+        }
+      }
+      return null;
+    };
+
+    const measure = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+      if (cardRef.current) {
+        const cr = cardRef.current.getBoundingClientRect();
+        if (cr.width > 0 && cr.height > 0) {
+          setCardSize((prev) =>
+            Math.abs(prev.width - cr.width) > 2 || Math.abs(prev.height - cr.height) > 2
+              ? { width: cr.width, height: cr.height }
+              : prev
+          );
+        }
+      }
+      const el = findVisibleTarget();
+      if (!el) {
+        setTargetRect(null);
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const pad = 8;
+      const top = Math.max(4, r.top - pad);
+      const left = Math.max(4, r.left - pad);
+      const width = Math.min(window.innerWidth - left - 4, r.width + pad * 2);
+      const height = Math.min(window.innerHeight - top - 4, r.height + pad * 2);
+      setTargetRect({ top, left, width, height });
+    };
+
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      const el = findVisibleTarget();
+      if (el) {
+        const r = el.getBoundingClientRect();
+        const outOfView = r.top < 64 || r.bottom > window.innerHeight - 24;
+        if (outOfView) {
+          try {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          } catch {
+            el.scrollIntoView();
+          }
+        }
+      }
+      raf2 = requestAnimationFrame(measure);
+    });
+
+    const t1 = setTimeout(measure, 160);
+    const t2 = setTimeout(measure, 380);
+    window.addEventListener('resize', measure);
+    window.addEventListener('scroll', measure, true);
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(measure);
+      const el = findVisibleTarget();
+      if (el) ro.observe(el);
+      if (cardRef.current) ro.observe(cardRef.current);
+    }
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      clearTimeout(t1);
+      clearTimeout(t2);
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('scroll', measure, true);
+      if (ro) ro.disconnect();
+    };
+  }, [open, pausedByOverlay, step.target, step.fallbackTarget, stepIndex]);
+
+  // Trigger cursor click bounce + ripple ring when entering a click phase
+  useEffect(() => {
+    if (!open || pausedByOverlay) return undefined;
+    const activePhase = step.phases[phaseIndex];
+    if (!activePhase?.click) return undefined;
+    const key = `${step.id}-${phaseIndex}-${Date.now()}`;
+    setIsClicking(true);
+    setRipple({ key, x: activePhase.cursor.x, y: activePhase.cursor.y });
+    if (clickTimerRef.current) clearTimeout(clickTimerRef.current);
+    clickTimerRef.current = setTimeout(() => {
+      setIsClicking(false);
+    }, 220);
+    return undefined;
+  }, [open, pausedByOverlay, step.id, step.phases, phaseIndex]);
+
+  // Smooth 60fps progress bar + phase scheduler (pauses cleanly when paused or hidden behind update modal)
+  useEffect(() => {
+    if (!open || pausedByOverlay || !autoPlay || finished) return undefined;
+
+    lastFrameRef.current = performance.now();
+    let rafId = 0;
+
+    const tick = (now) => {
+      const dt = Math.min(120, Math.max(0, now - lastFrameRef.current));
+      lastFrameRef.current = now;
+      elapsedRef.current += dt;
+
+      const dur = step.durationMs || 6500;
+      const pct = Math.min(100, (elapsedRef.current / dur) * 100);
+      if (progressBarRef.current) {
+        progressBarRef.current.style.width = `${pct.toFixed(2)}%`;
+      }
+
+      const nextPhase = getActivePhaseIndex(step.phases, elapsedRef.current);
+      if (nextPhase !== lastPhaseRef.current) {
+        lastPhaseRef.current = nextPhase;
+        setPhaseIndex(nextPhase);
+      }
+
+      if (step.id === 'secuid' && elapsedRef.current <= 1550) {
+        const chars = Math.min(
+          TYPED_DEMO_URL.length,
+          Math.floor((elapsedRef.current / 1400) * TYPED_DEMO_URL.length)
+        );
+        setTypedLen((prev) => (prev === chars ? prev : chars));
+      }
+
+      if (elapsedRef.current >= dur) {
+        if (stepIndex < TUTORIAL_STEPS.length - 1) {
+          elapsedRef.current = 0;
+          lastPhaseRef.current = -1;
+          setPhaseIndex(0);
+          setTypedLen(0);
+          setStepIndex((prev) => clampStepIndex(prev + 1));
+          return;
+        }
+        setFinished(true);
+        setAutoPlay(false);
+        return;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [open, pausedByOverlay, autoPlay, finished, step, stepIndex]);
+
+  // Keyboard shortcuts: Left / Right / Space / Escape
+  useEffect(() => {
+    if (!open || pausedByOverlay) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleClose(false);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (stepIndex < TUTORIAL_STEPS.length - 1) goToStep(stepIndex + 1);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (stepIndex > 0) goToStep(stepIndex - 1);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (finished) {
+          goToStep(0);
+          setAutoPlay(true);
+        } else {
+          setAutoPlay((v) => !v);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, pausedByOverlay, stepIndex, finished, goToStep, handleClose]);
+
+  const popover = useMemo(
+    () =>
+      computePopoverLayout({
+        targetRect,
+        viewport,
+        cardWidth: 452,
+        cardHeight: cardSize.height || 486,
+        padding: 14,
+        gap: 14,
+      }),
+    [targetRect, viewport, cardSize.height]
+  );
+
+  if (!open || pausedByOverlay) return null;
+
+  const activePhase = step.phases[phaseIndex] || step.phases[0];
+  const stepDone = Boolean(completionMap[step.id]);
+  const completedCount = Object.values(completionMap).filter(Boolean).length;
+
+  const renderScene = () => {
+    switch (step.id) {
+      case 'env':
+        return <EnvScene phase={phaseIndex} />;
+      case 'profiles':
+        return <ProfilesScene phase={phaseIndex} />;
+      case 'collector':
+        return <CollectorScene phase={phaseIndex} />;
+      case 'secuid':
+        return <SecUidScene phase={phaseIndex} typedLen={typedLen} />;
+      case 'backlog':
+        return <BacklogScene phase={phaseIndex} />;
+      case 'engine':
+        return <EngineScene phase={phaseIndex} />;
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[55]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`新手引导教程：${step.title}`}
+    >
+      {/* Click-blocking backdrop (transparent when spotlight box-shadow provides dimming) */}
+      <div
+        className="fixed inset-0"
+        style={{
+          background: targetRect ? 'transparent' : 'rgba(13, 15, 14, 0.56)',
+        }}
+      />
+
+      {/* Animated Spotlight Cutout over Real App Element */}
+      {targetRect && (
+        <>
+          <div
+            className="t2y-tour-spotlight"
+            style={{
+              top: `${targetRect.top}px`,
+              left: `${targetRect.left}px`,
+              width: `${targetRect.width}px`,
+              height: `${targetRect.height}px`,
+            }}
+          />
+          <div
+            className="fixed z-[56] pointer-events-none px-2.5 py-1 rounded-full bg-[#151816]/90 text-white text-[11px] font-medium border border-white/20 shadow-md flex items-center gap-1.5 whitespace-nowrap"
+            style={{
+              top: `${targetRect.top > 40 ? targetRect.top - 32 : targetRect.top + targetRect.height + 8}px`,
+              left: `${Math.max(12, Math.min(viewport.width - 210, targetRect.left))}px`,
+            }}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[#60a5fa]" />
+            <span>
+              当前页面：{step.tabLabel} · 步骤 {step.num}/6
+            </span>
+          </div>
+        </>
+      )}
+
+      {/* Floating Tour Card */}
+      <div
+        ref={cardRef}
+        className="t2y-tour-card z-[58] overflow-hidden flex flex-col max-h-[calc(100vh-24px)]"
+        style={{
+          top: `${popover.top}px`,
+          left: `${popover.left}px`,
+          width: `${popover.width}px`,
+        }}
+      >
+        {/* Top Bar */}
+        <div className="px-4 py-3 border-b border-[var(--line)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-6 h-6 rounded-[6px] bg-[var(--blue-bg)] text-[var(--blue)] flex items-center justify-center shrink-0">
+              <Sparkles className="w-3.5 h-3.5" />
+            </span>
+            <span className="t2y-mono text-[11.5px] font-bold text-[var(--text)]">
+              {step.num} / {TUTORIAL_STEPS.length}
+            </span>
+            <span className="chip chip-blue">{step.badge}</span>
+            {stepDone && (
+              <span className="chip chip-green">
+                <Check className="w-3 h-3" />
+                已完成
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="t2y-mono text-[10.5px] text-[var(--subtle)] hidden sm:inline">
+              就绪 {completedCount}/6
+            </span>
+            <button
+              type="button"
+              onClick={() => handleClose(false)}
+              className="icon-btn"
+              aria-label="关闭教程"
+              title="关闭教程（Esc）"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable Body */}
+        <div className="p-4 space-y-3.5 overflow-y-auto">
+          {/* Interactive Stepper Pills */}
+          <div className="grid grid-cols-6 gap-1.5" aria-label="教程步骤导航">
+            {TUTORIAL_STEPS.map((item, idx) => {
+              const active = idx === stepIndex;
+              const done = Boolean(completionMap[item.id]);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => goToStep(idx)}
+                  title={`第 ${item.num} 步：${item.title}`}
+                  className={`group flex flex-col items-center gap-1 py-1 px-1 rounded-[6px] border text-[10px] transition-all cursor-pointer ${
+                    active
+                      ? 'border-[var(--blue)] bg-[var(--blue-bg)] text-[var(--blue)] font-semibold'
+                      : done
+                      ? 'border-[var(--line)] bg-[var(--soft)] text-[var(--green)] hover:border-[var(--line-strong)]'
+                      : 'border-transparent bg-[var(--soft)] text-[var(--muted)] hover:border-[var(--line)] hover:text-[var(--text)]'
+                  }`}
+                >
+                  <span className="t2y-mono leading-none flex items-center gap-0.5">
+                    {done && !active ? <Check className="w-2.5 h-2.5" /> : `0${item.num}`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Animated Miniature UI Stage */}
+          <div className="t2y-tour-stage">
+            {/* Mini Window Chrome */}
+            <div className="h-[26px] px-2.5 border-b border-[var(--line)] bg-[var(--soft)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-[#e57373]/70 shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-[#f5c26b]/75 shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-[#7bc98d]/75 shrink-0" />
+                <span className="text-[10px] text-[var(--muted)] truncate ml-1">
+                  {step.stageTitle}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  resetStepAnimation();
+                  setAutoPlay(true);
+                }}
+                className="inline-flex items-center gap-0.5 text-[9.5px] text-[var(--muted)] hover:text-[var(--text)] shrink-0 cursor-pointer"
+                title="重播本步动画"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                重播
+              </button>
+            </div>
+
+            {/* Scene Canvas + Simulated Cursor */}
+            <div className="relative h-[132px]" aria-hidden="true">
+              {renderScene()}
+              {ripple && (
+                <div
+                  key={ripple.key}
+                  className="t2y-tour-ripple"
+                  style={{ left: `${ripple.x}%`, top: `${ripple.y}%` }}
+                />
+              )}
+              <PointerCursor
+                x={activePhase.cursor.x}
+                y={activePhase.cursor.y}
+                clicking={isClicking}
+              />
+            </div>
+
+            {/* Live Action Caption Bar */}
+            <div className="h-[28px] px-2.5 border-t border-[var(--line)] bg-[var(--surface)]/95 flex items-center justify-between gap-2 text-[10.5px]">
+              <span className="truncate font-medium text-[var(--text)]">
+                {activePhase.caption}
+              </span>
+              <span className="t2y-mono text-[9.5px] text-[var(--subtle)] shrink-0">
+                {finished ? '演示完成' : autoPlay ? '自动演示中' : '已暂停'}
+              </span>
+            </div>
+
+            {/* Smooth 60fps Step Progress Line */}
+            <div className="absolute bottom-0 inset-x-0 h-[2.5px] bg-[var(--hover)]">
+              <div
+                ref={progressBarRef}
+                className="h-full bg-[var(--blue)]"
+                style={{ width: finished ? '100%' : '0%' }}
+              />
+            </div>
+          </div>
+
+          {/* Step Copy & Key Action Bullets */}
+          <div className="space-y-2">
+            <h3 className="text-[16px] font-bold tracking-tight leading-snug">{step.title}</h3>
+            <p className="text-[12.5px] text-[var(--muted)] leading-relaxed">{step.summary}</p>
+            <ul className="space-y-1.5 pt-0.5">
+              {step.bullets.map((line, i) => (
+                <li
+                  key={i}
+                  className="flex items-start gap-2 text-[12px] text-[var(--text)] leading-snug"
+                >
+                  <span className="w-4 h-4 rounded-full bg-[var(--soft)] border border-[var(--line)] text-[var(--muted)] t2y-mono text-[10px] font-semibold flex items-center justify-center shrink-0 mt-0.5">
+                    {i + 1}
+                  </span>
+                  <span>{line}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+
+        {/* Footer Controls */}
+        <div className="px-4 py-3 border-t border-[var(--line)] bg-[var(--soft)]/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (finished) {
+                  goToStep(0);
+                  setAutoPlay(true);
+                } else {
+                  setAutoPlay((v) => !v);
+                }
+              }}
+              className="btn-secondary btn-compact"
+              title="播放 / 暂停（空格键）"
+            >
+              {finished ? (
+                <>
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重看全部
+                </>
+              ) : autoPlay ? (
+                <>
+                  <Pause className="w-3.5 h-3.5" />
+                  暂停
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  继续播放
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleClose(true)}
+              className="btn-ghost btn-compact"
+              title="关闭引导并停留在当前页面直接操作"
+            >
+              {isLastStep ? '跳过' : '停在此页操作'}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {stepIndex > 0 && (
+              <button
+                type="button"
+                onClick={() => goToStep(stepIndex - 1)}
+                className="btn-secondary btn-compact"
+                title="上一步（←）"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                上一步
+              </button>
+            )}
+            {isLastStep ? (
+              <button
+                type="button"
+                onClick={() => handleClose(true)}
+                className="btn-primary btn-compact"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                开始使用
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => goToStep(stepIndex + 1)}
+                className="btn-primary btn-compact"
+                title="下一步（→）"
+              >
+                下一步
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

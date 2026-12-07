@@ -992,11 +992,67 @@ async def _attach_heavy_resource_blocker(page: Any) -> None:
 
 _PAUSE_VIDEOS_JS = """() => {
   try {
-    document.querySelectorAll('video').forEach((v) => {
-      try { v.pause(); v.muted = true; } catch (_) {}
-    });
+    const silence = (el) => {
+      if (!el) return;
+      try {
+        el.muted = true;
+        el.defaultMuted = true;
+        el.volume = 0;
+        if (typeof el.pause === 'function') el.pause();
+      } catch (_) {}
+    };
+    document.querySelectorAll('video').forEach(silence);
+    document.querySelectorAll('audio').forEach(silence);
+    if (!window.__t2yMediaMuteGuard) {
+      window.__t2yMediaMuteGuard = true;
+      const isMedia = (t) => {
+        const tag = String((t && t.tagName) || '').toUpperCase();
+        return tag === 'VIDEO' || tag === 'AUDIO';
+      };
+      const onPlay = (ev) => {
+        const t = ev && ev.target;
+        if (isMedia(t)) silence(t);
+      };
+      const onVolume = (ev) => {
+        const t = ev && ev.target;
+        if (isMedia(t) && (!t.muted || t.volume > 0)) {
+          try { t.muted = true; t.volume = 0; } catch (_) {}
+        }
+      };
+      document.addEventListener('play', onPlay, true);
+      document.addEventListener('playing', onPlay, true);
+      document.addEventListener('volumechange', onVolume, true);
+    }
   } catch (_) {}
 }"""
+
+
+async def _attach_media_mute_init_script(page: Any) -> None:
+    """Install early capture-phase mute/pause guard for newly navigated collector tabs."""
+    if getattr(page, "_t2y_media_mute_init_attached", False):
+        return
+    init_fn = getattr(page, "add_init_script", None)
+    if not callable(init_fn):
+        return
+    try:
+        await init_fn(f"({_PAUSE_VIDEOS_JS})();")
+        try:
+            setattr(page, "_t2y_media_mute_init_attached", True)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+async def _silence_page_media(page: Any) -> None:
+    """Mute/pause existing media elements and attach the persistent in-page mute guard."""
+    eval_fn = getattr(page, "evaluate", None)
+    if not callable(eval_fn):
+        return
+    try:
+        await eval_fn(_PAUSE_VIDEOS_JS)
+    except Exception:
+        pass
 
 _COLLECTOR_STATE_JS = """() => {
   const fetchStr = (() => {
@@ -1457,6 +1513,7 @@ async def _acquire_warm_collector_tab(
                     except _TikTokPageBlocked:
                         await _safe_close_page(candidate)
                         raise
+                await _silence_page_media(candidate)
                 state["reused"] = True
                 return candidate, state
             await _safe_close_page(candidate)
@@ -1467,6 +1524,7 @@ async def _acquire_warm_collector_tab(
         page = await context.new_page()
         try:
             await _attach_heavy_resource_blocker(page)
+            await _attach_media_mute_init_script(page)
             target_url = str(landing_url or "https://www.tiktok.com/").strip() or "https://www.tiktok.com/"
             alt_url = str(fallback_url or "").strip()
             primary_note = ""
@@ -1555,10 +1613,10 @@ async def _acquire_warm_collector_tab(
             blocked = _check_tiktok_url_block(str(getattr(page, "url", "") or ""))
             if blocked is not None:
                 raise blocked
+            await _silence_page_media(page)
             eval_fn = getattr(page, "evaluate", None)
             if callable(eval_fn):
                 try:
-                    await eval_fn(_PAUSE_VIDEOS_JS)
                     await eval_fn("() => { window.__t2yCollectorTab = true; }")
                 except Exception:
                     pass
@@ -2365,6 +2423,7 @@ async def _resolve_sec_uids_via_cdp(
                     page.on("response", _on_resp)
                     try:
                         await _attach_heavy_resource_blocker(page)
+                        await _attach_media_mute_init_script(page)
                         await page.goto(
                             f"https://www.tiktok.com/@{uname}",
                             wait_until="domcontentloaded",
@@ -3199,6 +3258,7 @@ async def _extract_via_playwright_cdp_page(
 
         page.on("response", _on_response)
         await _attach_heavy_resource_blocker(page)
+        await _attach_media_mute_init_script(page)
         await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
         await _wait_for_tiktok_page_ready(page, captured_signal, timeout_seconds=ready_timeout)
         for _ in range(min(32, count // 15 + 3)):
@@ -3669,11 +3729,29 @@ def _download_via_playwright_cdp(
                             pass
 
                     page.on("response", _on_resp)
+                    await _attach_heavy_resource_blocker(page)
+                    await _attach_media_mute_init_script(page)
+
+                    async def _goto_with_blocker_fallback(target_url: str) -> None:
+                        try:
+                            await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                        except Exception as exc:
+                            if (
+                                "err_http_response_code_failure" in str(exc).lower()
+                                and getattr(page, "_t2y_resource_blocker_attached", False)
+                                and callable(getattr(page, "unroute", None))
+                                and not (cancel_event and cancel_event.is_set())
+                            ):
+                                await _detach_heavy_resource_blocker(page)
+                                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                            else:
+                                raise
+                        await _silence_page_media(page)
 
                     # 2a) Direct single-video URL (works even for older backlog videos far down the profile!)
                     if video_url and "/video/" in video_url:
                         try:
-                            await page.goto(video_url, wait_until="domcontentloaded", timeout=30000)
+                            await _goto_with_blocker_fallback(video_url)
                             html = await _wait_for_tiktok_page_ready(
                                 page, captured_signal, timeout_seconds=15.0, cancel_event=cancel_event
                             )
@@ -3695,7 +3773,7 @@ def _download_via_playwright_cdp(
                     if not found_urls and author:
                         captured_signal.clear()
                         probe_url = f"https://www.tiktok.com/@{author}"
-                        await page.goto(probe_url, wait_until="domcontentloaded", timeout=30000)
+                        await _goto_with_blocker_fallback(probe_url)
                         await _wait_for_tiktok_page_ready(page, captured_signal, cancel_event=cancel_event)
                         for step in range(20):
                             if found_urls:

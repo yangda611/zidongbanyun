@@ -480,7 +480,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <span className="t2y-mono">{total}</span> 条作品 · 点击视频封面或标题可预览与下载无水印 MP4，右上角勾选框用于批量操作
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0" data-tour="backlog-fetch">
           <input
             type="number"
             min="10"
