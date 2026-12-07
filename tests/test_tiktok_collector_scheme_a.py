@@ -1035,6 +1035,165 @@ def test_api_test_tiktok_access_port_validation_and_sample_username_sanitization
 
 
 # ---------------------------------------------------------------------------
+# 10. Cold-start direct profile landing, ERR_HTTP_RESPONSE_CODE_FAILURE & fallback UX
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_single_user_cold_start_lands_directly_on_profile_and_skips_homepage(monkeypatch):
+    blob = {
+        "__DEFAULT_SCOPE__": {
+            "webapp.user-detail": {
+                "userInfo": {
+                    "user": {"secUid": "SEC_SOUL", "uniqueId": "soulserenader", "nickname": "Soul"},
+                    "stats": {"videoCount": 18},
+                }
+            }
+        }
+    }
+    html = f'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{json.dumps(blob)}</script>'
+
+    # Even if msToken is short/not ready yet, single-user cold start returns immediately from landing HTML!
+    ctx = _FakeWarmContext(
+        cookie_factory=lambda: [{"name": "msToken", "value": "short", "domain": ".tiktok.com"}],
+        page_factory=lambda c, n: _FakeWarmPage(c, html_content=html),
+    )
+    _install_fake_playwright(monkeypatch, ctx)
+
+    async def fail_sleep(_):
+        pytest.fail("Single-user cold start with landing hydration must not block waiting for msToken")
+
+    monkeypatch.setattr(tiktok_service.asyncio, "sleep", fail_sleep)
+
+    diag: dict[str, Any] = {}
+    res = await tiktok_service.batch_fetch_sec_uids(
+        ["https://www.tiktok.com/@soulserenader"],
+        cdp_ws_endpoint="ws://127.0.0.1:9222/soul",
+        cdp_diagnostics=diag,
+    )
+    assert len(res) == 1
+    assert res[0]["status"] == "success"
+    assert res[0]["sec_uid"] == "SEC_SOUL"
+    assert res[0]["video_count"] == 18
+    assert diag.get("landing_hits") == 1
+    assert len(ctx.pages) == 1
+    assert ctx.pages[0].goto_calls == ["https://www.tiktok.com/@soulserenader"]
+    assert ctx.pages[0].fetch_urls == []
+    assert ctx.pages[0].tagged is True
+
+
+def test_access_probe_captures_http_403_on_err_http_response_code_failure_and_falls_back_to_profile(tmp_path, monkeypatch):
+    adapter = _MockBitAdapter(alive=["win_tt"], profiles=["win_tt"], default_headless=True)
+    app = create_app(data_dir=tmp_path, browser_adapter_factory=lambda s: adapter)
+
+    # Case A: Both "/" and "/@tiktok" throw ERR_HTTP_RESPONSE_CODE_FAILURE after HTTP 403 -> risk_control + HTTP 403 + profile_id
+    async def goto_403(pg, url):
+        for cb in list(pg.listeners.get("response", [])):
+            await cb(
+                SimpleNamespace(
+                    url=url,
+                    status=403,
+                    request=SimpleNamespace(resource_type="document"),
+                )
+            )
+        raise RuntimeError(f"Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at {url}")
+
+    _install_fake_playwright(
+        monkeypatch,
+        {"ws://127.0.0.1:9222/win_tt": _FakeWarmContext(page_factory=lambda c, n: _FakeWarmPage(c, goto_hook=goto_403))},
+    )
+    with TestClient(app) as client:
+        prof = client.post("/api/profiles", json={"browser_id": "win_tt", "name": "youtebe测试1"}).json()["profile"]
+        r = client.post("/api/settings/test-tiktok-access", json={"mode": "bitbrowser", "browser_id": "win_tt"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is False
+        assert body["category"] == "risk_control"
+        assert "403" in body["message"]
+        assert body["profile_id"] == prof["id"]
+        assert body["profile_name"] == "youtebe测试1"
+
+        # Case B: "/" throws ERR_HTTP_RESPONSE_CODE_FAILURE (403) while "/@tiktok" loads hydration successfully -> ok=True!
+        blob = {
+            "__DEFAULT_SCOPE__": {
+                "webapp.user-detail": {
+                    "userInfo": {
+                        "user": {"secUid": VALID_SEC_UID_64, "uniqueId": "tiktok"},
+                        "stats": {"videoCount": 99},
+                    }
+                }
+            }
+        }
+        profile_html = f'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{json.dumps(blob)}</script>'
+
+        async def goto_home_403_profile_ok(pg, url):
+            if url.rstrip("/") == "https://www.tiktok.com":
+                for cb in list(pg.listeners.get("response", [])):
+                    await cb(SimpleNamespace(url=url, status=403, request=SimpleNamespace(resource_type="document")))
+                raise RuntimeError(f"Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at {url}")
+            pg._html_content = profile_html
+
+        _install_fake_playwright(
+            monkeypatch,
+            {"ws://127.0.0.1:9222/win_tt": _FakeWarmContext(page_factory=lambda c, n: _FakeWarmPage(c, goto_hook=goto_home_403_profile_ok))},
+        )
+        r2 = client.post("/api/settings/test-tiktok-access", json={"mode": "bitbrowser", "browser_id": "win_tt"})
+        assert r2.status_code == 200
+        body2 = r2.json()
+        assert body2["ok"] is True
+        assert body2["sample_sec_uid_found"] is True
+        assert "403" in body2["message"]
+
+
+def test_http_fallback_error_preserves_cdp_reason_and_zero_success_logs_warn(tmp_path, monkeypatch):
+    adapter = _MockBitAdapter(alive=["w1"], profiles=["w1"], default_headless=True)
+    app = create_app(data_dir=tmp_path, browser_adapter_factory=lambda s: adapter)
+
+    async def timeout_goto(pg, url):
+        raise TimeoutError("Page.goto timeout 20000ms exceeded")
+
+    _install_fake_playwright(
+        monkeypatch,
+        {"ws://127.0.0.1:9222/w1": _FakeWarmContext(page_factory=lambda c, n: _FakeWarmPage(c, goto_hook=timeout_goto))},
+    )
+
+    monkeypatch.setattr(
+        tiktok_service,
+        "fetch_sec_uid_single",
+        lambda raw, **kw: {
+            "raw_input": raw,
+            "username": "soulserenader",
+            "status": "failed",
+            "error": tiktok_service._login_redirect_message(True),
+            "video_count": 0,
+            "sec_uid": "",
+            "display_name": "",
+            "avatar_url": "",
+        },
+    )
+
+    with TestClient(app) as client:
+        client.post("/api/profiles", json={"browser_id": "w1", "name": "youtebe测试1"})
+        client.put(
+            "/api/settings",
+            json={"tiktok_collector_browser_id": "w1", "proxy_url": "http://127.0.0.1:10808"},
+        )
+        r = client.post("/api/tiktok/secuid/batch", json={"inputs": ["@soulserenader"], "concurrency": 1})
+        assert r.status_code == 200
+        data = r.json()
+        assert data["success_count"] == 0
+        err_msg = data["items"][0]["error"]
+        assert "youtebe测试1" in err_msg
+        assert "超时" in err_msg
+        assert "保持比特浏览器采集窗口运行" not in err_msg
+
+        # 0 / 1 batch must NOT be logged at green SUCCESS level
+        recent_logs = app.state.ctx.log_bus.list_logs(limit=30)
+        done_logs = [e for e in recent_logs if "secUid 批量获取完成" in str(e.get("message") or "")]
+        assert done_logs and done_logs[-1]["level"].upper() == "WARN"
+
+
+
+# ---------------------------------------------------------------------------
 # 9. POST /api/settings/test-tiktok-access (BitBrowser + Proxy + credential masking)
 # ---------------------------------------------------------------------------
 

@@ -68,6 +68,8 @@ async def _call_batch_fetch_sec_uids(
     on_progress: Any = None,
     cdp_diagnostics: dict[str, Any] | None = None,
     defer_fallback_on_cdp_failure: bool = False,
+    collector_label: str = "",
+    on_fallback_start: Any = None,
 ) -> list[dict[str, Any]]:
     kwargs: dict[str, Any] = {
         "proxy_url": proxy_url,
@@ -86,6 +88,10 @@ async def _call_batch_fetch_sec_uids(
             kwargs["cdp_diagnostics"] = cdp_diagnostics
         if has_varkw or "defer_fallback_on_cdp_failure" in sig.parameters:
             kwargs["defer_fallback_on_cdp_failure"] = defer_fallback_on_cdp_failure
+        if collector_label and (has_varkw or "collector_label" in sig.parameters):
+            kwargs["collector_label"] = collector_label
+        if on_fallback_start is not None and (has_varkw or "on_fallback_start" in sig.parameters):
+            kwargs["on_fallback_start"] = on_fallback_start
     except (TypeError, ValueError):
         pass
     return await batch_fetch_sec_uids(cleaned, **kwargs)
@@ -101,15 +107,39 @@ async def _run_secuid_batch_with_cdp(
     concurrency: int,
     cancel_event: Any = None,
     on_progress: Any = None,
+    on_stage: Any = None,
 ) -> list[dict[str, Any]]:
     """Run batch secUid resolution through BitBrowser CDP with bounded auto failover (max 2 windows)."""
     preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
-    candidate_ids = [str(p["browser_id"]).strip() for p in ctx.db.list_profiles() if p.get("browser_id")]
+    profiles = ctx.db.list_profiles()
+    profile_names = {
+        str(p.get("browser_id") or "").strip(): str(p.get("name") or "").strip()
+        for p in profiles
+        if p.get("browser_id")
+    }
+    profile_ids = {
+        str(p.get("browser_id") or "").strip(): int(p["id"])
+        for p in profiles
+        if p.get("browser_id") and p.get("id") is not None
+    }
+    candidate_ids = [str(p["browser_id"]).strip() for p in profiles if p.get("browser_id")]
     max_windows = 1 if preferred_bid else 2
     tried_bids: set[str] = set()
     deferred_from_attempt0 = False
     preserved_results: dict[int, dict[str, Any]] = {}
     last_results: list[dict[str, Any]] = []
+    fb_label = f"全局代理 {mask_proxy_url(effective_proxy)}" if effective_proxy else "直连 HTTP"
+
+    def _win_label(bid: str) -> str:
+        name = profile_names.get(bid, "")
+        return name or (bid[:8] if bid else "自动")
+
+    def _stage(msg: str | None = None, **extra: Any) -> None:
+        if on_stage is not None:
+            try:
+                on_stage(msg, **extra)
+            except Exception:
+                pass
 
     def _merge_results(subset_indices: list[int], subset_res: list[dict[str, Any]]) -> list[dict[str, Any]]:
         merged: list[dict[str, Any] | None] = [None] * len(cleaned)
@@ -134,13 +164,30 @@ async def _run_secuid_batch_with_cdp(
             else None
         )
         selected_bid = ""
+        cdp_connect_err = ""
 
         def _on_sel(bid: str) -> None:
             nonlocal selected_bid
             selected_bid = bid
 
+        def _on_cdp_err(msg: str) -> None:
+            nonlocal cdp_connect_err
+            cdp_connect_err = msg
+            ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid")
+
         diag: dict[str, Any] = {}
         can_failover = (not preferred_bid) and (attempt + 1 < max_windows)
+
+        if attempt == 0:
+            target_hint = f" [{_win_label(preferred_bid)}]" if preferred_bid else ""
+            _stage(
+                f"正在连接比特浏览器{target_hint}…",
+                channel_label=f"比特浏览器 · {_win_label(preferred_bid)}" if preferred_bid else "比特浏览器 · 自动",
+                collector_browser_id=preferred_bid,
+                collector_profile_id=profile_ids.get(preferred_bid),
+            )
+        else:
+            _stage("正在切换至备用比特浏览器采集窗口…")
 
         async with open_bitbrowser_cdp_session(
             ctx.get_browser_adapter(),
@@ -149,12 +196,16 @@ async def _run_secuid_batch_with_cdp(
             exclude_browser_ids=tried_bids,
             cancel_event=cancel_event,
             on_selected=_on_sel,
-            on_error=lambda msg: ctx.log_bus.warn(
-                f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="secuid"
-            ),
+            on_error=_on_cdp_err,
         ) as cdp_ws:
             if not cdp_ws:
                 if attempt == 0 or deferred_from_attempt0:
+                    warn_text = (
+                        f"比特浏览器暂不可用（{cdp_connect_err}），已回退 {fb_label}"
+                        if cdp_connect_err
+                        else f"未获取到可用比特浏览器窗口，已回退 {fb_label}"
+                    )
+                    _stage(f"正在通过 {fb_label} 解析…", channel_label=fb_label, cdp_warning=warn_text)
                     sub_res = await _call_batch_fetch_sec_uids(
                         active_inputs,
                         proxy_url=effective_proxy,
@@ -169,13 +220,36 @@ async def _run_secuid_batch_with_cdp(
 
             if selected_bid:
                 tried_bids.add(selected_bid)
+            win_name = _win_label(selected_bid)
+            win_pid = profile_ids.get(selected_bid)
             if attempt == 0:
-                label = f"（专用窗口 {selected_bid[:8]}）" if preferred_bid and selected_bid else ""
+                label = f"（专用窗口 {win_name} / {selected_bid[:8]}）" if preferred_bid and selected_bid else ""
                 ctx.log_bus.info(f"已接入比特浏览器通道加速解析 TikTok 主页{label}", module="secuid")
+                _stage(
+                    f"已接入比特浏览器 [{win_name}]，正在打开采集页并解析…",
+                    channel_label=f"比特浏览器 · {win_name}",
+                    collector_browser_id=selected_bid,
+                    collector_profile_id=win_pid,
+                )
             else:
                 ctx.log_bus.info(
-                    f"已自动切换至备用比特浏览器采集窗口 ({selected_bid[:8]}) 重试解析",
+                    f"已自动切换至备用比特浏览器采集窗口 ({win_name} / {selected_bid[:8]}) 重试解析",
                     module="secuid",
+                )
+                _stage(
+                    f"已切换至备用窗口 [{win_name}]，正在重试解析…",
+                    channel_label=f"比特浏览器 · {win_name}",
+                    collector_browser_id=selected_bid,
+                    collector_profile_id=win_pid,
+                )
+
+            def _on_fb_start(reason_short: str, *, _wn: str = win_name, _bid: str = selected_bid, _pid: int | None = win_pid) -> None:
+                warn_msg = f"比特浏览器 [{_wn}] 未成功（{reason_short}），已回退 {fb_label}"
+                _stage(
+                    f"比特浏览器 [{_wn}] {reason_short}，正在回退 {fb_label}…",
+                    collector_browser_id=_bid,
+                    collector_profile_id=_pid,
+                    cdp_warning=warn_msg,
                 )
 
             defer_now = bool(can_failover and selected_bid)
@@ -189,6 +263,8 @@ async def _run_secuid_batch_with_cdp(
                 on_progress=mapped_progress,
                 cdp_diagnostics=diag,
                 defer_fallback_on_cdp_failure=defer_now,
+                collector_label=win_name,
+                on_fallback_start=_on_fb_start,
             )
             last_results = _merge_results(active_indices, sub_res)
 
@@ -203,13 +279,20 @@ async def _run_secuid_batch_with_cdp(
             return last_results
 
         if outcome in ("risk_control", "network_error") and selected_bid:
-            err_hint = str(diag.get("error") or outcome)
+            err_hint = str(diag.get("error") or diag.get("warm_error") or outcome)
             cool_sec = mark_collector_profile_cooldown(selected_bid, err_hint, category=outcome)
+            win_name = _win_label(selected_bid)
             if preferred_bid:
-                ctx.log_bus.warn(
-                    f"专用采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if outcome == 'risk_control' else '超时'}：{err_hint}。"
-                    "请检查该窗口代理节点、手动过一次滑块，或在该窗口登录 1 个 TikTok 小号（全局共用）。",
-                    module="secuid",
+                warn_line = (
+                    f"专用采集窗口 [{win_name}] ({selected_bid[:8]}) 触发"
+                    f"{'风控/拒绝' if outcome == 'risk_control' else '超时/连接异常'}：{err_hint}。"
+                    "请点击「打开采集窗口」检查该窗口代理节点、过滑块或登录 1 个 TikTok 小号（全局共用）。"
+                )
+                ctx.log_bus.warn(warn_line, module="secuid")
+                _stage(
+                    cdp_warning=warn_line,
+                    collector_browser_id=selected_bid,
+                    collector_profile_id=profile_ids.get(selected_bid),
                 )
                 return last_results
             if can_failover:
@@ -218,7 +301,8 @@ async def _run_secuid_batch_with_cdp(
                         preserved_results[active_indices[sub_i]] = sub_res[sub_i]
                 deferred_from_attempt0 = defer_now
                 ctx.log_bus.warn(
-                    f"采集窗口 ({selected_bid[:8]}) 触发{'风控/验证' if outcome == 'risk_control' else '超时'}，"
+                    f"采集窗口 [{win_name}] ({selected_bid[:8]}) 触发"
+                    f"{'风控/拒绝' if outcome == 'risk_control' else '超时'}，"
                     f"已冷却 {int(cool_sec)}s 并尝试切换下一个可用窗口",
                     module="secuid",
                 )
@@ -287,10 +371,11 @@ async def resolve_sec_uids(
         )
 
     ok_cnt = sum(1 for r in results if r["status"] == "success")
-    ctx.log_bus.success(
-        f"secUid 批量获取完成：成功 {ok_cnt} / 总计 {len(results)}",
-        module="secuid",
-    )
+    summary_line = f"secUid 批量获取完成：成功 {ok_cnt} / 总计 {len(results)}"
+    if ok_cnt == len(results) and len(results) > 0:
+        ctx.log_bus.success(summary_line, module="secuid")
+    else:
+        ctx.log_bus.warn(summary_line, module="secuid")
     return {"items": results, "success_count": ok_cnt, "total": len(results)}
 
 
@@ -342,6 +427,10 @@ async def create_secuid_job(
         snap = ctx.secuid_jobs.update_item(job_id, idx, item_result)
         _emit_progress(snap)
 
+    def _on_stage(msg: str | None = None, **extra: Any) -> None:
+        snap = ctx.secuid_jobs.set_stage(job_id, msg, **extra)
+        _emit_progress(snap)
+
     async def _run_job() -> None:
         try:
             running_snap = ctx.secuid_jobs.mark_items_running(job_id)
@@ -350,6 +439,10 @@ async def create_secuid_job(
                 return
 
             if proxy_mode == "override":
+                _on_stage(
+                    f"正在通过临时代理 {proxy_display} 解析（已跳过比特浏览器）…",
+                    channel_label=f"临时代理 · {proxy_display}",
+                )
                 results = await _call_batch_fetch_sec_uids(
                     cleaned,
                     proxy_url=effective_proxy,
@@ -369,15 +462,19 @@ async def create_secuid_job(
                     concurrency=payload.concurrency,
                     cancel_event=cancel_event,
                     on_progress=_on_item_progress,
+                    on_stage=_on_stage,
                 )
 
             final_snap = ctx.secuid_jobs.complete_job(job_id, results)
             if final_snap is not None:
                 _emit_progress(final_snap)
-                ctx.log_bus.success(
-                    f"secUid 批量获取完成 [{job_id}]：成功 {final_snap['success_count']} / 总计 {final_snap['total']}",
-                    module="secuid",
+                done_line = (
+                    f"secUid 批量获取完成 [{job_id}]：成功 {final_snap['success_count']} / 总计 {final_snap['total']}"
                 )
+                if final_snap["success_count"] == final_snap["total"] and final_snap["total"] > 0:
+                    ctx.log_bus.success(done_line, module="secuid")
+                else:
+                    ctx.log_bus.warn(done_line, module="secuid")
         except asyncio.CancelledError:
             snap, transitioned = ctx.secuid_jobs.cancel_job(job_id, error_msg="已手动取消")
             if transitioned and snap is not None:

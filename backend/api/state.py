@@ -53,6 +53,11 @@ class _SecUidJob:
     created_at: str = ""
     updated_at: str = ""
     finished_at: str | None = None
+    stage_message: str = ""
+    channel_label: str = ""
+    collector_browser_id: str = ""
+    collector_profile_id: int | None = None
+    cdp_warning: str = ""
     items: list[dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     task: asyncio.Task[Any] | None = None
@@ -92,6 +97,11 @@ class SecUidJobManager:
             "created_at": job.created_at,
             "updated_at": job.updated_at,
             "finished_at": job.finished_at,
+            "stage_message": job.stage_message,
+            "channel_label": job.channel_label,
+            "collector_browser_id": job.collector_browser_id,
+            "collector_profile_id": job.collector_profile_id,
+            "cdp_warning": job.cdp_warning,
             "items": items,
         }
 
@@ -196,6 +206,42 @@ class SecUidJobManager:
             job.updated_at = utc_now_iso()
             return self._snapshot_locked(job)
 
+    def set_stage(
+        self,
+        job_id: str,
+        stage_message: str | None = None,
+        *,
+        channel_label: str | None = None,
+        collector_browser_id: str | None = None,
+        collector_profile_id: int | None = None,
+        cdp_warning: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status != "running" or job.cancel_event.is_set():
+                return None
+            changed = False
+            if stage_message is not None and job.stage_message != stage_message:
+                job.stage_message = stage_message
+                changed = True
+            if channel_label is not None and job.channel_label != channel_label:
+                job.channel_label = channel_label
+                changed = True
+            if collector_browser_id is not None and job.collector_browser_id != collector_browser_id:
+                job.collector_browser_id = collector_browser_id
+                changed = True
+            if collector_profile_id is not None and job.collector_profile_id != collector_profile_id:
+                job.collector_profile_id = collector_profile_id
+                changed = True
+            if cdp_warning is not None and job.cdp_warning != cdp_warning:
+                job.cdp_warning = cdp_warning
+                changed = True
+            if not changed:
+                return None
+            job.seq += 1
+            job.updated_at = utc_now_iso()
+            return self._snapshot_locked(job)
+
     def update_item(self, job_id: str, idx: int, item_result: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -254,6 +300,7 @@ class SecUidJobManager:
                     item["error"] = fallback_error or "解析未返回结果"
             now = utc_now_iso()
             job.status = "completed"
+            job.stage_message = ""
             job.finished_at = now
             job.updated_at = now
             job.seq += 1

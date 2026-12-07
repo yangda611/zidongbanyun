@@ -901,6 +901,7 @@ _CDP_NETWORK_ERROR_MARKERS = (
     "超时",
     "timeout",
     "timed_out",
+    "err_http_response_code_failure",
     "err_proxy_",
     "err_tunnel_",
     "err_connection_",
@@ -1225,6 +1226,169 @@ async def _safe_close_page(page: Any) -> None:
             pass
 
 
+def _summarize_cdp_failure_short(cdp_diag: Mapping[str, Any] | None) -> str:
+    """Return a concise single-line reason why BitBrowser CDP did not resolve an item."""
+    if not cdp_diag:
+        return "未返回有效数据"
+    status = cdp_diag.get("http_status")
+    raw = str(cdp_diag.get("error") or cdp_diag.get("warm_error") or "").strip()
+    low = raw.lower()
+    if "err_http_response_code_failure" in low:
+        return f"HTTP {status} 拒绝/错误" if status else "返回 HTTP 错误码 (ERR_HTTP_RESPONSE_CODE_FAILURE)"
+    if status and int(status) >= 400:
+        return f"HTTP {int(status)}"
+    if "超时" in raw or "timeout" in low or "timed_out" in low:
+        return "页面加载超时"
+    if "验证码" in raw or "captcha" in low:
+        return "触发滑块验证码"
+    if "登录" in raw or "/login" in low:
+        return "窗口代理触发强制登录"
+    if raw:
+        first_line = raw.splitlines()[0].strip()
+        return first_line[:90] + ("…" if len(first_line) > 90 else "")
+    return "未返回有效数据"
+
+
+def _format_http_fallback_error(
+    http_error: str,
+    cdp_diag: Mapping[str, Any] | None,
+    *,
+    norm_proxy: str = "",
+    collector_label: str = "",
+) -> str:
+    """Clarify that BitBrowser already ran and fell back to HTTP, stripping misleading 'keep BitBrowser running' hints."""
+    cdp_short = _summarize_cdp_failure_short(cdp_diag)
+    win_tag = f"比特浏览器[{collector_label}]" if collector_label else "比特浏览器采集窗口"
+    fb_tag = f"全局代理({mask_proxy_url(norm_proxy)})" if norm_proxy else "直连 HTTP"
+    cleaned_err = str(http_error or "无法获取 secUid").strip()
+    cleaned_err = cleaned_err.replace(
+        "（请更换更干净的代理节点、保持比特浏览器采集窗口运行，或在设置中配置 Cookie）",
+        "（建议打开采集窗口检查节点、更换更干净代理或在窗口内登 1 个小号）",
+    )
+    cleaned_err = cleaned_err.replace(
+        "（请保持比特浏览器运行以自动借用访客会话，或在设置中配置代理/Cookie）",
+        "（建议打开采集窗口检查节点、配置可用代理或在窗口内登 1 个小号）",
+    )
+    cleaned_err = cleaned_err.replace(
+        "（可能触发 TikTok 风控，建议保持比特浏览器运行或配置代理/Cookie）",
+        "（可能触发 TikTok 风控，建议打开采集窗口检查节点或配置 Cookie）",
+    )
+    return f"{win_tag}失败（{cdp_short}）→ 已回退{fb_tag}仍失败：{cleaned_err}"
+
+
+async def _detach_heavy_resource_blocker(page: Any) -> None:
+    if not getattr(page, "_t2y_resource_blocker_attached", False):
+        return
+    unroute_fn = getattr(page, "unroute", None)
+    if callable(unroute_fn):
+        try:
+            await unroute_fn("**/*")
+        except Exception:
+            pass
+    try:
+        setattr(page, "_t2y_resource_blocker_attached", False)
+    except Exception:
+        pass
+
+
+async def _goto_tiktok_with_diagnostics(
+    page: Any,
+    url: str,
+    *,
+    timeout_ms: int = 20000,
+    capture_username: str = "",
+) -> dict[str, Any]:
+    """Navigate to a TikTok URL while capturing main-document HTTP status and optional user detail JSON."""
+    doc_status: int | None = None
+    captured_user: dict[str, Any] = {}
+    target_path = urlparse(url).path.rstrip("/") or "/"
+
+    async def _on_resp(resp: Any) -> None:
+        nonlocal doc_status
+        try:
+            rurl = str(getattr(resp, "url", "") or "")
+            status = _coerce_int(getattr(resp, "status", None))
+            req = getattr(resp, "request", None)
+            rtype = str(getattr(req, "resource_type", "") or "").lower() if req is not None else ""
+            if status is not None and _is_tiktok_hostname(rurl):
+                rpath = urlparse(rurl).path.rstrip("/") or "/"
+                if rtype == "document" or (doc_status is None and rpath == target_path):
+                    doc_status = status
+            if capture_username and "/api/user/detail/" in rurl and not captured_user:
+                data = await resp.json()
+                if isinstance(data, Mapping):
+                    out = classify_tiktok_outcome(payload=data, proxy_used=True)
+                    if out["category"] == "business_error":
+                        captured_user["error"] = out["message"]
+                        captured_user["_business_error"] = True
+                    else:
+                        parsed = _parse_user_detail_payload(data, capture_username)
+                        if parsed:
+                            captured_user.update(parsed)
+        except Exception:
+            pass
+
+    on_fn = getattr(page, "on", None)
+    rm_fn = getattr(page, "remove_listener", None)
+    attached = False
+    if callable(on_fn):
+        try:
+            on_fn("response", _on_resp)
+            attached = True
+        except Exception:
+            attached = False
+    try:
+        resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if resp is not None:
+            st = _coerce_int(getattr(resp, "status", None))
+            if st is not None:
+                doc_status = st
+        return {"ok": True, "status": doc_status, "error": "", "url": url, "captured_user": captured_user}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": doc_status,
+            "error": str(exc),
+            "url": url,
+            "captured_user": captured_user,
+        }
+    finally:
+        if attached and callable(rm_fn):
+            try:
+                rm_fn("response", _on_resp)
+            except Exception:
+                pass
+
+
+def _raise_navigation_failure(nav_res: Mapping[str, Any], *, primary_note: str = "") -> None:
+    status = _coerce_int(nav_res.get("status"))
+    err = str(nav_res.get("error") or "").strip()
+    url = str(nav_res.get("url") or "https://www.tiktok.com/")
+    prefix = f"{primary_note}；" if primary_note else ""
+    if status in _RISK_HTTP_STATUSES:
+        raise _TikTokPageBlocked(
+            f"{prefix}比特浏览器采集窗口访问 {url} 被 TikTok 拒绝 (HTTP {status})，可能是窗口代理 IP 触发风控或无头模式被拦截。",
+            reason=f"http_{status}",
+        )
+    if status == 407:
+        raise RuntimeError(
+            f"{prefix}比特浏览器窗口代理认证失败 (HTTP 407)，请检查该窗口配置的代理账号与密码。"
+        )
+    if status in _NETWORK_HTTP_STATUSES:
+        raise RuntimeError(
+            f"{prefix}比特浏览器窗口代理或 TikTok 网关异常 (HTTP {status})，请检查该窗口代理节点。"
+        )
+    if "err_http_response_code_failure" in err.lower():
+        code_hint = f"HTTP {status}" if status else "常见为 HTTP 403/429 风控拒绝或代理返回 407/5xx"
+        raise _TikTokPageBlocked(
+            f"{prefix}比特浏览器采集窗口访问 {url} 返回错误状态码 (ERR_HTTP_RESPONSE_CODE_FAILURE，{code_hint})。",
+            reason=f"http_{status}" if status else "http_error_code",
+        )
+    if status is not None and status >= 400:
+        raise RuntimeError(f"{prefix}比特浏览器采集窗口访问 {url} 返回 HTTP {status}")
+    raise RuntimeError(f"{prefix}{err or f'访问 {url} 失败'}")
+
+
 async def _acquire_warm_collector_tab(
     context: Any,
     cdp_ws_endpoint: str,
@@ -1232,6 +1396,10 @@ async def _acquire_warm_collector_tab(
     ready_timeout: float = 15.0,
     nav_timeout_ms: int = 20000,
     cancel_event: threading.Event | None = None,
+    landing_url: str = "https://www.tiktok.com/",
+    fallback_url: str = "",
+    capture_username: str = "",
+    wait_for_sdk_when_captured: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Reuse or open one persistent tagged TikTok collector tab inside the Chromium context."""
     async with _hold_warm_tab_lock(cdp_ws_endpoint, cancel_event=cancel_event):
@@ -1299,11 +1467,88 @@ async def _acquire_warm_collector_tab(
         page = await context.new_page()
         try:
             await _attach_heavy_resource_blocker(page)
-            await page.goto(
-                "https://www.tiktok.com/",
-                wait_until="domcontentloaded",
-                timeout=nav_timeout_ms,
+            target_url = str(landing_url or "https://www.tiktok.com/").strip() or "https://www.tiktok.com/"
+            alt_url = str(fallback_url or "").strip()
+            primary_note = ""
+
+            nav_res = await _goto_tiktok_with_diagnostics(
+                page,
+                target_url,
+                timeout_ms=nav_timeout_ms,
+                capture_username=capture_username,
             )
+            is_http_code_err = (not nav_res["ok"]) and (
+                "err_http_response_code_failure" in str(nav_res.get("error") or "").lower()
+            )
+            # Retry once without CDP Fetch route interception in case BitBrowser/Chromium rejects it on main doc.
+            if (
+                is_http_code_err
+                and getattr(page, "_t2y_resource_blocker_attached", False)
+                and callable(getattr(page, "unroute", None))
+                and not (cancel_event and cancel_event.is_set())
+            ):
+                await _detach_heavy_resource_blocker(page)
+                retry_res = await _goto_tiktok_with_diagnostics(
+                    page,
+                    target_url,
+                    timeout_ms=nav_timeout_ms,
+                    capture_username=capture_username,
+                )
+                if retry_res["ok"]:
+                    nav_res = retry_res
+                elif retry_res.get("status") is not None:
+                    nav_res = retry_res
+
+            # If homepage returned an HTTP error code and a profile fallback URL is provided, try it directly.
+            if (
+                not nav_res["ok"]
+                and alt_url
+                and alt_url != target_url
+                and not (cancel_event and cancel_event.is_set())
+                and (
+                    "err_http_response_code_failure" in str(nav_res.get("error") or "").lower()
+                    or _coerce_int(nav_res.get("status")) in _RISK_HTTP_STATUSES
+                )
+            ):
+                st0 = _coerce_int(nav_res.get("status"))
+                primary_note = (
+                    f"首页 {target_url} 返回 HTTP {st0}"
+                    if st0 is not None
+                    else f"首页 {target_url} 返回 ERR_HTTP_RESPONSE_CODE_FAILURE"
+                )
+                nav_res = await _goto_tiktok_with_diagnostics(
+                    page,
+                    alt_url,
+                    timeout_ms=nav_timeout_ms,
+                    capture_username=capture_username,
+                )
+                if nav_res["ok"]:
+                    nav_res["used_fallback_url"] = alt_url
+
+            if not nav_res["ok"]:
+                _raise_navigation_failure(nav_res, primary_note=primary_note)
+
+            doc_status = _coerce_int(nav_res.get("status"))
+            if doc_status is not None and doc_status in _RISK_HTTP_STATUSES:
+                if alt_url and alt_url != nav_res.get("url") and not (cancel_event and cancel_event.is_set()):
+                    primary_note = f"首页 {target_url} 返回 HTTP {doc_status}"
+                    alt_res = await _goto_tiktok_with_diagnostics(
+                        page,
+                        alt_url,
+                        timeout_ms=nav_timeout_ms,
+                        capture_username=capture_username,
+                    )
+                    if not alt_res["ok"]:
+                        _raise_navigation_failure(alt_res, primary_note=primary_note)
+                    alt_status = _coerce_int(alt_res.get("status"))
+                    if alt_status is not None and alt_status in _RISK_HTTP_STATUSES:
+                        _raise_navigation_failure(alt_res, primary_note=primary_note)
+                    nav_res = alt_res
+                    nav_res["used_fallback_url"] = alt_url
+                    doc_status = alt_status
+                else:
+                    _raise_navigation_failure(nav_res, primary_note=primary_note)
+
             if cancel_event and cancel_event.is_set():
                 await _safe_close_page(page)
                 return None, {}
@@ -1317,16 +1562,53 @@ async def _acquire_warm_collector_tab(
                     await eval_fn("() => { window.__t2yCollectorTab = true; }")
                 except Exception:
                     pass
-            state = await _wait_for_tiktok_collector_ready(
-                page,
-                context,
-                timeout_seconds=ready_timeout,
-                cancel_event=cancel_event,
-            )
+
+            # Extract user directly from landing profile page when capture_username was requested.
+            landing_user: dict[str, Any] = dict(nav_res.get("captured_user") or {})
+            if capture_username and not landing_user:
+                content_fn = getattr(page, "content", None)
+                if callable(content_fn):
+                    try:
+                        raw_html = await asyncio.wait_for(content_fn(), timeout=4.0)
+                        if _TIKTOK_BLOCKED_HEADING.search(raw_html or ""):
+                            raise _TikTokPageBlocked(
+                                "TikTok 页面访问受限或账号已封禁，请在比特浏览器中检查。",
+                                reason="page_blocked",
+                            )
+                        if _is_captcha_html(raw_html or ""):
+                            raise _TikTokPageBlocked(
+                                "TikTok 弹出滑块/图形验证码，请在比特浏览器采集窗口中手动完成验证或更换更干净的代理节点后重试。",
+                                reason="captcha",
+                            )
+                        parsed_html = _parse_user_from_html(raw_html or "", structured_only=True)
+                        if parsed_html and parsed_html.get("sec_uid"):
+                            landing_user = parsed_html
+                    except _TikTokBusinessError as biz_exc:
+                        landing_user = {"error": str(biz_exc), "_business_error": True}
+                    except _TikTokPageBlocked:
+                        raise
+                    except Exception:
+                        pass
+
+            if landing_user and not wait_for_sdk_when_captured:
+                state = await _probe_collector_page_state(page, context)
+            else:
+                state = await _wait_for_tiktok_collector_ready(
+                    page,
+                    context,
+                    timeout_seconds=ready_timeout,
+                    cancel_event=cancel_event,
+                )
             if cancel_event and cancel_event.is_set():
                 await _safe_close_page(page)
                 return None, {}
             state["reused"] = False
+            state["http_status"] = doc_status
+            state["landing_url"] = str(nav_res.get("url") or target_url)
+            if primary_note:
+                state["primary_note"] = primary_note
+            if landing_user:
+                state["landing_user"] = landing_user
             return page, state
         except Exception:
             await _safe_close_page(page)
@@ -1403,6 +1685,11 @@ async def _in_page_tiktok_fetch_json(
         final_url=str(res.get("url") or ""),
         proxy_used=True,
     )
+    if outcome.get("reason") == "login_redirect":
+        outcome = {
+            **outcome,
+            "message": "比特浏览器采集窗口自身代理 IP 触发 TikTok 强制登录跳转（请点「打开采集窗口」更换更干净节点，或在该窗口登录 1 个 TikTok 小号）",
+        }
     return res, payload, outcome
 
 
@@ -1929,24 +2216,43 @@ async def _resolve_sec_uids_via_cdp(
         try:
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
 
-            # Primary Scheme A+ fast path: persistent warm single tab + in-page window.fetch JSON API
+            # Primary Scheme A+ fast path: persistent warm single tab + in-page window.fetch JSON API.
+            # On cold start, land directly on the first target profile URL so a 1-item batch finishes
+            # in a single navigation without detouring through the heavy For You homepage.
             if _context_supports_warm_collector(context):
+                first_uname = usernames[0]
                 try:
                     warm_page, warm_meta = await _acquire_warm_collector_tab(
                         context,
                         cdp_ws_endpoint,
-                        ready_timeout=15.0,
+                        ready_timeout=10.0 if len(usernames) == 1 else 15.0,
                         nav_timeout_ms=20000,
                         cancel_event=cancel_event,
+                        landing_url=f"https://www.tiktok.com/@{first_uname}",
+                        capture_username=first_uname,
+                        wait_for_sdk_when_captured=(len(usernames) > 1),
                     )
                     if diagnostics is not None and warm_meta:
                         diagnostics["ms_token_len"] = warm_meta.get("ms_token_len", 0)
                         diagnostics["ms_token_ok"] = bool(warm_meta.get("ms_token_ok"))
                         diagnostics["sdk_patched"] = bool(warm_meta.get("sdk_patched"))
                         diagnostics["tab_reused"] = bool(warm_meta.get("reused"))
-                    if warm_page is not None and not (cancel_event and cancel_event.is_set()):
+                        if warm_meta.get("http_status") is not None:
+                            diagnostics["http_status"] = warm_meta.get("http_status")
+
+                    landing_user = warm_meta.get("landing_user") if isinstance(warm_meta, Mapping) else None
+                    if isinstance(landing_user, Mapping) and (
+                        landing_user.get("sec_uid") or landing_user.get("error")
+                    ):
+                        clean_user = {k: v for k, v in landing_user.items() if not str(k).startswith("_")}
+                        _record(first_uname, clean_user)
+                        if diagnostics is not None and clean_user.get("sec_uid"):
+                            diagnostics["landing_hits"] = int(diagnostics.get("landing_hits", 0)) + 1
+
+                    to_fetch = [u for u in usernames if u not in resolved]
+                    if to_fetch and warm_page is not None and not (cancel_event and cancel_event.is_set()):
                         base_params = _build_page_base_params(warm_meta)
-                        fetch_sem = asyncio.Semaphore(max(1, min(int(concurrency), 3, len(usernames))))
+                        fetch_sem = asyncio.Semaphore(max(1, min(int(concurrency), 3, len(to_fetch))))
 
                         async def _fetch_one(uname: str) -> None:
                             nonlocal warm_network_failures, warm_risk_failures
@@ -1997,7 +2303,7 @@ async def _resolve_sec_uids_via_cdp(
                                 if cat == "network_error":
                                     warm_network_failures += 1
 
-                        await asyncio.gather(*(_fetch_one(u) for u in usernames))
+                        await asyncio.gather(*(_fetch_one(u) for u in to_fetch))
                 except _TikTokPageBlocked as exc:
                     hard_blocked_error = str(exc)
                     if diagnostics is not None:
@@ -2396,6 +2702,8 @@ async def batch_fetch_sec_uids(
     on_progress: Callable[[int, dict[str, Any]], None] | None = None,
     cdp_diagnostics: dict[str, Any] | None = None,
     defer_fallback_on_cdp_failure: bool = False,
+    collector_label: str = "",
+    on_fallback_start: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve multiple TikTok usernames/URLs into secUids (BitBrowser CDP primary when live, HTTP/DTK fallback)."""
     cleaned = [line.strip() for line in inputs if line and line.strip()]
@@ -2507,6 +2815,12 @@ async def batch_fetch_sec_uids(
     # Fallback pool (DTK signed API + HTML + yt-dlp) for any remaining unresolved items
     remaining_indices = [i for i in range(len(cleaned)) if results[i] is None]
     if remaining_indices:
+        cdp_attempted = bool(cdp_ws_endpoint)
+        if cdp_attempted and on_fallback_start is not None:
+            try:
+                on_fallback_start(_summarize_cdp_failure_short(diag))
+            except Exception:
+                pass
         workers = max(1, min(20, int(concurrency)))
 
         def _run_pool() -> dict[int, dict[str, Any]]:
@@ -2568,6 +2882,19 @@ async def batch_fetch_sec_uids(
                                 cleaned[idx],
                                 normalized[idx],
                                 sanitize_proxy_text(str(exc), norm_proxy),
+                            )
+                        if (
+                            cdp_attempted
+                            and res.get("status") == "failed"
+                            and res.get("error")
+                            and res.get("error") != "已取消"
+                        ):
+                            res = dict(res)
+                            res["error"] = _format_http_fallback_error(
+                                str(res["error"]),
+                                diag,
+                                norm_proxy=norm_proxy,
+                                collector_label=collector_label,
                             )
                         out[idx] = res
                         if on_progress:
@@ -2897,11 +3224,14 @@ async def _extract_via_warm_in_page_fetch(
     full-page navigation. Explicit business/risk blocks raise ``_TikTokBusinessError`` /
     ``_TikTokPageBlocked``.
     """
+    clean_u = (username or "").strip().lstrip("@")
     warm_page, warm_meta = await _acquire_warm_collector_tab(
         context,
         cdp_ws_endpoint,
         ready_timeout=15.0,
         nav_timeout_ms=20000,
+        landing_url="https://www.tiktok.com/",
+        fallback_url=f"https://www.tiktok.com/@{clean_u}" if clean_u else "",
     )
     if warm_page is None:
         return False, []
@@ -3880,6 +4210,9 @@ async def test_tiktok_collector_access(
         from playwright.async_api import async_playwright
 
         warm_meta: dict[str, Any] = {}
+        payload: Any = None
+        outcome: dict[str, str] = {"category": "unknown", "reason": "", "message": ""}
+        landing_parsed: dict[str, Any] | None = None
         try:
             async with async_playwright() as p:
                 browser = await p.chromium.connect_over_cdp(cdp_ws, timeout=20000)
@@ -3890,9 +4223,15 @@ async def test_tiktok_collector_access(
                         cdp_ws,
                         ready_timeout=ready_timeout,
                         nav_timeout_ms=20000,
+                        landing_url="https://www.tiktok.com/",
+                        fallback_url=f"https://www.tiktok.com/@{clean_sample}",
+                        capture_username=clean_sample,
                     )
                     if warm_page is None:
                         raise RuntimeError("无法创建 TikTok 常驻采集标签页")
+                    raw_landing_user = warm_meta.get("landing_user") if isinstance(warm_meta, Mapping) else None
+                    if isinstance(raw_landing_user, Mapping) and raw_landing_user.get("sec_uid"):
+                        landing_parsed = dict(raw_landing_user)
                     base_params = _build_page_base_params(warm_meta)
                     _, payload, outcome = await _in_page_tiktok_fetch_json(
                         warm_page,
@@ -3908,11 +4247,15 @@ async def test_tiktok_collector_access(
         except _TikTokPageBlocked as exc:
             ms = int((time.monotonic() - t0) * 1000)
             reason = getattr(exc, "reason", "") or "page_blocked"
-            advice = (
-                "请手动打开该采集窗口完成一次滑块验证，或更换更干净的海外代理节点。"
-                if reason == "captcha"
-                else "当前窗口 IP 被 TikTok 强制跳转登录页，建议更换更干净的代理节点，或仅在该采集窗口中登录 1 个 TikTok 小号（全局共用）。"
-            )
+            if reason == "captcha":
+                advice = "请点击「打开采集窗口」完成一次滑块验证，或更换更干净的海外代理节点。"
+            elif reason.startswith("http_"):
+                advice = (
+                    "该比特浏览器窗口绑定的代理 IP 被 TikTok 直接拒绝（或无头模式被拦截）。"
+                    "建议点「打开采集窗口」肉眼测试能否打开 tiktok.com，或尝试更换该窗口的代理节点 / 关闭无头静默运行 / 登录 1 个 TikTok 小号。"
+                )
+            else:
+                advice = "当前窗口代理 IP 被 TikTok 强制跳转登录页，建议更换更干净的代理节点，或点击「打开采集窗口」登录 1 个 TikTok 小号（全局共用）。"
             return {
                 "ok": False,
                 "mode_used": "bitbrowser",
@@ -3945,7 +4288,7 @@ async def test_tiktok_collector_access(
                 "sample_username": clean_sample,
                 "sample_sec_uid_found": False,
                 "message": f"比特浏览器采集探测失败: {sanitize_proxy_text(str(exc), proxy_url)}",
-                "advice": "请检查该比特浏览器窗口绑定的代理节点是否连通且延迟正常。",
+                "advice": "请点击「打开采集窗口」检查该窗口绑定的代理节点是否连通、是否支持访问 TikTok。",
             }
 
         ms = int((time.monotonic() - t0) * 1000)
@@ -3953,11 +4296,15 @@ async def test_tiktok_collector_access(
         ms_ok = bool(warm_meta.get("ms_token_ok"))
         sdk_patched = bool(warm_meta.get("sdk_patched"))
         has_ttwid = bool(warm_meta.get("has_ttwid"))
+        primary_note = str(warm_meta.get("primary_note") or "").strip()
         parsed = _parse_user_detail_payload(payload, clean_sample) if isinstance(payload, Mapping) else None
-        found_sec = bool(parsed and parsed.get("sec_uid"))
-        if outcome.get("category") == "ok" and found_sec:
+        in_page_ok = bool(outcome.get("category") == "ok" and parsed and parsed.get("sec_uid"))
+        found_sec = in_page_ok or bool(landing_parsed and landing_parsed.get("sec_uid"))
+        if found_sec:
             token_note = f"msToken={ms_len}位" if ms_len else "msToken=未检出"
             clear_collector_profile_cooldown(selected_bid or preferred_bid)
+            note_prefix = f"{primary_note}，但直开主页 " if primary_note else ""
+            via_note = "页内 API" if in_page_ok else "主页首屏"
             return {
                 "ok": True,
                 "mode_used": "bitbrowser",
@@ -3971,10 +4318,10 @@ async def test_tiktok_collector_access(
                 "has_ttwid": has_ttwid,
                 "sample_username": clean_sample,
                 "sample_sec_uid_found": True,
-                "message": f"比特浏览器采集通道就绪，已成功解析 @{clean_sample}（{token_note}，耗时 {ms}ms）",
+                "message": f"{note_prefix}比特浏览器采集通道就绪（{via_note}成功解析 @{clean_sample}，{token_note}，耗时 {ms}ms）",
                 "advice": "当前窗口可直接用于全局免登录批量解析与定时轮询。"
-                if ms_ok
-                else f"接口已正常返回，但当前 msToken 仅 {ms_len} 位（建议 ≥{MIN_TIKTOK_MSTOKEN_LENGTH} 位），若偶发空响应可重试一次。",
+                if (ms_ok and in_page_ok and not primary_note)
+                else "主页入口可用，冷启动会自动直开目标主页；若大批量解析偶发空响应可重试或更换更干净节点。",
             }
 
         cat = outcome.get("category") or "unknown"

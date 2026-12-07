@@ -224,6 +224,11 @@ async def test_tiktok_access(
         for p in profiles
         if p.get("browser_id")
     }
+    profile_ids = {
+        str(p.get("browser_id") or "").strip(): int(p["id"])
+        for p in profiles
+        if p.get("browser_id") and p.get("id") is not None
+    }
     candidate_ids = [str(p["browser_id"]).strip() for p in profiles if p.get("browser_id")]
 
     effective_bid = (
@@ -263,6 +268,7 @@ async def test_tiktok_access(
     )
     used_bid = str(res.get("browser_id") or "").strip()
     res["profile_name"] = profile_names.get(used_bid, "")
+    res["profile_id"] = profile_ids.get(used_bid)
 
     if res.get("ok"):
         ctx.log_bus.success(f"TikTok 采集通道检测通过: {res.get('message', '')}", module="settings")

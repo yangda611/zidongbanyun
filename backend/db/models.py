@@ -106,6 +106,11 @@ class SecUidJobSnapshot(BaseModel):
     created_at: str
     updated_at: str
     finished_at: str | None = None
+    stage_message: str = ""
+    channel_label: str = ""
+    collector_browser_id: str = ""
+    collector_profile_id: int | None = None
+    cdp_warning: str = ""
     items: list[SecUidJobItem]
 
 

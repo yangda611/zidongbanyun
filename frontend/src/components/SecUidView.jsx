@@ -78,6 +78,7 @@ export default function SecUidView({
   const [lastBoundInfo, setLastBoundInfo] = useState(null);
   const [testingAccess, setTestingAccess] = useState(false);
   const [accessProbe, setAccessProbe] = useState(null);
+  const [openingCollector, setOpeningCollector] = useState(false);
 
   const activeJobIdRef = useRef(null);
   const jobStateRef = useRef(null);
@@ -257,12 +258,25 @@ export default function SecUidView({
     [proxyOverride, settings?.proxy_url]
   );
   const globalProxyTip = maskProxyDisplay(settings?.proxy_url || '') || '直连';
+  const configuredCollectorBid = String(settings?.tiktok_collector_browser_id || '').trim();
+  const configuredCollectorProfile = useMemo(
+    () =>
+      configuredCollectorBid
+        ? profiles.find((p) => String(p.browser_id || '').trim() === configuredCollectorBid) || null
+        : null,
+    [configuredCollectorBid, profiles]
+  );
+  const primaryChannelLabel = configuredCollectorBid
+    ? `主通道 · 比特浏览器 (${
+        configuredCollectorProfile?.name || configuredCollectorBid.slice(0, 8)
+      })`
+    : '主通道 · 比特浏览器 (自动)';
   const proxyModeLabel =
     proxyInfo.mode === 'override'
-      ? `使用临时代理 · ${proxyInfo.display}`
+      ? `临时代理（跳过比特浏览器）· ${proxyInfo.display}`
       : proxyInfo.mode === 'global'
-      ? `使用全局代理 · ${proxyInfo.display}`
-      : '直连';
+      ? `备用代理 · ${proxyInfo.display}`
+      : '备用 · 直连';
 
   const handleCopyText = async (text, label) => {
     try {
@@ -299,6 +313,19 @@ export default function SecUidView({
     () => formatTikTokAccessProbe(accessProbe),
     [accessProbe]
   );
+
+  const handleOpenCollectorProfile = async (profileId) => {
+    if (!profileId || openingCollector) return;
+    setOpeningCollector(true);
+    try {
+      await api.openProfile(profileId);
+      notify('已打开可见采集窗口，请在窗口中测试访问 tiktok.com、过滑块或登录 1 个小号', 'info');
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setOpeningCollector(false);
+    }
+  };
 
   const handleBindToProfile = async () => {
     if (!targetProfileId) {
@@ -358,15 +385,19 @@ export default function SecUidView({
       {/* Batch Input Panel */}
       <section className="panel">
         <div className="panel-head">
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-[15px] font-semibold">批量输入</h2>
+            {proxyInfo.mode !== 'override' && (
+              <span
+                className="chip chip-blue t2y-mono"
+                title="优先使用比特浏览器常驻采集窗口（留空临时代理时生效）"
+              >
+                {primaryChannelLabel}
+              </span>
+            )}
             <span
               className={`chip t2y-mono ${
-                proxyInfo.mode === 'override'
-                  ? 'chip-amber'
-                  : proxyInfo.mode === 'global'
-                  ? 'chip-blue'
-                  : ''
+                proxyInfo.mode === 'override' ? 'chip-amber' : ''
               }`}
               title={proxyModeLabel}
             >
@@ -433,13 +464,25 @@ export default function SecUidView({
                   </p>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setAccessProbe(null)}
-                className="text-[11.5px] text-[var(--muted)] hover:text-[var(--text)] shrink-0"
-              >
-                收起
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {!formattedAccessProbe.ok && accessProbe?.profile_id && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCollectorProfile(accessProbe.profile_id)}
+                    disabled={openingCollector}
+                    className="btn-secondary btn-compact"
+                  >
+                    {openingCollector ? '打开中…' : '打开采集窗口'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAccessProbe(null)}
+                  className="text-[11.5px] text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  收起
+                </button>
+              </div>
             </div>
           )}
           <div className="space-y-1.5">
@@ -587,6 +630,11 @@ export default function SecUidView({
                 {summary.cancelledCount > 0 && (
                   <span className="text-[var(--amber)]">· 已取消 {summary.cancelledCount}</span>
                 )}
+                {running && jobState?.stage_message && (
+                  <span className="text-[11.5px] font-normal text-[var(--muted)]">
+                    · {jobState.stage_message}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-3 t2y-mono text-[var(--muted)]">
                 <span>{summary.percent}%</span>
@@ -609,6 +657,21 @@ export default function SecUidView({
                 }}
               />
             </div>
+            {jobState?.cdp_warning && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11.5px] text-[var(--amber)]">
+                <span className="leading-snug min-w-0 flex-1">{jobState.cdp_warning}</span>
+                {jobState?.collector_profile_id && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenCollectorProfile(jobState.collector_profile_id)}
+                    disabled={openingCollector}
+                    className="btn-secondary btn-compact shrink-0"
+                  >
+                    {openingCollector ? '打开中…' : '打开采集窗口'}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

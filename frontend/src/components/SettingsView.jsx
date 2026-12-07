@@ -83,6 +83,7 @@ export default function SettingsView({
   const [testingProxy, setTestingProxy] = useState(false);
   const [testingTikTokAccess, setTestingTikTokAccess] = useState(false);
   const [tiktokAccessResult, setTikTokAccessResult] = useState(null);
+  const [openingCollector, setOpeningCollector] = useState(false);
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmPreview, setLlmPreview] = useState(null);
   const [uploadingPip, setUploadingPip] = useState(false);
@@ -199,6 +200,19 @@ export default function SettingsView({
       notify(err.message, 'error');
     } finally {
       setTestingTikTokAccess(false);
+    }
+  };
+
+  const handleOpenCollectorProfile = async (profileId) => {
+    if (!profileId || openingCollector) return;
+    setOpeningCollector(true);
+    try {
+      await api.openProfile(profileId);
+      notify('已打开可见采集窗口，请在窗口中测试访问 tiktok.com、过滑块或登录 1 个小号', 'info');
+    } catch (err) {
+      notify(err.message, 'error');
+    } finally {
+      setOpeningCollector(false);
     }
   };
 
@@ -376,14 +390,26 @@ export default function SettingsView({
                     : 'chip-red';
                 return (
                   <div className="rounded-[8px] border border-[var(--line)] bg-[var(--soft)] p-2.5 space-y-1 text-[12px]">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`chip ${chipClass}`}>{probe.statusLabel}</span>
-                      <span className="chip t2y-mono">{probe.channelLabel}</span>
-                      {probe.msTokenLabel && (
-                        <span className="chip t2y-mono">{probe.msTokenLabel}</span>
-                      )}
-                      {probe.latencyLabel && (
-                        <span className="chip t2y-mono">{probe.latencyLabel}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`chip ${chipClass}`}>{probe.statusLabel}</span>
+                        <span className="chip t2y-mono">{probe.channelLabel}</span>
+                        {probe.msTokenLabel && (
+                          <span className="chip t2y-mono">{probe.msTokenLabel}</span>
+                        )}
+                        {probe.latencyLabel && (
+                          <span className="chip t2y-mono">{probe.latencyLabel}</span>
+                        )}
+                      </div>
+                      {!probe.ok && tiktokAccessResult?.profile_id && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCollectorProfile(tiktokAccessResult.profile_id)}
+                          disabled={openingCollector}
+                          className="btn-secondary btn-compact shrink-0"
+                        >
+                          {openingCollector ? '打开中…' : '打开采集窗口'}
+                        </button>
                       )}
                     </div>
                     {probe.message && <p className="text-[var(--text)] leading-snug">{probe.message}</p>}
