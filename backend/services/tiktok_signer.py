@@ -68,6 +68,8 @@ _BROWSER_MUST_ESCAPE: Final[dict[str, str]] = {
 }
 
 _APP_VERSION_RE = re.compile(r"Mozilla/([\d.]+) \(([^;)]+)")
+_COOKIE_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_COOKIE_VALUE = re.compile(r'[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*')
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,16 +109,20 @@ def generate_device_id(rng: random.Random | None = None) -> str:
 
 
 def parse_cookie_string(cookie_str: str) -> dict[str, str]:
-    """Parse an HTTP Cookie header string into a dict."""
+    """Accept only structurally valid Cookie header pairs."""
+    if not isinstance(cookie_str, str) or any(ord(ch) < 32 or ord(ch) >= 127 for ch in cookie_str):
+        return {}
     cookies: dict[str, str] = {}
-    for part in (cookie_str or "").split(";"):
+    for part in cookie_str.split(";"):
         part = part.strip()
-        if not part or "=" not in part:
+        if not part:
             continue
-        name, value = part.split("=", 1)
-        name = name.strip()
-        if name:
-            cookies[name] = value.strip()
+        name, sep, value = part.partition("=")
+        name, value = name.strip(), value.strip()
+        unquoted = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+        if not sep or not _COOKIE_NAME.fullmatch(name) or not _COOKIE_VALUE.fullmatch(unquoted):
+            return {}
+        cookies[name] = value
     return cookies
 
 

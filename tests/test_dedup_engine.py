@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
+import numpy as np
 
 from backend.config import DEFAULT_DEDUP_OPTIONS, find_ffmpeg_binary
 from backend.services.dedup_engine import (
@@ -15,6 +19,59 @@ from backend.services.dedup_engine import (
     probe_video,
     run_dedup,
 )
+
+
+def test_write_frames_drains_stderr_while_feeding_stdin(monkeypatch, tmp_path):
+    from backend.services import dedup_engine as dedup
+
+    popen = dedup._managed_popen
+    script = (
+        "import pathlib,sys; "
+        "sys.stderr.buffer.write(b'x' * 1000000); "
+        "data=sys.stdin.buffer.read(); pathlib.Path(sys.argv[1]).write_bytes(data)"
+    )
+    monkeypatch.setattr(
+        dedup, "_managed_popen",
+        lambda cmd, **kwargs: popen([sys.executable, "-c", script, cmd[-1]], **kwargs),
+    )
+    path = tmp_path / "asset.mp4"
+    frames = [np.zeros((512, 512, 3), dtype=np.uint8)]
+    dedup._write_frames_mp4("mock", frames, 24, path, deadline=time.monotonic() + 5)
+    assert path.stat().st_size == frames[0].nbytes
+    assert [file.name for file in tmp_path.iterdir()] == ["asset.mp4"]
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "cancel"])
+def test_write_frames_stops_child_blocking_on_stdin(monkeypatch, tmp_path, cancel):
+    from backend.services import dedup_engine as dedup
+
+    popen = dedup._managed_popen
+    script = (
+        "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); time.sleep(30)"
+    )
+    monkeypatch.setattr(
+        dedup, "_managed_popen",
+        lambda cmd, **kwargs: popen([sys.executable, "-c", script, cmd[-1]], **kwargs),
+    )
+    event = threading.Event()
+    timer = threading.Timer(0.4, event.set)
+    if cancel:
+        timer.start()
+    started = time.monotonic()
+    try:
+        error = dedup.Cancelled if cancel else dedup.MediaError
+        with pytest.raises(error):
+            dedup._write_frames_mp4(
+                "mock", [np.zeros((512, 512, 3), dtype=np.uint8)], 24,
+                tmp_path / "asset.mp4", deadline=started + 1, cancel_event=event,
+            )
+    finally:
+        timer.cancel()
+        if cancel:
+            timer.join()
+    assert time.monotonic() - started < 5
+    assert list(tmp_path.iterdir()) == []
+    assert not dedup._ACTIVE_PROCS
 
 
 def test_normalize_dedup_options_defaults_and_clamping():

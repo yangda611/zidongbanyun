@@ -13,17 +13,17 @@ export const TUTORIAL_STEPS = [
     badge: '环境准备',
     title: '启动比特浏览器并检测连接',
     summary:
-      '先在电脑上打开比特浏览器客户端，确认本地 API 端口（默认 54345）后点击「连接测试」；如需要视频去重，再一键安装 FFmpeg。',
+      '先在电脑上打开比特浏览器客户端，确认本地 API 端口（默认 54345）后点击「连接测试」；再一键安装 FFmpeg 与 ffprobe（原片上传与视频校验需要 ffprobe，视频去重需要 FFmpeg + ffprobe）。',
     bullets: [
       '使用期间保持比特浏览器客户端在后台运行',
       '点击右上角「连接测试」确认显示已连通',
-      '默认原片直发；仅在开启去重时需要安装 FFmpeg',
+      '原片上传与视频校验需要 ffprobe，视频去重需要 FFmpeg + ffprobe（可一键安装）',
     ],
     phases: [
       { at: 0, cursor: { x: 18, y: 52 }, caption: '① 保持比特浏览器运行，核对默认端口 54345' },
       { at: 1600, cursor: { x: 80, y: 24 }, click: true, caption: '② 点击「连接测试」验证本地 API 连通性' },
       { at: 2800, cursor: { x: 80, y: 24 }, caption: '③ 连接成功！已检测到比特浏览器指纹窗口' },
-      { at: 4300, cursor: { x: 74, y: 74 }, click: true, caption: '④ （可选）如需去重，点击「一键安装 FFmpeg」' },
+      { at: 4300, cursor: { x: 74, y: 74 }, click: true, caption: '④ 点击「一键安装 FFmpeg」补齐 FFmpeg 与 ffprobe' },
       { at: 5500, cursor: { x: 74, y: 74 }, caption: '⑤ 环境全部就绪，进入下一步同步窗口' },
     ],
   },
@@ -179,11 +179,14 @@ export const TUTORIAL_STEPS = [
 
 export function shouldAutoOpenTutorial({
   seenFlag = '',
+  tutorialCompleted = false,
   authReady = false,
+  uiPrefsReady = true,
   hasSettings = false,
   hasBlockingModal = false,
 } = {}) {
-  if (!authReady || !hasSettings || hasBlockingModal) return false;
+  if (!authReady || !uiPrefsReady || !hasSettings || hasBlockingModal) return false;
+  if (tutorialCompleted === true) return false;
   return String(seenFlag || '').trim() !== '1';
 }
 

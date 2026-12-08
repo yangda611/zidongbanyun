@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Download,
@@ -12,7 +12,12 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import DedupForm, { DEFAULT_DEDUP_OPTS } from './DedupForm';
+import {
+  formatCancelledPendingToast,
+  formatImportConfigToast,
+  maskProxyDisplay,
+} from '../taskPresentation.js';
+import DedupForm, { DEFAULT_DEDUP_OPTS, normalizeDedupOptionsDraft } from './DedupForm';
 import { InfoTip, Tooltip } from './Tooltip';
 
 function StatusChip({ profile, onShowDetail }) {
@@ -83,17 +88,21 @@ const EMPTY_PROFILE = {
   creators_text: '',
 };
 
-export default function ProfilesView({
+const ProfilesView = memo(function ProfilesView({
   profiles,
   settings,
   onRefresh,
   onOpenBacklog,
   notify,
 }) {
-  const [busy, setBusy] = useState(false);
+  const [toolbarBusy, setToolbarBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [checkingId, setCheckingId] = useState(null);
+  const [togglingIds, setTogglingIds] = useState(() => new Set());
+  const [deletingIds, setDeletingIds] = useState(() => new Set());
   const [editing, setEditing] = useState(null);
   const [detailProfile, setDetailProfile] = useState(null);
+  const [importIgnoredFields, setImportIgnoredFields] = useState([]);
   const [pipPresets, setPipPresets] = useState(['auto', 'meadow_sky', 'ocean_sunset', 'alpine_mist']);
   const fileInputRef = useRef(null);
 
@@ -125,6 +134,8 @@ export default function ProfilesView({
         _publish_overrides: {},
         _orig_creators_text: '',
         _orig_creators_map: {},
+        _orig_dedup_options: null,
+        _dedup_options_touched: false,
       });
       return;
     }
@@ -152,6 +163,8 @@ export default function ProfilesView({
           ? 'on'
           : 'off',
       dedup_options: profile.dedup_options || settings?.dedup_options || DEFAULT_DEDUP_OPTS,
+      _orig_dedup_options: profile.dedup_options || null,
+      _dedup_options_touched: false,
       publish_options: {
         ...globalPub,
         ...existingOverrides,
@@ -226,41 +239,49 @@ export default function ProfilesView({
       interval_jitter_minutes: Math.max(0, Number(editing.interval_jitter_minutes || 0)),
       backlog_sort_order: editing.backlog_sort_order,
       dedup_enabled: editing.dedup_mode === 'inherit' ? null : editing.dedup_mode === 'on',
-      dedup_options: editing.dedup_mode === 'on' ? editing.dedup_options : null,
       publish_options: pubPayload,
       local_upload_enabled: editing.local_upload_enabled,
       local_upload_dir: editing.local_upload_dir,
       local_delete_after_upload: editing.local_delete_after_upload,
     };
-    if (editing.dedup_mode === 'inherit' && editing.id) {
-      payload.clear_dedup_override = true;
+    if (editing.dedup_mode === 'on') {
+      payload.dedup_options = normalizeDedupOptionsDraft(editing.dedup_options);
+    } else if (editing.dedup_mode === 'off') {
+      // Preserve custom dedup_options when forcing dedup off (never overwrite with null)
+      if (editing._dedup_options_touched || editing._orig_dedup_options) {
+        payload.dedup_options = normalizeDedupOptionsDraft(editing.dedup_options);
+      }
+    } else if (editing.dedup_mode === 'inherit') {
+      payload.dedup_options = null;
+      if (editing.id) {
+        payload.clear_dedup_override = true;
+      }
     }
     if (creatorsChanged) {
       payload.creators = creators;
     }
 
-    setBusy(true);
+    setSaving(true);
     try {
-      if (editing.id) {
-        await api.patchProfile(editing.id, payload);
-      } else {
-        await api.saveProfile(
-          { browser_id: editing.browser_id.trim(), ...payload },
-          { createOnly: true }
-        );
-      }
-      notify('窗口配置已保存', 'success');
+      const res = editing.id
+        ? await api.patchProfile(editing.id, payload)
+        : await api.saveProfile(
+            { browser_id: editing.browser_id.trim(), ...payload },
+            { createOnly: true }
+          );
+      const toast = formatCancelledPendingToast('窗口配置已保存', res, 'success');
+      notify(toast.message, toast.type);
       setEditing(null);
       await onRefresh();
     } catch (err) {
       notify(err.message, 'error');
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   };
 
   const handleSync = async () => {
-    setBusy(true);
+    setToolbarBusy(true);
     try {
       const res = await api.syncBitBrowser();
       notify(`同步成功：新增 ${res.summary.added} 个，更新 ${res.summary.updated} 个`, 'success');
@@ -268,12 +289,12 @@ export default function ProfilesView({
     } catch (err) {
       notify(err.message, 'error');
     } finally {
-      setBusy(false);
+      setToolbarBusy(false);
     }
   };
 
   const handleBatchCheck = async () => {
-    setBusy(true);
+    setToolbarBusy(true);
     try {
       const res = await api.checkBatchStatus();
       notify(`批量检测完成，共检测 ${res.checked} 个窗口`, 'success');
@@ -281,7 +302,7 @@ export default function ProfilesView({
     } catch (err) {
       notify(err.message, 'error');
     } finally {
-      setBusy(false);
+      setToolbarBusy(false);
     }
   };
 
@@ -307,31 +328,59 @@ export default function ProfilesView({
       await api.openProfile(profile.id);
       notify(`已打开窗口 [${profile.name || profile.browser_id}]`, 'info');
     } catch (err) {
-      notify(err.message, 'error');
+      notify(err.message, err.status === 409 ? 'warn' : 'error');
     }
   };
 
   const handleToggleEnable = async (profile) => {
+    if (togglingIds.has(profile.id)) return;
+    setTogglingIds((prev) => new Set(prev).add(profile.id));
     try {
-      await api.patchProfile(profile.id, { enabled: !profile.enabled });
+      const res = await api.patchProfile(profile.id, { enabled: !profile.enabled });
+      const cancelled = Number(res?.cancelled_pending || 0);
+      if (cancelled > 0) {
+        const toast = formatCancelledPendingToast(
+          `已停用窗口「${profile.name || profile.browser_id}」`,
+          res,
+          'warn'
+        );
+        notify(toast.message, toast.type);
+      }
       await onRefresh();
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setTogglingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
     }
   };
 
   const handleDelete = async (profile) => {
+    if (deletingIds.has(profile.id)) return;
     if (!window.confirm(`确定移除窗口「${profile.name || profile.browser_id}」的配置吗？`)) return;
+    setDeletingIds((prev) => new Set(prev).add(profile.id));
     try {
-      await api.deleteProfile(profile.id);
-      notify('已移除窗口配置', 'warn');
+      const res = await api.deleteProfile(profile.id);
+      const toast = formatCancelledPendingToast('已移除窗口配置', res, 'warn');
+      notify(toast.message, toast.type);
       await onRefresh();
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(profile.id);
+        return next;
+      });
     }
   };
 
   const handleExport = async () => {
+    if (toolbarBusy) return;
+    setToolbarBusy(true);
     try {
       const data = await api.exportConfig();
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -339,26 +388,37 @@ export default function ProfilesView({
       const a = document.createElement('a');
       a.href = url;
       a.download = `t2y_profiles_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(url);
-      notify('配置 JSON 导出成功', 'success');
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify(
+        '配置 JSON 导出成功（已自动移除 Cookie、API Key、本机工具路径及带账密代理）',
+        'success'
+      );
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setToolbarBusy(false);
     }
   };
 
   const handleImportFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setToolbarBusy(true);
     try {
       const text = await file.text();
       const json = JSON.parse(text);
       const res = await api.importConfig(json);
-      notify(`导入成功：共导入 ${res.summary.imported_profiles} 个窗口`, 'success');
+      const toast = formatImportConfigToast(res);
+      setImportIgnoredFields(toast.ignoredFields);
+      notify(toast.message, toast.type);
       await onRefresh();
     } catch (err) {
       notify(`导入失败: ${err.message}`, 'error');
     } finally {
+      setToolbarBusy(false);
       e.target.value = '';
     }
   };
@@ -380,14 +440,14 @@ export default function ProfilesView({
         <div className="panel-head">
           <h2 className="text-[15px] font-semibold">浏览器窗口</h2>
           <div className="flex flex-wrap items-center gap-2" data-tour="profiles-actions">
-            <button type="button" onClick={handleSync} disabled={busy} className="btn-secondary">
-              <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+            <button type="button" onClick={handleSync} disabled={toolbarBusy} className="btn-secondary">
+              <RefreshCw className={`w-3.5 h-3.5 ${toolbarBusy ? 'animate-spin' : ''}`} />
               同步比特浏览器
             </button>
             <button
               type="button"
               onClick={handleBatchCheck}
-              disabled={busy || profiles.length === 0}
+              disabled={toolbarBusy || profiles.length === 0}
               className="btn-secondary"
             >
               <Radar className="w-3.5 h-3.5" />
@@ -396,6 +456,7 @@ export default function ProfilesView({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
+              disabled={toolbarBusy}
               className="btn-secondary"
             >
               <Upload className="w-3.5 h-3.5" />
@@ -408,7 +469,7 @@ export default function ProfilesView({
               className="hidden"
               onChange={handleImportFile}
             />
-            <button type="button" onClick={handleExport} className="btn-secondary">
+            <button type="button" onClick={handleExport} disabled={toolbarBusy} className="btn-secondary">
               <Download className="w-3.5 h-3.5" />
               导出
             </button>
@@ -418,6 +479,24 @@ export default function ProfilesView({
             </button>
           </div>
         </div>
+
+        {importIgnoredFields.length > 0 && (
+          <div className="px-4 py-2.5 border-b border-[var(--line)] bg-[var(--amber-bg)] text-[12.5px] flex items-start justify-between gap-3">
+            <div className="text-[var(--text)] leading-relaxed">
+              <strong className="text-[var(--amber)]">安全导入提示：</strong>
+              已自动跳过以下本机路径或敏感脱敏字段，保留当前本地配置：
+              <span className="t2y-mono ml-1">{importIgnoredFields.join('、')}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setImportIgnoredFields([])}
+              className="icon-btn shrink-0"
+              aria-label="关闭安全导入提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           {profiles.length === 0 ? (
@@ -461,9 +540,7 @@ export default function ProfilesView({
                         </div>
                       </td>
                       <td className="t2y-mono text-[11.5px] text-[var(--muted)]">
-                        {p.proxy_info
-                          ? p.proxy_info.replace(/:\/\/[^/@]+@/, '://•••@')
-                          : '直连'}
+                        {maskProxyDisplay(p.proxy_info) || '直连'}
                       </td>
                       <td>
                         <StatusChip profile={p} onShowDetail={setDetailProfile} />
@@ -511,6 +588,7 @@ export default function ProfilesView({
                           type="checkbox"
                           className="t2y-switch"
                           checked={Boolean(p.enabled)}
+                          disabled={togglingIds.has(p.id)}
                           onChange={() => handleToggleEnable(p)}
                           aria-label={`启用 ${p.name || p.browser_id}`}
                         />
@@ -557,6 +635,7 @@ export default function ProfilesView({
                           <button
                             type="button"
                             onClick={() => handleDelete(p)}
+                            disabled={deletingIds.has(p.id)}
                             className="icon-btn danger"
                             aria-label="删除窗口"
                           >
@@ -642,7 +721,7 @@ export default function ProfilesView({
 
       {/* Edit / Create Profile Modal */}
       {editing && (
-        <div className="t2y-backdrop" onClick={() => setEditing(null)}>
+        <div className="t2y-backdrop">
           <form
             onSubmit={handleSave}
             onClick={(e) => e.stopPropagation()}
@@ -652,7 +731,13 @@ export default function ProfilesView({
               <h3 className="text-[15px] font-semibold">
                 {editing.id ? `编辑窗口 · ${editing.name || editing.browser_id}` : '新建窗口配置'}
               </h3>
-              <button type="button" onClick={() => setEditing(null)} className="icon-btn">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                disabled={saving}
+                className="icon-btn"
+                aria-label="关闭"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -851,7 +936,13 @@ export default function ProfilesView({
                 {editing.dedup_mode === 'on' && (
                   <DedupForm
                     value={editing.dedup_options}
-                    onChange={(opts) => setEditing({ ...editing, dedup_options: opts })}
+                    onChange={(opts) =>
+                      setEditing((cur) => ({
+                        ...cur,
+                        dedup_options: opts,
+                        _dedup_options_touched: true,
+                      }))
+                    }
                     pipPresets={pipPresets}
                   />
                 )}
@@ -1003,11 +1094,16 @@ export default function ProfilesView({
             </div>
 
             <div className="px-5 py-3.5 border-t border-[var(--line)] flex justify-end gap-2">
-              <button type="button" onClick={() => setEditing(null)} className="btn-secondary">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                disabled={saving}
+                className="btn-secondary"
+              >
                 取消
               </button>
-              <button type="submit" disabled={busy} className="btn-primary">
-                {busy ? '保存中…' : '保存配置'}
+              <button type="submit" disabled={saving} className="btn-primary">
+                {saving ? '保存中…' : '保存配置'}
               </button>
             </div>
           </form>
@@ -1015,4 +1111,6 @@ export default function ProfilesView({
       )}
     </div>
   );
-}
+});
+
+export default ProfilesView;

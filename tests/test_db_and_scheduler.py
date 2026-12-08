@@ -387,7 +387,8 @@ async def test_cancelled_local_file_stays_out_of_scan_until_manual_retry(tmp_pat
     })
 
     async def upload(adapter, browser_id, video_path, **kwargs):
-        assert video_path == source
+        assert video_path != source
+        assert video_path.read_bytes() == source.read_bytes()
         assert kwargs["begin_submission_cb"]()
         return {"youtube_url": "https://youtu.be/local"}
 
@@ -441,14 +442,14 @@ async def test_cancelled_upload_rejects_late_updates_even_when_retried(tmp_path:
     assert db.update_task(tid, expected_statuses=RUNNING_TASK_STATUSES, status="uploading") is None
     assert db.mark_task_failed(tid, "late error", requeue=True) is None
     assert db.mark_task_published(tid, "https://youtu.be/late") is None
-    assert not db.is_published("win", "clip")
+    assert not db.is_published("win", task["tiktok_video_id"])
 
     assert retry_task(tid, ctx)["task"]["status"] == "pending"
     assert (await scheduler.execute_task_now(tid))["status"] == "pending"
     release_old_upload.set()
     assert (await asyncio.wait_for(worker, timeout=3))["status"] == "pending"
     assert db.get_task(tid)["stage_message"] == "人工重试排队中"
-    assert not db.is_published("win", "clip")
+    assert not db.is_published("win", task["tiktok_video_id"])
 
 
 @pytest.mark.asyncio
@@ -480,7 +481,7 @@ async def test_cancel_after_final_submission_cannot_hide_published_video(tmp_pat
     assert rejection.value.status_code == 409
     confirm_submission.set()
     assert (await asyncio.wait_for(worker, timeout=3))["status"] == "published"
-    assert db.is_published("win", "clip")
+    assert db.is_published("win", task["tiktok_video_id"])
 
 
 @pytest.mark.asyncio
@@ -537,6 +538,7 @@ async def test_uncertain_submission_stays_out_of_scan_until_manual_retry(tmp_pat
 def test_retry_rejects_another_active_or_published_task_for_same_video(tmp_path: Path):
     dirs = ensure_data_subdirs(tmp_path)
     db = Database(dirs["data"] / "app.db")
+    db.upsert_profile({"browser_id": "win"})
     log_bus = LogBus(dirs["logs"])
     scheduler = AutomationScheduler(db, log_bus, dirs)
     ctx = AppContext(db, log_bus, dirs, scheduler)

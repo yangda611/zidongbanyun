@@ -8,7 +8,8 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, openExternalUrl } from '../api';
+import { summarizePreflightEnv } from '../taskPresentation.js';
 
 export default function QuickStartWizard({
   stats,
@@ -29,22 +30,29 @@ export default function QuickStartWizard({
   const [actionBusy, setActionBusy] = useState('');
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const completedTriggeredRef = useRef(false);
+  const preflightSeqRef = useRef(0);
 
   const runPreflight = useCallback(async () => {
+    const reqId = ++preflightSeqRef.current;
     setChecking(true);
     try {
       const res = await api.getPreflight();
+      if (reqId !== preflightSeqRef.current) return;
       setPreflight(res);
     } catch {
       // ignore startup race
     } finally {
-      setChecking(false);
+      if (reqId === preflightSeqRef.current) {
+        setChecking(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
     runPreflight();
   }, [
+    visible,
     runPreflight,
     stats?.total_profiles,
     stats?.normal_accounts,
@@ -52,7 +60,8 @@ export default function QuickStartWizard({
     scheduler?.running,
   ]);
 
-  const envOk = Boolean(preflight?.bitbrowser?.ok && preflight?.ffmpeg?.ok);
+  const envSummary = summarizePreflightEnv(preflight);
+  const envOk = envSummary.envOk;
   const profilesOk = (stats?.total_profiles || 0) > 0;
   const accountOk = (stats?.normal_accounts || 0) > 0;
   const creatorOk = (stats?.monitored_creators || 0) > 0;
@@ -76,9 +85,13 @@ export default function QuickStartWizard({
   }, [doneCount, onboardingCompleted, preflight, onComplete, notify]);
 
   const handleInstallFfmpeg = async () => {
+    if (envSummary.isExternalInstallUrl) {
+      await openExternalUrl(envSummary.installFfmpegUrl);
+      return;
+    }
     setInstallingFfmpeg(true);
     try {
-      const res = await api.installFfmpeg();
+      const res = await api.installFfmpeg(envSummary.installFfmpegUrl || undefined);
       notify(`FFmpeg 安装完成（${res.encoder}）`, 'success');
       await runPreflight();
     } catch (err) {
@@ -95,19 +108,11 @@ export default function QuickStartWizard({
       num: 1,
       title: '环境与比特浏览器',
       done: envOk,
-      detail: envOk
-        ? `已连通 · FFmpeg 就绪${preflight?.ffmpeg?.nvenc_available ? ' (NVENC)' : ''}`
-        : !preflight
-        ? '正在检测运行环境…'
-        : [
-            !preflight.bitbrowser?.ok ? '未连接比特浏览器' : null,
-            !preflight.ffmpeg?.ok ? '缺少 FFmpeg' : null,
-          ]
-            .filter(Boolean)
-            .join(' · '),
-      actionLabel: !preflight?.ffmpeg?.ok ? null : '系统设置',
+      detail: envSummary.detail,
+      actionLabel: envSummary.showSettingsAction ? '系统设置' : null,
       onAction: () => onNavigate('settings'),
-      showFfmpegBtn: Boolean(preflight && !preflight.ffmpeg?.ok),
+      showFfmpegBtn: envSummary.showFfmpegInstall,
+      showToolStatus: envSummary.loaded && !envSummary.toolsOk,
     },
     {
       num: 2,
@@ -265,6 +270,24 @@ export default function QuickStartWizard({
                 </div>
                 <div className="text-[13px] font-semibold leading-snug">{s.title}</div>
                 <div className="text-[11.5px] text-[var(--muted)] leading-relaxed">{s.detail}</div>
+                {s.showToolStatus && (
+                  <div className="space-y-1 pt-0.5 text-[10.5px] leading-snug">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className={`chip ${envSummary.ffmpegOk ? 'chip-green' : 'chip-red'}`}>
+                        FFmpeg {envSummary.ffmpegOk ? '就绪' : '缺失'}
+                      </span>
+                      <span className={`chip ${envSummary.ffprobeOk ? 'chip-green' : 'chip-red'}`}>
+                        ffprobe {envSummary.ffprobeOk ? '就绪' : '缺失'}
+                      </span>
+                    </div>
+                    <div className="text-[var(--muted)]">
+                      {envSummary.impactMessage}
+                      {`（原片上传：${envSummary.originalUploadOk ? '可用' : '需 ffprobe'}；去重：${
+                        envSummary.dedupOk ? '可用' : '需 FFmpeg + ffprobe'
+                      }）`}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col gap-1.5 pt-1">
@@ -278,6 +301,8 @@ export default function QuickStartWizard({
                     <Download className="w-3.5 h-3.5" />
                     {installingFfmpeg
                       ? `安装中 ${Math.round(ffmpegInstallProgress?.progress || 0)}%`
+                      : envSummary.isExternalInstallUrl
+                      ? '前往安装 FFmpeg'
                       : '一键安装 FFmpeg'}
                   </button>
                 )}

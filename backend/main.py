@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import multiprocessing
 import os
 from pathlib import Path
 import socket
@@ -15,12 +16,13 @@ import webbrowser
 
 import uvicorn
 
-from backend.app import create_app
-from backend.config import get_bundle_root, get_data_dir
+from backend.app import InstanceAuthState, create_app
+from backend.config import get_bundle_root, get_data_dir, validate_startup_data_dir
 from backend.services.dedup_engine import kill_all_active_ffmpeg
+from backend.services.updater import UpdaterError, get_install_dir, lock_installation, prepare_update_startup
 
 
-def _ensure_stdio_for_windowed_mode() -> None:
+def _ensure_stdio_for_windowed_mode(data_dir: Path | None = None) -> None:
     """In PyInstaller --windowed builds, sys.stdout/sys.stderr are None on Windows.
 
     Redirect them to a safe fallback stream (startup log or devnull) so Uvicorn,
@@ -29,7 +31,7 @@ def _ensure_stdio_for_windowed_mode() -> None:
     if sys.stdout is not None and sys.stderr is not None:
         return
     try:
-        logs_dir = get_data_dir() / "logs"
+        logs_dir = (data_dir or get_data_dir()) / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_fh = (logs_dir / "desktop_runtime.log").open("a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
@@ -260,6 +262,18 @@ def _notify_already_running() -> None:
             pass
 
 
+def _notify_startup_error(message: str) -> None:
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+    if os.name == "nt" and getattr(sys, "frozen", False):
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, message, "T2Y 启动失败", 0x10)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
 def _prompt_browser_fallback(exc: Exception, *, is_updater_relaunch: bool = False) -> bool:
     """Ask the user before opening the system browser if PyWebView fails; never silently fall back."""
     if is_updater_relaunch or os.name != "nt" or not getattr(sys, "frozen", False):
@@ -290,6 +304,17 @@ def _prompt_browser_fallback(exc: Exception, *, is_updater_relaunch: bool = Fals
         return False
 
 
+def _open_browser_with_boot_code(base_url: str, auth: InstanceAuthState) -> None:
+    code = auth.issue_boot_code()
+    try:
+        if webbrowser.open(f"{base_url}/?boot={code}"):
+            return
+    except Exception:
+        pass
+    auth.consume_boot_code(code)
+    print("未能打开系统浏览器。", file=sys.stderr)
+
+
 def _allowed_local_hosts_and_origins(host: str, port: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
     cleaned = (host or "127.0.0.1").strip()
     if cleaned in ("127.0.0.1", "localhost"):
@@ -303,21 +328,48 @@ def _allowed_local_hosts_and_origins(host: str, port: int) -> tuple[tuple[str, .
 
 
 def main() -> None:
-    _ensure_stdio_for_windowed_mode()
-
     parser = argparse.ArgumentParser(description="zidongbanyun — TikTok → YouTube Shorts 自动搬运桌面应用")
     parser.add_argument("--web-only", action="store_true", help="仅启动本地 Web 服务，不弹出桌面窗口")
     parser.add_argument("--port", type=int, default=0, help="指定监听端口（默认自动选择可用端口）")
     parser.add_argument("--host", default="127.0.0.1", help="监听主机地址")
     args = parser.parse_args()
 
-    data_dir = get_data_dir()
-    lock_fh = _acquire_instance_lock(data_dir)
-    if lock_fh is None:
-        _notify_already_running()
-        sys.exit(2)
-
     try:
+        data_dir = validate_startup_data_dir()
+    except OSError as exc:
+        _notify_startup_error(str(exc))
+        sys.exit(1)
+    _ensure_stdio_for_windowed_mode(data_dir)
+
+    install_mutex = None
+    lock_fh = None
+    try:
+        update_boot = None
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            if os.environ.get("T2Y_UPDATE_READY_FILE"):
+                # v1.0.9's old helper has no durable transaction or scheduler intent to inherit.
+                print("旧版更新助手不支持安全接管。请退出后手动升级程序文件，保留 data/ 与 tools/。", file=sys.stderr)
+                sys.exit(1)
+            app_dir = get_install_dir()
+            install_mutex = lock_installation(app_dir)
+            if not install_mutex.acquired:
+                _notify_already_running()
+                sys.exit(2)
+            update_boot, recovering = prepare_update_startup(app_dir, get_bundle_root(), data_dir)
+            if recovering:
+                print("正在使用独立更新助手恢复旧版程序。", file=sys.stderr)
+                return
+        try:
+            lock_fh = _acquire_instance_lock(data_dir)
+        except OSError as exc:
+            raise OSError(
+                f"无法在便携数据目录 {data_dir} 建立实例锁。请将程序移至可写目录，"
+                "或将 ZIDONGBANYUN_HOME 设置为可写目录。"
+            ) from exc
+        if lock_fh is None:
+            _notify_already_running()
+            sys.exit(2)
+
         port = args.port if args.port > 0 else _find_free_port()
         allowed_hosts, allowed_origins = _allowed_local_hosts_and_origins(args.host, port)
         app = create_app(
@@ -325,6 +377,10 @@ def main() -> None:
             require_auth=True,
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
+            update_boot=update_boot,
+        )
+        app.state.update_launch_args = tuple(
+            (["--web-only"] if args.web_only else []) + ["--port", str(port), "--host", args.host]
         )
         log_cfg = _uvicorn_log_config()
         host_fmt = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
@@ -334,18 +390,50 @@ def main() -> None:
             app,
             host=args.host,
             port=port,
-            log_level="info" if args.web_only else "warning",
+            # HTTP access and WebSocket handshake messages include credential-bearing query strings.
+            log_level="warning",
+            access_log=False,
             log_config=log_cfg,
             timeout_graceful_shutdown=5,
         )
         server = uvicorn.Server(config)
 
         if args.web_only:
-            app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
-            boot_code = app.state.auth.issue_boot_code()
-            print(f"T2Y Web 控制台地址（一次性登录链接）: {base_url}/?boot={boot_code}")
-            print(f"裸地址手动配对码: {app.state.auth.pair_code}")
-            server.run()
+            def _stop_web_server() -> None:
+                server.should_exit = True
+
+            app.state.request_shutdown = _stop_web_server
+            print(f"T2Y Web 控制台地址: {base_url}", flush=True)
+            terminal = next(
+                (stream for stream in (sys.stdout, sys.stderr) if stream is not None and stream.isatty()),
+                None,
+            )
+            if terminal is not None:
+                print(f"手动配对码: {app.state.auth.pair_code}", file=terminal, flush=True)
+            tray = None
+            is_update_relaunch = update_boot is not None and update_boot.relaunched
+            if is_update_relaunch or terminal is None:
+                def _open_web_console() -> None:
+                    if _wait_server_ready(args.host, port, server=server):
+                        _open_browser_with_boot_code(base_url, app.state.auth)
+
+                tray = _start_system_tray(
+                    None, app, shutdown_server=_stop_web_server, open_browser_cb=_open_web_console,
+                )
+                if is_update_relaunch:
+                    threading.Thread(target=_open_web_console, daemon=True).start()
+                elif tray is None:
+                    print("请从交互式终端启动以获取配对码。", file=sys.stderr)
+                else:
+                    print("请从系统托盘打开控制台。", flush=True)
+            try:
+                server.run()
+            finally:
+                try:
+                    if tray is not None:
+                        tray.stop()
+                finally:
+                    kill_all_active_ffmpeg()
             return
 
         server_thread = threading.Thread(target=server.run, daemon=True)
@@ -355,7 +443,6 @@ def main() -> None:
             print("后端服务启动失败，请检查端口占用或 data/logs/desktop_runtime.log。", file=sys.stderr)
             sys.exit(1)
 
-        ready_marker_file = (os.environ.get("T2Y_UPDATE_READY_FILE") or "").strip()
         boot_code = app.state.auth.issue_boot_code()
         launch_url = f"{base_url}/?boot={boot_code}"
         shutdown_server = lambda: setattr(server, "should_exit", True)
@@ -385,8 +472,7 @@ def main() -> None:
             app.state.request_shutdown = _request_window_shutdown
 
             def _on_gui_ready() -> None:
-                # Wait until the native window is actually shown (not aborted) before spawning tray
-                # or reporting update readiness to apply_update.ps1.
+                # Wait until the native window is actually shown before spawning the tray icon.
                 wait_deadline = time.monotonic() + 22.0
                 while not gui_aborted.is_set() and time.monotonic() < wait_deadline:
                     if window.events.shown.wait(timeout=0.2):
@@ -397,11 +483,6 @@ def main() -> None:
                     if gui_aborted.is_set():
                         return
                     tray_holder["icon"] = _start_system_tray(window, app, shutdown_server=shutdown_server)
-                if ready_marker_file:
-                    try:
-                        Path(ready_marker_file).write_text(f"ready:{os.getpid()}", encoding="utf-8")
-                    except OSError:
-                        pass
 
             webview.start(func=_on_gui_ready, debug=False)
         except Exception as exc:
@@ -414,15 +495,16 @@ def main() -> None:
                     old_tray.stop()
                 except Exception:
                     pass
-            print(f"PyWebView 桌面窗体启动失败: {exc}", file=sys.stderr)
-            if _prompt_browser_fallback(exc, is_updater_relaunch=bool(ready_marker_file)):
+            app.state.auth.consume_boot_code(boot_code)
+            error = str(exc).replace(boot_code, "[已隐藏]")
+            print(f"PyWebView 桌面窗体启动失败: {error}", file=sys.stderr)
+            if _prompt_browser_fallback(RuntimeError(error), is_updater_relaunch=bool(update_boot and update_boot.relaunched)):
                 def _open_fallback_browser() -> None:
-                    code = app.state.auth.issue_boot_code()
-                    webbrowser.open(f"{base_url}/?boot={code}")
+                    _open_browser_with_boot_code(base_url, app.state.auth)
 
                 app.state.request_shutdown = shutdown_server
                 print(
-                    f"用户已选择临时使用系统浏览器访问 {base_url}（手动配对码: {app.state.auth.pair_code}）",
+                    f"用户已选择临时使用系统浏览器访问 {base_url}。",
                     file=sys.stderr,
                 )
                 with tray_lock:
@@ -432,10 +514,7 @@ def main() -> None:
                         shutdown_server=shutdown_server,
                         open_browser_cb=_open_fallback_browser,
                     )
-                try:
-                    _open_fallback_browser()
-                except Exception:
-                    pass
+                _open_fallback_browser()
                 try:
                     server_thread.join()
                 except KeyboardInterrupt:
@@ -459,9 +538,21 @@ def main() -> None:
             kill_all_active_ffmpeg()
         if exit_code:
             sys.exit(exit_code)
+    except (OSError, UpdaterError) as exc:
+        # Release both locks before a native dialog can block an active recovery helper.
+        _release_instance_lock(lock_fh)
+        lock_fh = None
+        if install_mutex is not None:
+            install_mutex.close()
+            install_mutex = None
+        _notify_startup_error(str(exc))
+        sys.exit(1)
     finally:
         _release_instance_lock(lock_fh)
+        if install_mutex is not None:
+            install_mutex.close()
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

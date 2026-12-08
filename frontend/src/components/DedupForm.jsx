@@ -1,36 +1,33 @@
 import React from 'react';
+import {
+  DEFAULT_DEDUP_OPTS,
+  clampDedupField,
+  mergeDedupOptionsWithDefaults,
+  normalizeDedupOptionsDraft,
+} from '../dedupOptions';
 import { InfoTip } from './Tooltip';
 
-export const DEFAULT_DEDUP_OPTS = {
-  pip: { enabled: true, opacity: 2, preset: 'auto' },
-  frame_drop: { enabled: true, interval: 45 },
-  watermark: { enabled: false, text: '', opacity: 20, size: 28, direction: 'tl_br' },
-  sweep: { enabled: false, interval: 4.0, intensity: 30 },
-  transitions: { enabled: true, interval: 5.0, duration: 0.12 },
-  sharpen: { enabled: true, strength: 20 },
-  mirror: { enabled: false },
-};
+export { DEFAULT_DEDUP_OPTS, normalizeDedupOptionsDraft };
 
 export default function DedupForm({
   value,
   onChange,
   pipPresets = ['auto', 'meadow_sky', 'ocean_sunset', 'alpine_mist'],
 }) {
-  const opts = {
-    pip: { ...DEFAULT_DEDUP_OPTS.pip, ...(value?.pip || {}) },
-    frame_drop: { ...DEFAULT_DEDUP_OPTS.frame_drop, ...(value?.frame_drop || {}) },
-    watermark: { ...DEFAULT_DEDUP_OPTS.watermark, ...(value?.watermark || {}) },
-    sweep: { ...DEFAULT_DEDUP_OPTS.sweep, ...(value?.sweep || {}) },
-    transitions: { ...DEFAULT_DEDUP_OPTS.transitions, ...(value?.transitions || {}) },
-    sharpen: { ...DEFAULT_DEDUP_OPTS.sharpen, ...(value?.sharpen || {}) },
-    mirror: { ...DEFAULT_DEDUP_OPTS.mirror, ...(value?.mirror || {}) },
-  };
+  const opts = mergeDedupOptionsWithDefaults(value);
 
   const update = (section, patch) => {
     onChange({
       ...opts,
       [section]: { ...opts[section], ...patch },
     });
+  };
+
+  const handleNumberBlur = (section, field) => {
+    const clamped = clampDedupField(`${section}.${field}`, opts[section][field]);
+    if (clamped !== opts[section][field]) {
+      update(section, { [field]: clamped });
+    }
   };
 
   const applyPreset = (kind) => {
@@ -179,7 +176,8 @@ export default function DedupForm({
                   min="2"
                   max="15"
                   value={opts.transitions.interval}
-                  onChange={(e) => update('transitions', { interval: Number(e.target.value) })}
+                  onChange={(e) => update('transitions', { interval: e.target.value })}
+                  onBlur={() => handleNumberBlur('transitions', 'interval')}
                   className="input-field t2y-mono mt-1 min-h-[30px] text-[12px]"
                 />
               </div>
@@ -191,7 +189,8 @@ export default function DedupForm({
                   min="0.08"
                   max="0.28"
                   value={opts.transitions.duration}
-                  onChange={(e) => update('transitions', { duration: Number(e.target.value) })}
+                  onChange={(e) => update('transitions', { duration: e.target.value })}
+                  onBlur={() => handleNumberBlur('transitions', 'duration')}
                   className="input-field t2y-mono mt-1 min-h-[30px] text-[12px]"
                 />
               </div>
@@ -222,7 +221,8 @@ export default function DedupForm({
                   min="1"
                   max="5"
                   value={opts.pip.opacity}
-                  onChange={(e) => update('pip', { opacity: Number(e.target.value) })}
+                  onChange={(e) => update('pip', { opacity: e.target.value })}
+                  onBlur={() => handleNumberBlur('pip', 'opacity')}
                   className="input-field t2y-mono mt-1 min-h-[30px] text-[12px]"
                 />
               </div>
@@ -265,7 +265,8 @@ export default function DedupForm({
                   min="2"
                   max="10"
                   value={opts.sweep.interval}
-                  onChange={(e) => update('sweep', { interval: Number(e.target.value) })}
+                  onChange={(e) => update('sweep', { interval: e.target.value })}
+                  onBlur={() => handleNumberBlur('sweep', 'interval')}
                   className="input-field t2y-mono mt-1 min-h-[30px] text-[12px]"
                 />
               </div>
@@ -276,7 +277,8 @@ export default function DedupForm({
                   min="10"
                   max="80"
                   value={opts.sweep.intensity}
-                  onChange={(e) => update('sweep', { intensity: Number(e.target.value) })}
+                  onChange={(e) => update('sweep', { intensity: e.target.value })}
+                  onBlur={() => handleNumberBlur('sweep', 'intensity')}
                   className="input-field t2y-mono mt-1 min-h-[30px] text-[12px]"
                 />
               </div>
@@ -313,7 +315,8 @@ export default function DedupForm({
                     min="5"
                     max="60"
                     value={opts.watermark.opacity}
-                    onChange={(e) => update('watermark', { opacity: Number(e.target.value) })}
+                    onChange={(e) => update('watermark', { opacity: e.target.value })}
+                    onBlur={() => handleNumberBlur('watermark', 'opacity')}
                     className="input-field t2y-mono mt-0.5 min-h-[28px] text-[12px]"
                   />
                 </div>
@@ -324,7 +327,8 @@ export default function DedupForm({
                     min="16"
                     max="64"
                     value={opts.watermark.size}
-                    onChange={(e) => update('watermark', { size: Number(e.target.value) })}
+                    onChange={(e) => update('watermark', { size: e.target.value })}
+                    onBlur={() => handleNumberBlur('watermark', 'size')}
                     className="input-field t2y-mono mt-0.5 min-h-[28px] text-[12px]"
                   />
                 </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Edit3,
@@ -15,8 +15,13 @@ import {
   Upload,
 } from 'lucide-react';
 import { api } from '../api';
-import { formatCollectorProfileOption, formatTikTokAccessProbe } from '../taskPresentation.js';
-import DedupForm, { DEFAULT_DEDUP_OPTS } from './DedupForm';
+import {
+  formatCollectorProfileOption,
+  formatProxyTestResult,
+  formatTikTokAccessProbe,
+  sanitizeBitBrowserPort,
+} from '../taskPresentation.js';
+import DedupForm, { DEFAULT_DEDUP_OPTS, normalizeDedupOptionsDraft } from './DedupForm';
 import { InfoTip } from './Tooltip';
 
 function numberOrDefault(value, fallback) {
@@ -62,7 +67,7 @@ function previewPublishMetadata(pub) {
   return { title, desc };
 }
 
-export default function SettingsView({
+const SettingsView = memo(function SettingsView({
   settings,
   profiles = [],
   onSaved,
@@ -81,6 +86,7 @@ export default function SettingsView({
   const [saving, setSaving] = useState(false);
   const [testingBit, setTestingBit] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState(null);
   const [testingTikTokAccess, setTestingTikTokAccess] = useState(false);
   const [tiktokAccessResult, setTikTokAccessResult] = useState(null);
   const [openingCollector, setOpeningCollector] = useState(false);
@@ -88,7 +94,23 @@ export default function SettingsView({
   const [llmPreview, setLlmPreview] = useState(null);
   const [uploadingPip, setUploadingPip] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [cleaningCache, setCleaningCache] = useState(false);
   const pipFileRef = useRef(null);
+  const ruleSeqRef = useRef(0);
+  const ruleKeyMapRef = useRef(new WeakMap());
+
+  const getRuleKey = (rule) => {
+    if (rule && typeof rule === 'object') {
+      if (rule._key) return rule._key;
+      let key = ruleKeyMapRef.current.get(rule);
+      if (!key) {
+        key = `sw-${++ruleSeqRef.current}`;
+        ruleKeyMapRef.current.set(rule, key);
+      }
+      return key;
+    }
+    return `sw-${++ruleSeqRef.current}`;
+  };
 
   const loadFfmpeg = async () => {
     try {
@@ -118,19 +140,28 @@ export default function SettingsView({
   const handleSave = async () => {
     setSaving(true);
     try {
+      const cleanRules = Array.isArray(form.publish_options?.sensitive_words)
+        ? form.publish_options.sensitive_words.map((r) => ({
+            find: String(r?.find ?? ''),
+            replace: String(r?.replace ?? ''),
+          }))
+        : [];
       const nextPub = {
         ...(form.publish_options || {}),
+        sensitive_words: cleanRules,
         schedule_delay_minutes: Math.max(
           15,
           Math.min(43200, Math.round(numberOrDefault(form.publish_options?.schedule_delay_minutes, 60)))
         ),
       };
+      const safePort = sanitizeBitBrowserPort(form.bitbrowser_port, 54345);
       const payload = {
         ...form,
         publish_options: nextPub,
+        dedup_options: form.dedup_options ? normalizeDedupOptionsDraft(form.dedup_options) : form.dedup_options,
         poll_interval_minutes: Math.max(0, numberOrDefault(form.poll_interval_minutes, 12)),
         poll_jitter_minutes: Math.max(0, numberOrDefault(form.poll_jitter_minutes, 0)),
-        bitbrowser_port: numberOrDefault(form.bitbrowser_port, 54345),
+        bitbrowser_port: safePort,
         max_concurrent_browsers: Math.max(0, Math.min(10, numberOrDefault(form.max_concurrent_browsers, 2))),
         max_retries: Math.max(0, Math.min(10, numberOrDefault(form.max_retries, 3))),
         shorts_max_duration: Math.max(0, numberOrDefault(form.shorts_max_duration, 180)),
@@ -156,7 +187,8 @@ export default function SettingsView({
   const handleTestBit = async () => {
     setTestingBit(true);
     try {
-      const res = await api.testBitBrowser(form.bitbrowser_host, form.bitbrowser_port);
+      const safePort = sanitizeBitBrowserPort(form.bitbrowser_port, 54345);
+      const res = await api.testBitBrowser(form.bitbrowser_host || '127.0.0.1', safePort);
       notify(
         res.ok ? `比特浏览器连接成功，共 ${res.total_profiles} 个窗口` : res.message,
         res.ok ? 'success' : 'error'
@@ -170,10 +202,14 @@ export default function SettingsView({
 
   const handleTestProxy = async () => {
     setTestingProxy(true);
+    setProxyTestResult(null);
     try {
       const res = await api.testProxy(form.proxy_url || '');
-      notify(res.message || (res.ok ? '代理连通正常' : '代理不可达'), res.ok ? 'success' : 'error');
+      const formatted = formatProxyTestResult(res);
+      setProxyTestResult(formatted);
+      notify(formatted.toastMessage, formatted.toastType);
     } catch (err) {
+      setProxyTestResult(null);
       notify(err.message, 'error');
     } finally {
       setTestingProxy(false);
@@ -189,7 +225,7 @@ export default function SettingsView({
         browser_id: String(form.tiktok_collector_browser_id || '').trim(),
         proxy_url: form.proxy_url || '',
         host: form.bitbrowser_host || '127.0.0.1',
-        port: numberOrDefault(form.bitbrowser_port, 54345),
+        port: sanitizeBitBrowserPort(form.bitbrowser_port, 54345),
         sample_username: 'tiktok',
       });
       setTikTokAccessResult(res);
@@ -271,6 +307,8 @@ export default function SettingsView({
   };
 
   const handleCleanupCache = async () => {
+    if (cleaningCache) return;
+    setCleaningCache(true);
     try {
       const res = await api.cleanupCache();
       const removedLogs = Number(res.removed_logs || 0);
@@ -281,6 +319,8 @@ export default function SettingsView({
       notify(msg, 'success');
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setCleaningCache(false);
     }
   };
 
@@ -327,8 +367,15 @@ export default function SettingsView({
                 <label className="text-[12px] font-semibold">端口</label>
                 <input
                   type="number"
+                  min="1"
+                  max="65535"
                   value={form.bitbrowser_port ?? 54345}
                   onChange={(e) => setForm({ ...form, bitbrowser_port: e.target.value })}
+                  onBlur={() =>
+                    setForm((cur) =>
+                      cur ? { ...cur, bitbrowser_port: sanitizeBitBrowserPort(cur.bitbrowser_port, 54345) } : cur
+                    )
+                  }
                   className="input-field t2y-mono"
                 />
               </div>
@@ -450,6 +497,46 @@ export default function SettingsView({
                 placeholder="socks5://127.0.0.1:10808 或 http://127.0.0.1:7897"
                 className="input-field t2y-mono text-[12.5px]"
               />
+              {proxyTestResult && (
+                <div className="rounded-[8px] border border-[var(--line)] bg-[var(--soft)] p-2.5 space-y-1.5 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`chip ${
+                        proxyTestResult.tone === 'ok'
+                          ? 'chip-green'
+                          : proxyTestResult.tone === 'warn'
+                          ? 'chip-amber'
+                          : 'chip-red'
+                      }`}
+                    >
+                      {proxyTestResult.categoryLabel}
+                    </span>
+                    <span className="chip t2y-mono">{proxyTestResult.category}</span>
+                    {proxyTestResult.statusCode && (
+                      <span className="chip t2y-mono">HTTP {proxyTestResult.statusCode}</span>
+                    )}
+                    {proxyTestResult.proxyUrl && (
+                      <span className="chip t2y-mono">{proxyTestResult.proxyUrl}</span>
+                    )}
+                  </div>
+                  <p className="text-[var(--text)] leading-snug">{proxyTestResult.message}</p>
+                  {proxyTestResult.checks.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 text-[11px] t2y-mono">
+                      {proxyTestResult.checks.map((chk) => (
+                        <span
+                          key={chk.name}
+                          className={`chip ${chk.ok ? 'chip-green' : 'chip-red'}`}
+                          title={chk.error || chk.categoryLabel}
+                        >
+                          {chk.name}: {chk.ok ? 'OK' : chk.categoryLabel}
+                          {chk.statusCode ? ` (${chk.statusCode})` : ''}
+                          {chk.latencyMs !== null ? ` · ${chk.latencyMs}ms` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -623,9 +710,10 @@ export default function SettingsView({
                   <button
                     type="button"
                     onClick={handleCleanupCache}
-                    className="text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)]"
+                    disabled={cleaningCache}
+                    className="text-[11.5px] font-medium text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-50"
                   >
-                    立即清理
+                    {cleaningCache ? '清理中…' : '立即清理'}
                   </button>
                 </div>
                 <input
@@ -894,7 +982,12 @@ export default function SettingsView({
                 <button
                   type="button"
                   onClick={() =>
-                    updatePub({ sensitive_words: [...sensitiveWords, { find: '', replace: '' }] })
+                    updatePub({
+                      sensitive_words: [
+                        ...sensitiveWords,
+                        { _key: `sw-${++ruleSeqRef.current}`, find: '', replace: '' },
+                      ],
+                    })
                   }
                   className="btn-ghost btn-compact"
                 >
@@ -902,41 +995,44 @@ export default function SettingsView({
                   添加规则
                 </button>
               </div>
-              {sensitiveWords.map((rule, idx) => (
-                <div key={idx} className="flex items-center gap-2">
-                  <input
-                    value={rule.find || ''}
-                    onChange={(e) => {
-                      const next = [...sensitiveWords];
-                      next[idx] = { ...next[idx], find: e.target.value };
-                      updatePub({ sensitive_words: next });
-                    }}
-                    placeholder="原词"
-                    className="input-field min-h-[30px] text-[12px]"
-                  />
-                  <input
-                    value={rule.replace || ''}
-                    onChange={(e) => {
-                      const next = [...sensitiveWords];
-                      next[idx] = { ...next[idx], replace: e.target.value };
-                      updatePub({ sensitive_words: next });
-                    }}
-                    placeholder="替换为（留空删除）"
-                    className="input-field min-h-[30px] text-[12px]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updatePub({
-                        sensitive_words: sensitiveWords.filter((_, i) => i !== idx),
-                      })
-                    }
-                    className="icon-btn danger"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+              {sensitiveWords.map((rule, idx) => {
+                const ruleKey = getRuleKey(rule);
+                return (
+                  <div key={ruleKey} className="flex items-center gap-2">
+                    <input
+                      value={rule.find || ''}
+                      onChange={(e) => {
+                        const next = [...sensitiveWords];
+                        next[idx] = { ...next[idx], _key: ruleKey, find: e.target.value };
+                        updatePub({ sensitive_words: next });
+                      }}
+                      placeholder="原词"
+                      className="input-field min-h-[30px] text-[12px]"
+                    />
+                    <input
+                      value={rule.replace || ''}
+                      onChange={(e) => {
+                        const next = [...sensitiveWords];
+                        next[idx] = { ...next[idx], _key: ruleKey, replace: e.target.value };
+                        updatePub({ sensitive_words: next });
+                      }}
+                      placeholder="替换为（留空删除）"
+                      className="input-field min-h-[30px] text-[12px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updatePub({
+                          sensitive_words: sensitiveWords.filter((_, i) => i !== idx),
+                        })
+                      }
+                      className="icon-btn danger"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
 
             {/* LLM Rewrite Toggle (Default OFF) */}
@@ -1041,4 +1137,6 @@ export default function SettingsView({
       </div>
     </div>
   );
-}
+});
+
+export default SettingsView;

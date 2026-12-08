@@ -7,7 +7,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -19,10 +21,12 @@ from pydantic import BaseModel
 from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.api.state import AppContext, get_ctx
 from backend.config import find_ffmpeg_binary, get_app_root
-from backend.db.models import BitBrowserTestRequest, ProxyTestRequest, TikTokAccessTestRequest
+from backend.db.models import BitBrowserTestRequest, ProxyTestRequest, TikTokAccessTestRequest, UiPrefsPatch
+from backend.db.settings_schema import validate_settings_patch
+from backend.services.cancellation import run_cancellable_thread
 from backend.services.dedup_engine import (
     SCENIC_PRESETS,
-    normalize_dedup_options,
+    media_process_scope,
     nvenc_available,
     reset_nvenc_cache,
 )
@@ -71,13 +75,13 @@ _SETTING_LABELS: dict[str, str] = {
 
 
 def _safe_url_for_log(url: str) -> str:
-    """Strip query params and credentials before writing URLs to logs."""
+    """Keep only the origin before writing URLs to logs."""
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
         if parts.port:
             host = f"{host}:{parts.port}"
-        base = f"{parts.scheme}://{host}{parts.path}"
+        base = f"{parts.scheme}://{host}"
         return base[:140]
     except Exception:
         return "external-url"
@@ -130,6 +134,10 @@ def get_settings(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.put("")
 def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    try:
+        validate_settings_patch(patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     prev_settings = ctx.db.get_settings()
     if "proxy_url" in patch:
         raw_proxy = str(patch.get("proxy_url") or "").strip()
@@ -146,13 +154,6 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
         patch["tiktok_collector_browser_id"] = str(patch.get("tiktok_collector_browser_id") or "").strip()
     if "update_repo" in patch:
         patch["update_repo"] = str(patch.get("update_repo") or "").strip() or DEFAULT_UPDATE_REPO
-    if "log_retention_days" in patch:
-        try:
-            patch["log_retention_days"] = max(0, min(365, int(patch.get("log_retention_days", 7))))
-        except (TypeError, ValueError):
-            patch["log_retention_days"] = 7
-    if "dedup_options" in patch and isinstance(patch["dedup_options"], dict):
-        patch["dedup_options"] = normalize_dedup_options(patch["dedup_options"])
     if "ffmpeg_path" in patch:
         reset_nvenc_cache()
     # Keep global publish_options.llm_rewrite_enabled aligned when toggling global llm.enabled
@@ -172,7 +173,7 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
             autostart_warning = str(autostart_result.get("message") or "开机自启设置未能写入系统")
             ctx.log_bus.warn(autostart_warning, module="settings")
             # Keep persisted flag faithful to actual OS state when registry write failed
-            patch["auto_start"] = bool(prev_settings.get("auto_start", False))
+            patch.pop("auto_start")
     updated = ctx.db.update_settings(patch)
     if "log_retention_days" in updated:
         try:
@@ -199,16 +200,32 @@ def update_settings(patch: dict[str, Any], ctx: AppContext = Depends(get_ctx)) -
     return resp
 
 
+@router.get("/ui-prefs")
+def get_ui_prefs(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    return {"ui_prefs": ctx.db.get_ui_prefs()}
+
+
+@router.put("/ui-prefs")
+def update_ui_prefs(patch: UiPrefsPatch, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    return {"ui_prefs": ctx.db.update_ui_prefs(patch)}
+
+
 @router.get("/preflight")
 async def get_preflight_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     """One-stop environment & onboarding readiness check for beginners."""
-    settings = ctx.db.get_settings()
-    stats = ctx.db.get_dashboard_stats()
-    custom_path = str(settings.get("ffmpeg_path") or "")
-    ffmpeg_exe = find_ffmpeg_binary("ffmpeg", custom_path)
-    ffprobe_exe = find_ffmpeg_binary("ffprobe", custom_path)
+    def local_status() -> tuple[dict[str, Any], dict[str, Any], str | None, str | None, bool]:
+        settings = ctx.db.get_settings()
+        custom_path = str(settings.get("ffmpeg_path") or "")
+        ffmpeg_exe = find_ffmpeg_binary("ffmpeg", custom_path)
+        ffprobe_exe = find_ffmpeg_binary("ffprobe", custom_path)
+        has_nvenc = nvenc_available(ffmpeg_exe) if ffmpeg_exe else False
+        return settings, ctx.db.get_dashboard_stats(), ffmpeg_exe, ffprobe_exe, has_nvenc
 
-    adapter = ctx.get_browser_adapter()
+    cancelled = threading.Event()
+    with media_process_scope("request", uuid.uuid4().hex, cancelled):
+        settings, stats, ffmpeg_exe, ffprobe_exe, has_nvenc = await run_cancellable_thread(cancelled, local_status)
+    ffmpeg_ok, ffprobe_ok = bool(ffmpeg_exe), bool(ffprobe_exe)
+    adapter = await asyncio.to_thread(ctx.get_browser_adapter)
     bit_res = await adapter.test_connection()
 
     return {
@@ -219,11 +236,23 @@ async def get_preflight_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, 
             "message": bit_res.get("message", ""),
         },
         "ffmpeg": {
-            "ok": bool(ffmpeg_exe and ffprobe_exe),
-            "ffmpeg_found": bool(ffmpeg_exe),
-            "ffprobe_found": bool(ffprobe_exe),
+            "ok": ffmpeg_ok and ffprobe_ok,
+            "ffmpeg_found": ffmpeg_ok,
+            "ffprobe_found": ffprobe_ok,
             "ffmpeg_path": ffmpeg_exe or "",
-            "nvenc_available": nvenc_available(ffmpeg_exe) if ffmpeg_exe else False,
+            "nvenc_available": has_nvenc,
+        },
+        "ffmpeg_ok": ffmpeg_ok,
+        "ffprobe_ok": ffprobe_ok,
+        "original_upload_ok": ffprobe_ok,
+        "dedup_ok": ffmpeg_ok and ffprobe_ok,
+        "impact": {
+            "original_upload": "原片上传需要 ffprobe 校验源视频，直接上传无需 FFmpeg 转码。",
+            "dedup": "启用去重需要 FFmpeg 处理及 ffprobe 校验。",
+            "dry_run": "原片试跑需要 ffprobe，去重试跑需要 FFmpeg 和 ffprobe。",
+            "install_ffmpeg_url": "/api/settings/install-ffmpeg",
+            "message": "缺少媒体工具。请在系统设置中一键安装 FFmpeg，或配置包含两个工具的目录。"
+            if not (ffmpeg_ok and ffprobe_ok) else "已找到 FFmpeg 和 ffprobe。",
         },
         "proxy": {
             "configured": bool(str(settings.get("proxy_url") or "").strip()),
@@ -262,9 +291,11 @@ async def test_proxy(payload: ProxyTestRequest, ctx: AppContext = Depends(get_ct
     except TikTokProxyError as exc:
         res = {
             "ok": False,
-            "proxy_url": mask_proxy_url(payload.proxy_url),
+            "proxy_url": "",
             "checks": {},
-            "message": str(exc),
+            "message": sanitize_proxy_text(str(exc), payload.proxy_url),
+            "category": "configuration_error",
+            "status_code": None,
         }
     if res["ok"]:
         ctx.log_bus.success(
@@ -380,9 +411,11 @@ async def upload_custom_pip(
         raise HTTPException(status_code=400, detail="上传文件为空")
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="自定义画中画素材不能超过 50 MB")
-    dest.write_bytes(content)
+    await asyncio.to_thread(dest.write_bytes, content)
     ctx.log_bus.success(f"已上传自定义画中画素材: {dest.name}", module="settings")
-    custom_pips = sorted(p.stem for p in ctx.data_dirs["assets_custom_pip"].glob("*.mp4"))
+    custom_pips = await asyncio.to_thread(
+        lambda: sorted(p.stem for p in ctx.data_dirs["assets_custom_pip"].glob("*.mp4"))
+    )
     return {
         "ok": True,
         "preset": dest.stem,
@@ -417,7 +450,7 @@ def open_data_dir(payload: OpenDirRequest, ctx: AppContext = Depends(get_ctx)) -
 @router.post("/install-ffmpeg")
 async def install_ffmpeg_one_click(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     """Download and install portable Windows ffmpeg.exe & ffprobe.exe into tools/ffmpeg/bin/."""
-    settings = ctx.db.get_settings()
+    settings = await asyncio.to_thread(ctx.db.get_settings)
     proxy_url = str(settings.get("proxy_url") or "")
     target_bin = get_app_root() / "tools" / "ffmpeg" / "bin"
 
@@ -438,8 +471,13 @@ async def install_ffmpeg_one_click(ctx: AppContext = Depends(get_ctx)) -> dict[s
         ctx.log_bus.broadcast_event("ffmpeg_install_progress", {"progress": 0, "message": str(exc), "error": True})
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    reset_nvenc_cache()
-    has_nvenc = nvenc_available(res["ffmpeg_path"])
+    def check_encoder() -> bool:
+        reset_nvenc_cache()
+        return nvenc_available(res["ffmpeg_path"])
+
+    cancelled = threading.Event()
+    with media_process_scope("request", uuid.uuid4().hex, cancelled):
+        has_nvenc = await run_cancellable_thread(cancelled, check_encoder)
     ctx.log_bus.success(
         f"FFmpeg 一键安装完成！位置: {res['bin_dir']} ({'NVENC 硬件加速可用' if has_nvenc else 'CPU 软编模式'})",
         module="settings",
@@ -457,7 +495,8 @@ def get_ffmpeg_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     custom_path = str(settings.get("ffmpeg_path") or "")
     ffmpeg_exe = find_ffmpeg_binary("ffmpeg", custom_path)
     ffprobe_exe = find_ffmpeg_binary("ffprobe", custom_path)
-    has_nvenc = nvenc_available(ffmpeg_exe) if ffmpeg_exe else False
+    with media_process_scope("request", uuid.uuid4().hex):
+        has_nvenc = nvenc_available(ffmpeg_exe) if ffmpeg_exe else False
     custom_pips = sorted(p.stem for p in ctx.data_dirs["assets_custom_pip"].glob("*.mp4"))
     return {
         "ffmpeg_found": bool(ffmpeg_exe),
@@ -529,16 +568,24 @@ def cleanup_cache(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 @router.post("/open-url")
 def open_external_url(payload: OpenUrlRequest, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
     url = (payload.url or "").strip()
-    if not url.startswith(("https://", "http://")):
+    try:
+        parts = urlsplit(url)
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+        _ = parts.port
+    except ValueError:
+        valid = False
+    if not valid:
         raise HTTPException(status_code=400, detail="仅支持打开 http/https 链接")
     safe_target = _safe_url_for_log(url)
     try:
-        webbrowser.open(url)
+        opened = webbrowser.open(url)
+    except Exception:
+        opened = False
+    if opened:
         ctx.log_bus.info(f"已调用系统浏览器打开链接: {safe_target}", module="system")
         return {"ok": True, "url": url}
-    except Exception as exc:
-        ctx.log_bus.warn(f"打开外部链接失败 ({safe_target}): {exc}", module="system")
-        return {"ok": False, "url": url, "message": str(exc)}
+    ctx.log_bus.warn(f"系统浏览器未能打开链接 ({safe_target})", module="system")
+    return {"ok": False, "url": url, "message": "系统浏览器未能打开链接，请手动打开。"}
 
 
 class ApplyUpdateRequest(BaseModel):
@@ -600,6 +647,11 @@ async def apply_app_update(
             shutdown_cb=shutdown_cb,
             log_dir=ctx.data_dirs["logs"],
             current_version=APP_VERSION,
+            launch_args=getattr(request.app.state, "update_launch_args", ()),
+            scheduler_running_cb=lambda: bool(ctx.scheduler.status_dict()["running"]),
+            data_dir=ctx.data_dirs["data"],
+            prepare_handoff_cb=getattr(request.app.state, "prepare_update_handoff", None),
+            abort_handoff_cb=getattr(request.app.state, "abort_update_handoff", None),
         )
         ctx.log_bus.success("更新包已校验并交接给更新助手，应用即将重启完成升级", module="updater")
         return result

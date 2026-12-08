@@ -11,6 +11,10 @@ class BrowserAdapterError(Exception):
     """Raised when communicating with or launching a fingerprint browser fails."""
 
 
+class BrowserProfileBusyError(BrowserAdapterError):
+    """An automated operation is using this browser profile."""
+
+
 @dataclass
 class BrowserProfileInfo:
     browser_id: str

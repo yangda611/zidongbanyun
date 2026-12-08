@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,12 +47,46 @@ class Cancelled(MediaError):
     """Raised when a dedup job is cancelled by user or shutdown."""
 
 
+class MissingFFprobe(MediaError):
+    """The source video cannot be verified without the local ffprobe tool."""
+
+
+def require_ffprobe(custom_ffmpeg_path: str = "") -> str:
+    exe = find_ffmpeg_binary("ffprobe", custom_ffmpeg_path)
+    if not exe:
+        raise MissingFFprobe(
+            "未找到 ffprobe，无法校验源视频。请在「系统设置」一键安装 FFmpeg，"
+            "或配置包含 ffprobe 的 FFmpeg 目录。"
+        )
+    return exe
+
+
+def _check_deadline(deadline: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event and cancel_event.is_set():
+        raise Cancelled("去重任务已取消")
+    if time.monotonic() >= deadline:
+        raise MediaError("FFmpeg 去重处理超时")
+
+
 # ============================================================
 # Process lifecycle tracker (Windows Job Object + POSIX PGID)
 # ============================================================
 
 _ACTIVE_PROCS_LOCK = threading.Lock()
-_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+_ACTIVE_PROCS: dict[subprocess.Popen[Any], tuple[str, int | str | None]] = {}
+_MEDIA_OWNER: ContextVar[tuple[str, int | str | None]] = ContextVar("media_owner", default=("standalone", None))
+_MEDIA_CANCEL: ContextVar[threading.Event | None] = ContextVar("media_cancel", default=None)
+
+
+@contextmanager
+def media_process_scope(scope: str, owner: int | str, cancel_event: threading.Event | None = None):
+    owner_token = _MEDIA_OWNER.set((scope, owner))
+    cancel_token = _MEDIA_CANCEL.set(cancel_event)
+    try:
+        yield
+    finally:
+        _MEDIA_CANCEL.reset(cancel_token)
+        _MEDIA_OWNER.reset(owner_token)
 
 
 def _create_windows_job_object() -> Any:
@@ -62,6 +97,7 @@ def _create_windows_job_object() -> Any:
         from ctypes import wintypes
 
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -100,7 +136,7 @@ def _create_windows_job_object() -> Any:
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         kernel32.SetInformationJobObject(
-            job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+            wintypes.HANDLE(job), JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
         )
         return job
     except Exception:
@@ -112,10 +148,11 @@ def _assign_to_windows_job(job: Any, proc: subprocess.Popen[Any]) -> None:
         return
     try:
         import ctypes
+        from ctypes import wintypes
 
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        handle = int(proc._handle)  # type: ignore[attr-defined]
-        kernel32.AssignProcessToJobObject(job, handle)
+        handle = wintypes.HANDLE(int(proc._handle))  # type: ignore[attr-defined]
+        kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), handle)
     except Exception:
         pass
 
@@ -125,8 +162,9 @@ def _close_windows_job(job: Any) -> None:
         return
     try:
         import ctypes
+        from ctypes import wintypes
 
-        ctypes.windll.kernel32.CloseHandle(job)  # type: ignore[attr-defined]
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(job))  # type: ignore[attr-defined]
     except Exception:
         pass
 
@@ -150,9 +188,9 @@ def terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
             pass
 
 
-def kill_all_active_ffmpeg() -> None:
+def kill_all_active_ffmpeg(*, scope: str | None = None) -> None:
     with _ACTIVE_PROCS_LOCK:
-        procs = list(_ACTIVE_PROCS)
+        procs = [proc for proc, owner in _ACTIVE_PROCS.items() if scope is None or owner[0] == scope]
     for p in procs:
         terminate_process_tree(p)
 
@@ -164,17 +202,22 @@ def _managed_popen(cmd: list[str], **kwargs: Any):
         popen_kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NO_WINDOW", 0))
     else:
         popen_kwargs.setdefault("start_new_session", True)
-    job = _create_windows_job_object()
-    proc = subprocess.Popen(cmd, **popen_kwargs)
-    _assign_to_windows_job(job, proc)
     with _ACTIVE_PROCS_LOCK:
-        _ACTIVE_PROCS.add(proc)
+        _check_deadline(math.inf, _MEDIA_CANCEL.get())
+        job = _create_windows_job_object()
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        except BaseException:
+            _close_windows_job(job)
+            raise
+        _assign_to_windows_job(job, proc)
+        _ACTIVE_PROCS[proc] = _MEDIA_OWNER.get()
     try:
         yield proc
     finally:
         terminate_process_tree(proc)
         with _ACTIVE_PROCS_LOCK:
-            _ACTIVE_PROCS.discard(proc)
+            _ACTIVE_PROCS.pop(proc, None)
         _close_windows_job(job)
 
 
@@ -192,34 +235,36 @@ def reset_nvenc_cache() -> None:
         _NVENC_AVAILABLE = None
 
 
-def nvenc_available(ffmpeg_exe: str | None) -> bool:
+def nvenc_available(ffmpeg_exe: str | None, *, cancel_event: threading.Event | None = None) -> bool:
     global _NVENC_AVAILABLE
-    if os.getenv("DEDUP_NVENC", "1").strip().lower() in ("0", "false", "no"):
+    if not ffmpeg_exe or os.getenv("DEDUP_NVENC", "1").strip().lower() in ("0", "false", "no"):
         return False
-    with _NVENC_LOCK:
+    cancel_event = cancel_event or _MEDIA_CANCEL.get()
+    while not _NVENC_LOCK.acquire(timeout=0.1):
+        _check_deadline(math.inf, cancel_event)
+    try:
+        _check_deadline(math.inf, cancel_event)
         if _NVENC_AVAILABLE is not None:
             return _NVENC_AVAILABLE
-        if not ffmpeg_exe:
-            _NVENC_AVAILABLE = False
-            return False
         try:
-            res = subprocess.run(
+            rc, _, _ = _capture_media_process(
                 [
                     ffmpeg_exe, "-v", "error", "-nostdin",
                     "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.1",
                     "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p4",
                     "-pix_fmt", "yuv420p", "-f", "null", "-",
                 ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=10, cancel_event=cancel_event,
             )
-            _NVENC_AVAILABLE = res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
+            _check_deadline(math.inf, cancel_event)
+            _NVENC_AVAILABLE = rc == 0
+        except Cancelled:
+            raise
+        except (MediaError, OSError, subprocess.SubprocessError):
             _NVENC_AVAILABLE = False
         return _NVENC_AVAILABLE
+    finally:
+        _NVENC_LOCK.release()
 
 
 def h264_encode_args(
@@ -230,8 +275,10 @@ def h264_encode_args(
     crf: int = 20,
     preset: str = "fast",
     allow_nvenc: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> list[str]:
-    if allow_nvenc and width >= 256 and height >= 256 and nvenc_available(ffmpeg_exe):
+    nvenc_options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    if allow_nvenc and width >= 256 and height >= 256 and nvenc_available(ffmpeg_exe, **nvenc_options):
         return [
             "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
             "-cq", str(crf + 1), "-b:v", "0", "-pix_fmt", "yuv420p",
@@ -288,7 +335,15 @@ def normalize_dedup_options(raw: dict[str, Any] | None = None) -> dict[str, Any]
 # Procedural asset synthesis (PIP scenic loops, sweep loop, watermark PNG)
 # ============================================================
 
-def _write_frames_mp4(ffmpeg_exe: str, frames: list[np.ndarray], fps: int, out_path: Path) -> None:
+def _write_frames_mp4(
+    ffmpeg_exe: str,
+    frames: list[np.ndarray],
+    fps: int,
+    out_path: Path,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
     h, w = frames[0].shape[:2]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp.mp4")
@@ -298,26 +353,71 @@ def _write_frames_mp4(ffmpeg_exe: str, frames: list[np.ndarray], fps: int, out_p
         "-i", "-", "-c:v", "libx264", "-preset", "fast", "-crf", "22",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(tmp),
     ]
-    with _managed_popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-    ) as proc:
-        try:
+    end = min(deadline if deadline is not None else math.inf, time.monotonic() + 60.0)
+    try:
+        _check_deadline(end, cancel_event)
+        with _managed_popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        ) as proc:
             assert proc.stdin is not None
             assert proc.stderr is not None
-            for frame in frames:
-                proc.stdin.write(frame.tobytes())
-            proc.stdin.close()
-            stderr = proc.stderr.read()
-            if proc.wait(timeout=60) != 0:
+            stdin, stderr = proc.stdin, proc.stderr
+            error_tail = bytearray()
+            pipe_errors: list[Exception] = []
+            stop_writing = threading.Event()
+
+            def write_frames() -> None:
+                try:
+                    with stdin:
+                        for frame in frames:
+                            if stop_writing.is_set():
+                                break
+                            stdin.write(frame.tobytes())
+                except OSError as exc:
+                    pipe_errors.append(exc)
+
+            def drain_errors() -> None:
+                try:
+                    with stderr:
+                        while chunk := stderr.read1(16 * 1024):
+                            error_tail.extend(chunk)
+                            del error_tail[:-4096]
+                except OSError as exc:
+                    pipe_errors.append(exc)
+
+            readers = [
+                threading.Thread(target=drain_errors, daemon=True),
+                threading.Thread(target=write_frames, daemon=True),
+            ]
+            for worker in readers:
+                worker.start()
+            try:
+                while proc.poll() is None or any(worker.is_alive() for worker in readers):
+                    _check_deadline(end, cancel_event)
+                    time.sleep(0.05)
+                _check_deadline(end, cancel_event)
+            finally:
+                stop_writing.set()
+                terminate_process_tree(proc)
+                proc.wait(timeout=5)
+                for worker in readers:
+                    worker.join(timeout=5)
+
+            if proc.returncode or pipe_errors:
+                error = error_tail.decode(errors="replace").strip()
                 raise MediaError(
-                    f"Failed to generate built-in asset: {stderr.decode(errors='ignore')[:160]}"
+                    "生成内置视频素材失败: "
+                    f"{error[-320:] or (str(pipe_errors[0]) if pipe_errors else proc.returncode)}"
                 )
             os.replace(tmp, out_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
-def generate_scenic_loop(ffmpeg_exe: str, kind: str, out_path: Path) -> Path:
+def generate_scenic_loop(
+    ffmpeg_exe: str, kind: str, out_path: Path, *,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> Path:
     """Synthesize seamless 480x270 24fps 72-frame scenic PIP loop (meadow_sky / ocean_sunset / alpine_mist)."""
     w, h, fps, total = 480, 270, 24, 72
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -325,6 +425,7 @@ def generate_scenic_loop(ffmpeg_exe: str, kind: str, out_path: Path) -> Path:
     yn = yy / h
     frames: list[np.ndarray] = []
     for idx in range(total):
+        _check_deadline(deadline if deadline is not None else math.inf, cancel_event)
         phase = 2.0 * math.pi * idx / total
         img = np.zeros((h, w, 3), dtype=np.float32)
         if kind == "meadow_sky":
@@ -386,11 +487,14 @@ def generate_scenic_loop(ffmpeg_exe: str, kind: str, out_path: Path) -> Path:
             img[:, :, 1] = np.where(r2, 118 + 30 * mist, img[:, :, 1])
             img[:, :, 2] = np.where(r2, 65 + 20 * mist, img[:, :, 2])
         frames.append(np.clip(img, 0, 255).astype(np.uint8))
-    _write_frames_mp4(ffmpeg_exe, frames, fps, out_path)
+    _write_frames_mp4(ffmpeg_exe, frames, fps, out_path, deadline=deadline, cancel_event=cancel_event)
     return out_path
 
 
-def generate_sweep_loop(ffmpeg_exe: str, interval: float, out_path: Path) -> Path:
+def generate_sweep_loop(
+    ffmpeg_exe: str, interval: float, out_path: Path, *,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> Path:
     """Synthesize pure-black diagonal soft light beam loop video."""
     w, h, fps = 240, 240, 24
     total = max(24, int(round(interval * fps)))
@@ -399,6 +503,7 @@ def generate_sweep_loop(ffmpeg_exe: str, interval: float, out_path: Path) -> Pat
     diag = (xx / w) * 0.85 + (yy / h) * 0.65
     frames: list[np.ndarray] = []
     for idx in range(total):
+        _check_deadline(deadline if deadline is not None else math.inf, cancel_event)
         if idx < sweep_frames:
             pos = -0.35 + (idx / max(1, sweep_frames - 1)) * 2.2
             dist = np.abs(diag - pos)
@@ -410,7 +515,7 @@ def generate_sweep_loop(ffmpeg_exe: str, interval: float, out_path: Path) -> Pat
         else:
             frame = np.zeros((h, w, 3), dtype=np.uint8)
         frames.append(frame)
-    _write_frames_mp4(ffmpeg_exe, frames, fps, out_path)
+    _write_frames_mp4(ffmpeg_exe, frames, fps, out_path, deadline=deadline, cancel_event=cancel_event)
     return out_path
 
 
@@ -455,7 +560,22 @@ def render_watermark_png(text: str, font_size: int, opacity_percent: int, out_pa
 _ASSET_LOCK = threading.Lock()
 
 
-def ensure_scenic_asset(ffmpeg_exe: str, assets_dir: Path, preset: str = "auto") -> Path:
+@contextmanager
+def _lock_assets(deadline: float | None, cancel_event: threading.Event | None):
+    end = deadline if deadline is not None else math.inf
+    while not _ASSET_LOCK.acquire(timeout=0.1):
+        _check_deadline(end, cancel_event)
+    try:
+        _check_deadline(end, cancel_event)
+        yield
+    finally:
+        _ASSET_LOCK.release()
+
+
+def ensure_scenic_asset(
+    ffmpeg_exe: str, assets_dir: Path, preset: str = "auto", *,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> Path:
     pip_dir = assets_dir / "pip"
     custom_dir = assets_dir / "pip_custom"
     pip_dir.mkdir(parents=True, exist_ok=True)
@@ -467,11 +587,11 @@ def ensure_scenic_asset(ffmpeg_exe: str, assets_dir: Path, preset: str = "auto")
             if cf.stem == preset or cf.name == preset:
                 return cf
 
-    with _ASSET_LOCK:
+    with _lock_assets(deadline, cancel_event):
         for kind in SCENIC_PRESETS:
             target = pip_dir / f"{kind}.mp4"
             if not target.is_file() or target.stat().st_size < 1024:
-                generate_scenic_loop(ffmpeg_exe, kind, target)
+                generate_scenic_loop(ffmpeg_exe, kind, target, deadline=deadline, cancel_event=cancel_event)
 
     if preset in SCENIC_PRESETS:
         return pip_dir / f"{preset}.mp4"
@@ -480,14 +600,17 @@ def ensure_scenic_asset(ffmpeg_exe: str, assets_dir: Path, preset: str = "auto")
     return random.choice(pool)
 
 
-def ensure_sweep_asset(ffmpeg_exe: str, assets_dir: Path, interval: float) -> Path:
+def ensure_sweep_asset(
+    ffmpeg_exe: str, assets_dir: Path, interval: float, *,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> Path:
     sweep_dir = assets_dir / "sweep"
     sweep_dir.mkdir(parents=True, exist_ok=True)
     tag = int(round(interval * 10))
     target = sweep_dir / f"sweep_{tag}.mp4"
-    with _ASSET_LOCK:
+    with _lock_assets(deadline, cancel_event):
         if not target.is_file() or target.stat().st_size < 512:
-            generate_sweep_loop(ffmpeg_exe, interval, target)
+            generate_sweep_loop(ffmpeg_exe, interval, target, deadline=deadline, cancel_event=cancel_event)
     return target
 
 
@@ -664,33 +787,74 @@ def _parse_fps(rate_str: str) -> float:
         return 30.0
 
 
-def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_path: str = "") -> dict[str, Any]:
-    exe = ffprobe_exe or find_ffmpeg_binary("ffprobe", custom_ffmpeg_path)
-    if not exe:
-        raise MediaError(
-            "未找到 ffprobe 可执行文件。请在「系统设置」中配置 FFmpeg 目录，"
-            "或将 ffmpeg.exe 与 ffprobe.exe 放入程序同级 tools/ffmpeg/bin/ 文件夹。"
-        )
+def _display_aspect_ratio(stream: dict[str, Any], width: int, height: int) -> float:
+    numerator, _, denominator = str(stream.get("sample_aspect_ratio") or "").partition(":")
+    if numerator.isdecimal() and denominator.isdecimal() and int(numerator) and int(denominator):
+        width *= int(numerator)
+        height *= int(denominator)
+    rotation = next(
+        (item["rotation"] for item in stream.get("side_data_list") or [] if "rotation" in item),
+        (stream.get("tags") or {}).get("rotate", 0),
+    )
+    try:
+        angle = float(rotation) % 180
+    except (ValueError, TypeError):
+        angle = 0
+    if angle == 90:
+        return height / width
+    if angle and math.isfinite(angle):
+        sin, cos = abs(math.sin(math.radians(angle))), abs(math.cos(math.radians(angle)))
+        return (width * cos + height * sin) / (width * sin + height * cos)
+    return width / height
+
+
+def _capture_media_process(
+    cmd: list[str], *,
+    timeout: float,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, bytes, bytes]:
+    end = min(deadline if deadline is not None else math.inf, time.monotonic() + timeout)
+    _check_deadline(end, cancel_event)
+    with _managed_popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            while True:
+                _check_deadline(end, cancel_event)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.15, max(0.01, end - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    continue
+                _check_deadline(end, cancel_event)
+                return proc.returncode, stdout, stderr
+        finally:
+            if proc.poll() is None:
+                terminate_process_tree(proc)
+                proc.wait(timeout=5)
+
+
+def probe_video(
+    video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_path: str = "", *,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    exe = ffprobe_exe or require_ffprobe(custom_ffmpeg_path)
     if not Path(video_path).is_file():
         raise MediaError(f"视频文件不存在: {video_path}")
     cmd = [
         exe, "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams", str(video_path),
     ]
-    res = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    if res.returncode != 0:
-        raise MediaError(f"ffprobe 检测失败: {res.stderr.decode(errors='ignore')[:200]}")
-    info = json.loads(res.stdout.decode("utf-8", errors="ignore") or "{}")
+    rc, stdout, stderr = _capture_media_process(cmd, timeout=30, deadline=deadline, cancel_event=cancel_event)
+    if rc:
+        raise MediaError(f"ffprobe 检测失败: {stderr.decode(errors='ignore')[:200]}")
+    info = json.loads(stdout.decode("utf-8", errors="ignore") or "{}")
     streams = info.get("streams") or []
     fmt = info.get("format") or {}
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    v_stream = next(
+        (s for s in streams if s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")),
+        None,
+    )
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if not v_stream:
         raise MediaError("视频文件不包含有效视频流。")
@@ -701,7 +865,7 @@ def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_
         raise MediaError("无法读取视频分辨率。")
 
     duration = float(fmt.get("duration") or v_stream.get("duration") or 0.0)
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         raise MediaError("视频时长无效。")
 
     fps = _parse_fps(str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "30/1"))
@@ -712,6 +876,7 @@ def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_
     return {
         "width": width,
         "height": height,
+        "display_aspect_ratio": _display_aspect_ratio(v_stream, width, height),
         "duration": duration,
         "video_duration": v_dur,
         "audio_duration": a_dur,
@@ -724,24 +889,23 @@ def probe_video(video_path: Path, ffprobe_exe: str | None = None, custom_ffmpeg_
     }
 
 
-def _run_ffmpeg_decode_probe(ff: str, args: list[str], *, timeout: float = 30.0) -> tuple[bool, int, str]:
-    res = subprocess.run(
+def _run_ffmpeg_decode_probe(
+    ff: str, args: list[str], *, timeout: float = 30.0,
+    deadline: float | None = None, cancel_event: threading.Event | None = None,
+) -> tuple[bool, int, str]:
+    rc, stdout, stderr = _capture_media_process(
         [ff, "-v", "error", "-xerror", "-nostdin", *args, "-progress", "pipe:1", "-f", "null", "-"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=timeout, deadline=deadline, cancel_event=cancel_event,
     )
-    stdout_txt = res.stdout.decode("utf-8", errors="ignore")
+    stdout_txt = stdout.decode("utf-8", errors="ignore")
     frames = 0
     for line in stdout_txt.splitlines():
         if line.startswith("frame="):
             val = line.split("=", 1)[1].strip()
             if val.isdigit():
                 frames = max(frames, int(val))
-    err_txt = res.stderr.decode("utf-8", errors="ignore").strip()
-    return res.returncode == 0, frames, err_txt
+    err_txt = stderr.decode("utf-8", errors="ignore").strip()
+    return rc == 0, frames, err_txt
 
 
 def verify_video_integrity(
@@ -749,24 +913,35 @@ def verify_video_integrity(
     ffmpeg_exe: str | None = None,
     ffprobe_exe: str | None = None,
     custom_ffmpeg_path: str = "",
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run ffprobe metadata check + strict head & tail FFmpeg decode verification (-xerror + decoded frames)."""
-    meta = probe_video(video_path, ffprobe_exe=ffprobe_exe, custom_ffmpeg_path=custom_ffmpeg_path)
+    meta = probe_video(
+        video_path, ffprobe_exe=ffprobe_exe, custom_ffmpeg_path=custom_ffmpeg_path,
+        deadline=deadline, cancel_event=cancel_event,
+    )
     ff = ffmpeg_exe or find_ffmpeg_binary("ffmpeg", custom_ffmpeg_path)
     if ff:
         dur = float(meta.get("duration") or 0.0)
         if dur <= 2.0:
-            ok, frames, err = _run_ffmpeg_decode_probe(ff, ["-i", str(video_path), "-map", "0:v:0"])
+            ok, frames, err = _run_ffmpeg_decode_probe(
+                ff, ["-i", str(video_path), "-map", "0:v:0"],
+                deadline=deadline, cancel_event=cancel_event,
+            )
             if not ok or frames <= 0:
                 raise MediaError(f"视频解码校验失败: {err[:200] or '未解出有效视频帧'}")
         else:
             ok_h, frames_h, err_h = _run_ffmpeg_decode_probe(
-                ff, ["-i", str(video_path), "-t", "1", "-map", "0:v:0"]
+                ff, ["-i", str(video_path), "-t", "1", "-map", "0:v:0"],
+                deadline=deadline, cancel_event=cancel_event,
             )
             if not ok_h or frames_h <= 0:
                 raise MediaError(f"视频头部解码校验失败: {err_h[:200] or '未解出有效视频帧'}")
             ok_t, frames_t, err_t = _run_ffmpeg_decode_probe(
-                ff, ["-sseof", "-1", "-i", str(video_path), "-t", "1", "-map", "0:v:0"]
+                ff, ["-sseof", "-1", "-i", str(video_path), "-t", "1", "-map", "0:v:0"],
+                deadline=deadline, cancel_event=cancel_event,
             )
             if not ok_t or frames_t <= 0:
                 # If seeking near EOF failed or produced no frame (e.g. truncated tail), fail clearly
@@ -791,12 +966,15 @@ def run_dedup(
 ) -> dict[str, Any]:
     """Execute 6-stage FFmpeg deduplication pipeline with NVENC auto-fallback and integrity check."""
     ffmpeg_exe = find_ffmpeg_binary("ffmpeg", custom_ffmpeg_path)
-    ffprobe_exe = find_ffmpeg_binary("ffprobe", custom_ffmpeg_path)
-    if not ffmpeg_exe or not ffprobe_exe:
+    ffprobe_exe = require_ffprobe(custom_ffmpeg_path)
+    if not ffmpeg_exe:
         raise MediaError("未检测到 FFmpeg/FFprobe，请在系统设置中配置路径或放入 tools/ffmpeg/bin/。")
 
     opts = normalize_dedup_options(options)
-    meta = probe_video(input_path, ffprobe_exe=ffprobe_exe)
+    job_started = time.monotonic()
+    meta = probe_video(input_path, ffprobe_exe=ffprobe_exe, cancel_event=cancel_event)
+    max_seconds = max(300.0, min(1800.0, meta["duration"] * 20.0))
+    deadline = job_started + max_seconds
     out_w = meta["width"] - (meta["width"] % 2)
     out_h = meta["height"] - (meta["height"] % 2)
 
@@ -809,13 +987,17 @@ def run_dedup(
     tmp_dir = Path(tempfile.mkdtemp(prefix="zidongbanyun_dedup_"))
     try:
         if opts["pip"]["enabled"]:
-            pip_asset = ensure_scenic_asset(ffmpeg_exe, assets_dir, opts["pip"]["preset"])
+            pip_asset = ensure_scenic_asset(
+                ffmpeg_exe, assets_dir, opts["pip"]["preset"], deadline=deadline, cancel_event=cancel_event,
+            )
             input_args.extend(["-stream_loop", "-1", "-i", str(pip_asset)])
             pip_idx = next_idx
             next_idx += 1
 
         if opts["sweep"]["enabled"]:
-            sweep_asset = ensure_sweep_asset(ffmpeg_exe, assets_dir, opts["sweep"]["interval"])
+            sweep_asset = ensure_sweep_asset(
+                ffmpeg_exe, assets_dir, opts["sweep"]["interval"], deadline=deadline, cancel_event=cancel_event,
+            )
             input_args.extend(["-stream_loop", "-1", "-i", str(sweep_asset)])
             sweep_idx = next_idx
             next_idx += 1
@@ -841,10 +1023,10 @@ def run_dedup(
         tmp_out = output_path.with_suffix(".dedup_tmp.mp4")
 
         def _execute(use_nvenc: bool) -> None:
-            if cancel_event and cancel_event.is_set():
-                raise Cancelled("去重任务已取消")
+            _check_deadline(deadline, cancel_event)
             enc_args = h264_encode_args(
-                ffmpeg_exe, out_w, out_h, crf=20, preset="fast", allow_nvenc=use_nvenc
+                ffmpeg_exe, out_w, out_h, crf=20, preset="fast", allow_nvenc=use_nvenc,
+                cancel_event=cancel_event,
             )
             cmd: list[str] = [
                 ffmpeg_exe, "-y", "-nostdin", "-v", "error",
@@ -907,8 +1089,6 @@ def run_dedup(
                 t_err.start()
                 t_out.start()
 
-                max_seconds = max(300.0, min(1800.0, eff_duration * 20.0))
-                deadline = time.monotonic() + max_seconds
                 while proc.poll() is None:
                     if cancel_event and cancel_event.is_set():
                         terminate_process_tree(proc)
@@ -942,7 +1122,10 @@ def run_dedup(
                 else:
                     raise
 
-            out_meta = verify_video_integrity(tmp_out, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe)
+            out_meta = verify_video_integrity(
+                tmp_out, ffmpeg_exe=ffmpeg_exe, ffprobe_exe=ffprobe_exe,
+                deadline=deadline, cancel_event=cancel_event,
+            )
             os.replace(tmp_out, output_path)
         finally:
             tmp_out.unlink(missing_ok=True)

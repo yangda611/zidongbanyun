@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowRight,
   Clock,
@@ -17,7 +18,8 @@ import {
   Video,
 } from 'lucide-react';
 import { api } from '../api';
-import { getPollNowToast } from '../taskPresentation.js';
+import { logStore } from '../liveStores';
+import { getPollNowToast, getSchedulerLoopErrors } from '../taskPresentation.js';
 import QuickStartWizard from './QuickStartWizard';
 import { Tooltip } from './Tooltip';
 
@@ -28,13 +30,11 @@ const LOG_LEVEL_COLORS = {
   ERROR: 'text-[#efa7a2]',
 };
 
-export default function DashboardView({
+const DashboardView = memo(function DashboardView({
   stats,
   scheduler,
-  logs,
   profiles,
   onRefresh,
-  onClearLogs,
   onNavigate,
   showOnboarding,
   onboardingCompleted,
@@ -44,6 +44,7 @@ export default function DashboardView({
   ffmpegInstallProgress,
   notify,
 }) {
+  const logs = useSyncExternalStore(logStore.subscribe, logStore.getSnapshot, logStore.getSnapshot);
   const [busy, setBusy] = useState(false);
   const [levelFilter, setLevelFilter] = useState('ALL');
   const [browserFilter, setBrowserFilter] = useState('');
@@ -65,11 +66,16 @@ export default function DashboardView({
     });
   }, [logs, levelFilter, browserFilter, keyword]);
 
+  const lastLog = filteredLogs[filteredLogs.length - 1];
+  const lastLogToken = lastLog
+    ? lastLog.id ?? `${lastLog.timestamp || ''}-${lastLog.module || ''}-${lastLog.message || ''}`
+    : null;
+
   useEffect(() => {
     if (autoScroll && logEndRef.current) {
       logEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [filteredLogs.length, autoScroll]);
+  }, [lastLogToken, filteredLogs.length, autoScroll]);
 
   const handleToggleEngine = async () => {
     setBusy(true);
@@ -117,8 +123,13 @@ export default function DashboardView({
   };
 
   const handleClear = async () => {
-    await api.clearLogs();
-    onClearLogs();
+    try {
+      await api.clearLogs();
+      logStore.clear();
+      notify('实时运行日志已清空', 'info');
+    } catch (err) {
+      notify(err.message || '清空日志失败', 'error');
+    }
   };
 
   const handleExportLogs = async () => {
@@ -127,14 +138,17 @@ export default function DashboardView({
       const a = document.createElement('a');
       a.href = blobUrl;
       a.download = 't2y_logs.txt';
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(blobUrl);
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     } catch (err) {
       notify(err.message || '导出日志失败', 'error');
     }
   };
 
   const running = Boolean(scheduler?.running);
+  const loopErrors = getSchedulerLoopErrors(scheduler);
 
   return (
     <div className="space-y-5">
@@ -158,7 +172,7 @@ export default function DashboardView({
         visible={showOnboarding}
         onboardingCompleted={onboardingCompleted}
         onComplete={onOnboardingComplete}
-        onDismiss={onboardingCompleted ? onToggleOnboarding : null}
+        onDismiss={onToggleOnboarding}
         onOpenTutorial={onOpenTutorial}
         onReadinessChange={setReadiness}
         ffmpegInstallProgress={ffmpegInstallProgress}
@@ -235,6 +249,40 @@ export default function DashboardView({
             </button>
           </div>
         </div>
+
+        {!running && loopErrors.length > 0 && (
+          <div className="mt-3 pt-3 border-t border-[var(--line)]">
+            <div className="rounded-[8px] border border-[var(--red)]/35 bg-[var(--red-bg)] px-3.5 py-2.5 text-[12.5px] space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-semibold text-[var(--red)]">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  后台调度循环异常退出，引擎已自动停止
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="btn-secondary btn-compact"
+                >
+                  检查系统配置
+                </button>
+              </div>
+              <ul className="space-y-1 text-[12px] text-[var(--text)]">
+                {loopErrors.map((loop) => (
+                  <li key={loop.key} className="break-all">
+                    <span className="font-semibold">{loop.label}</span>
+                    <span className="t2y-mono text-[11px] text-[var(--muted)] ml-1">
+                      ({loop.key})
+                    </span>
+                    ：<span className="text-[var(--red)]">{loop.lastError}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="text-[11.5px] text-[var(--muted)]">
+                请先核查相关配置并修复异常后，再点击右上角「启动全自动任务」重新启动引擎。
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 5 KPI Cards */}
@@ -399,7 +447,7 @@ export default function DashboardView({
           ) : (
             filteredLogs.map((entry, idx) => (
               <div
-                key={`${entry.timestamp}-${idx}`}
+                key={entry.id ?? `${entry.timestamp}-${entry.module || ''}-${idx}`}
                 className="grid grid-cols-[136px_64px_minmax(0,1fr)] gap-2 items-baseline hover:bg-white/[0.03] px-1 rounded"
               >
                 <span className="text-[#8d978f] text-[11px] shrink-0">
@@ -505,4 +553,6 @@ export default function DashboardView({
       </section>
     </div>
   );
-}
+});
+
+export default DashboardView;

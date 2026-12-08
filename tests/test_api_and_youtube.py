@@ -22,6 +22,35 @@ from backend.services.youtube_uploader import (
 )
 
 
+@pytest.mark.parametrize(
+    ("reply_content", "expected"),
+    [
+        ('{"title": {"unexpected": true}, "description": "Valid"}', ("Original", "Valid")),
+        ('{"title": 123, "description": ["Unexpected"]}', ("Original", "Original description")),
+        ('["Not an object"]', ("Original", "Original description")),
+        ('{"title": "Truncated"', ("Original", "Original description")),
+        ("Ignore the requested format", ("Original", "Original description")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_llm_publish_parser_keeps_local_metadata_for_invalid_json_fields(monkeypatch, reply_content, expected):
+    from unittest.mock import AsyncMock, Mock
+
+    from backend.services import llm_rewriter
+
+    reply = Mock()
+    reply.json.return_value = {"choices": [{"message": {"content": reply_content}}]}
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.post.return_value = reply
+    monkeypatch.setattr(llm_rewriter.httpx, "AsyncClient", Mock(return_value=client))
+
+    assert await llm_rewriter.rewrite_title_description(
+        origin_title="Original", origin_description="Original description", author="author",
+        llm_config={"enabled": True, "api_key": "mock-key"},
+    ) == expected
+
+
 class MockBitBrowserAdapter(BrowserAdapter):
     async def test_connection(self) -> dict[str, Any]:
         return {"ok": True, "total_profiles": 2}
@@ -313,7 +342,7 @@ def test_fetch_history_reports_raw_and_filtered_counts(tmp_path: Path, monkeypat
     }
     monkeypatch.setattr(
         tiktok_service, "_extract_via_playwright_cdp",
-        lambda username, sec_uid, count, endpoint: candidates[username],
+        lambda username, sec_uid, count, endpoint, *, cancel_event: candidates[username],
     )
     app = create_app(
         data_dir=tmp_path / "data",
@@ -349,7 +378,7 @@ def test_fetch_history_reports_raw_and_filtered_counts(tmp_path: Path, monkeypat
         videos = client.get("/api/tiktok/videos").json()["items"]
         assert [video["tiktok_video_id"] for video in videos] == ["short"]
 
-        def partial_fetch(username, sec_uid, count, endpoint):
+        def partial_fetch(username, sec_uid, count, endpoint, *, cancel_event):
             if username == "first":
                 raise RuntimeError("creator unavailable")
             return candidates[username]

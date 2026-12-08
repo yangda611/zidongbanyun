@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from backend.adapters.browser_base import BrowserAdapterError
+from backend.adapters.browser_base import BrowserAdapterError, BrowserProfileBusyError
 from backend.api.state import AppContext, get_ctx
 from backend.db.database import ProfileAlreadyExists
 from backend.db.models import ProfileCreateUpdate, ProfilePatch, ProfilesImportPayload
+from backend.db.settings_schema import validate_profile_options
 from backend.services.youtube_uploader import check_youtube_account_status
 
 router = APIRouter(prefix="/api/profiles", tags=["profiles"])
@@ -34,16 +36,21 @@ def create_or_update_profile(
     if data.get("creators") is not None:
         data["creators"] = [c.model_dump() for c in payload.creators or []]
     try:
-        profile = ctx.db.upsert_profile(data, create_only=create_only)
+        validate_profile_options(data)
+        profile = ctx.db.upsert_profile(data, create_only=create_only, include_cancelled_pending=True)
     except ProfileAlreadyExists as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     ctx.log_bus.info(
         f"保存窗口配置: {profile['name'] or profile['browser_id']}",
         browser_id=profile["browser_id"],
         profile_name=profile["name"],
         module="profiles",
     )
-    return {"profile": profile}
+    cancelled_pending = profile.pop("cancelled_pending")
+    ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
+    return {"profile": profile, "cancelled_pending": cancelled_pending}
 
 
 @router.patch("/{profile_id}")
@@ -53,7 +60,11 @@ def patch_profile(
     patch_data = payload.model_dump(exclude_unset=True)
     if "creators" in patch_data and payload.creators is not None:
         patch_data["creators"] = [c.model_dump() for c in payload.creators]
-    profile = ctx.db.patch_profile(profile_id, patch_data)
+    try:
+        validate_profile_options({key: value for key, value in patch_data.items() if value is not None})
+        profile = ctx.db.patch_profile(profile_id, patch_data, include_cancelled_pending=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not profile:
         raise HTTPException(status_code=404, detail="窗口配置不存在")
     ctx.log_bus.info(
@@ -62,22 +73,24 @@ def patch_profile(
         profile_name=profile["name"],
         module="profiles",
     )
-    return {"profile": profile}
+    cancelled_pending = profile.pop("cancelled_pending")
+    ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
+    return {"profile": profile, "cancelled_pending": cancelled_pending}
 
 
 @router.delete("/{profile_id}")
 def delete_profile(profile_id: int, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-    existing = ctx.db.get_profile(profile_id)
-    if not existing:
+    summary = ctx.db.delete_profile_with_summary(profile_id)
+    if not summary:
         raise HTTPException(status_code=404, detail="窗口配置不存在")
-    ctx.db.delete_profile(profile_id)
     ctx.log_bus.warn(
-        f"删除窗口配置: {existing['name'] or existing['browser_id']}",
-        browser_id=existing["browser_id"],
-        profile_name=existing["name"],
+        f"删除窗口配置: {summary['name'] or summary['browser_id']}",
+        browser_id=summary["browser_id"],
+        profile_name=summary["name"],
         module="profiles",
     )
-    return {"deleted": True}
+    ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
+    return {"deleted": True, "cancelled_pending": summary["cancelled_pending"]}
 
 
 @router.post("/sync-bitbrowser")
@@ -107,6 +120,8 @@ async def open_in_bitbrowser(profile_id: int, ctx: AppContext = Depends(get_ctx)
     try:
         # Manual "Open Browser" button should always launch a visible window for login/debugging
         session = await adapter.open_profile(profile["browser_id"], headless=False)
+    except BrowserProfileBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except BrowserAdapterError as exc:
         ctx.log_bus.error(
             f"打开比特浏览器窗口失败: {exc}",
@@ -217,10 +232,19 @@ def export_profiles_config(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]
 def import_profiles_config(
     payload: ProfilesImportPayload, ctx: AppContext = Depends(get_ctx)
 ) -> dict[str, Any]:
-    summary = ctx.db.import_config(payload.model_dump())
+    try:
+        summary = ctx.db.import_config(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=422, detail="备份数据与现有配置冲突，未导入任何项目") from exc
     ctx.log_bus.success(
         f"配置 JSON 导入成功：共导入 {summary['imported_profiles']} 个窗口配置",
         module="profiles",
     )
     ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
-    return {"summary": summary, "items": ctx.db.list_profiles()}
+    return {
+        "summary": summary,
+        "ignored_security_fields": summary.get("ignored_security_fields", []),
+        "items": ctx.db.list_profiles(),
+    }

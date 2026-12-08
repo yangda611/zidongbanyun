@@ -65,11 +65,13 @@ async def rewrite_title_description(
     except Exception as exc:
         raise LLMRewriteError(f"AI 改写请求失败: {exc}") from exc
 
+    raw_text = ""
     try:
         raw_content = data["choices"][0]["message"]["content"]
         if not isinstance(raw_content, str) or not raw_content.strip():
             raise ValueError("empty content")
-        content = raw_content.strip()
+        raw_text = raw_content.strip()
+        content = raw_text
         if content.startswith("```"):
             content = content.strip("`")
             if content.lower().startswith("json"):
@@ -77,25 +79,18 @@ async def rewrite_title_description(
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
             raise ValueError("non-object JSON")
-        raw_title = str(parsed.get("title") or "").strip()
-        raw_desc = str(parsed.get("description") or "").strip()
-        if strict and not raw_title:
-            raise LLMRewriteError("模型返回 JSON 缺少有效的 title 字段。")
-        return raw_title or origin_title, raw_desc or origin_description
-    except LLMRewriteError:
-        raise
-    except Exception:
-        # Graceful fallback to plain text title if model didn't return strict JSON
-        raw_text = ""
-        try:
-            val = data["choices"][0]["message"]["content"]
-            raw_text = val.strip() if isinstance(val, str) else ""
-        except Exception:
-            pass
-        if raw_text:
-            first_line = raw_text.splitlines()[0].strip()[:100]
-            if first_line:
-                return first_line, origin_description
+    except (IndexError, KeyError, TypeError, ValueError):
         if strict:
+            # A connectivity test can still show plain text from a reachable model.
+            if raw_text and not raw_text.startswith(("{", "[", "```")):
+                return raw_text.splitlines()[0].strip()[:100], origin_description
             raise LLMRewriteError("接口返回 HTTP 200 但未包含有效的模型文本输出，请检查 Base URL 与模型名称。")
         return origin_title, origin_description
+
+    title = parsed.get("title")
+    description = parsed.get("description")
+    title = title.strip() if isinstance(title, str) else ""
+    description = description.strip() if isinstance(description, str) else ""
+    if strict and not title:
+        raise LLMRewriteError("模型返回 JSON 缺少有效的 title 字段。")
+    return title or origin_title, description or origin_description

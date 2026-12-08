@@ -6,6 +6,7 @@ import copy
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,25 @@ def get_data_dir(app_root: Path | None = None) -> Path:
     root = app_root or get_app_root()
     data_dir = root / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir
+
+
+def validate_startup_data_dir() -> Path:
+    """Probe actual create/write/sync/remove access before taking the instance lock."""
+    location = os.environ.get("ZIDONGBANYUN_HOME", "").strip() or "当前安装目录"
+    try:
+        data_dir = get_app_root() / "data"
+        location = str(data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=data_dir, prefix=".write-test-") as test_file:
+            test_file.write(b"T2Y")
+            test_file.flush()
+            os.fsync(test_file.fileno())
+    except (OSError, RuntimeError) as exc:
+        raise OSError(
+            f"无法写入便携数据目录 {location}。请将程序移至可写目录，"
+            "或将 ZIDONGBANYUN_HOME 设置为可写目录。"
+        ) from exc
     return data_dir
 
 
@@ -103,10 +123,10 @@ DEFAULT_DEDUP_OPTIONS: dict[str, Any] = {
 DEFAULT_PUBLISH_OPTIONS: dict[str, Any] = {
     "use_original_title": True,
     "visibility": "public",  # public | unlisted | private | schedule
-    "schedule_delay_minutes": 60,
+    "schedule_delay_minutes": 60,  # delay from the Studio browser's current time
     "not_made_for_kids": True,
     "strip_mentions": False,
-    "append_shorts_tag": False,
+    "append_shorts_tag": False,  # false keeps the original title's existing Shorts tags
     "title_prefix": "",
     "title_suffix": "",
     "sensitive_words": [],  # list of {"find": "...", "replace": "..."}
@@ -115,8 +135,8 @@ DEFAULT_PUBLISH_OPTIONS: dict[str, Any] = {
     "tags": [],
     "playlist": "",
     "comments_mode": "allow_all",  # allow_all | hold_inappropriate | hold_all | disable
-    "category": "",
-    "language": "",
+    "category": "",  # Studio category value or exact option label, blank keeps Studio's default
+    "language": "",  # Studio video language value or exact option label, blank keeps Studio's default
     "auto_close_window": True,
     "cleanup_temp_files": False,
     "llm_rewrite_enabled": False,

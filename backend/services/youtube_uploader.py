@@ -6,15 +6,16 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, TypeGuard
+from unicodedata import category as unicode_category, normalize
 from urllib.parse import parse_qs, urlsplit
 
-from backend.adapters.browser_base import BrowserAdapter, BrowserAdapterError
+from backend.adapters.browser_base import BrowserAdapter, BrowserAdapterError, BrowserSessionInfo
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
-from backend.services.llm_rewriter import rewrite_title_description
+from backend.services.llm_rewriter import LLMRewriteError, rewrite_title_description
 
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,79 @@ class AccountCheckResult:
 # Metadata & Title Preparation (SPEC Defaults: Original Title, Public, Not Made For Kids)
 # ============================================================
 
+_SHORTS_TAG = re.compile(r"(?<!\w)#shorts(?!\w)", re.IGNORECASE)
+_STUDIO_INVALID_TEXT = re.compile(r"[<>\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def _sensitive_rules(opts: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (str(rule["find"]), str(rule.get("replace") or ""))
+        for rule in opts.get("sensitive_words") or []
+        if isinstance(rule, dict) and rule.get("find")
+    ]
+
+
+def _replace_sensitive(text: str, rules: list[tuple[str, str]]) -> str:
+    for find, replacement in rules:
+        text = text.replace(find, replacement)
+    return text
+
+
+def _truncate_studio_text(text: str, limit: int) -> str:
+    # Studio counts UTF-16 code units. Do not split a supplementary character.
+    return text.encode("utf-16-le", errors="ignore")[:limit * 2].decode("utf-16-le", errors="ignore")
+
+
+def _has_visible_metadata(text: str) -> bool:
+    return any(unicode_category(char)[0] in "LNPS" for char in text)
+
+
+def _valid_studio_rewrite(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and not _STUDIO_INVALID_TEXT.search(value) and _has_visible_metadata(value)
+
+
+def _format_title(value: str, opts: dict[str, Any], rules: list[tuple[str, str]]) -> str:
+    title = " ".join(value.split())
+    if opts.get("strip_mentions"):
+        title = re.sub(r"@[\w.\-]+", "", title).strip()
+    append_shorts = opts.get("append_shorts_tag")
+    if append_shorts:
+        title = " ".join(_SHORTS_TAG.sub("", title).split())
+
+    prefix = str(opts.get("title_prefix") or "")
+    suffix = str(opts.get("title_suffix") or "")
+    # A rewrite can echo the original title, including configured affixes.
+    for existing in dict.fromkeys((prefix, _replace_sensitive(prefix, rules))):
+        while existing and title.startswith(existing):
+            title = title.removeprefix(existing)
+    for existing in dict.fromkeys((suffix, _replace_sensitive(suffix, rules))):
+        while existing and title.endswith(existing):
+            title = title.removesuffix(existing)
+    if not _has_visible_metadata(_STUDIO_INVALID_TEXT.sub("", _replace_sensitive(title, rules))):
+        return ""
+    safe_title = _STUDIO_INVALID_TEXT.sub("", _replace_sensitive(f"{prefix}{title}{suffix}", rules))
+    title = " ".join(safe_title.split())
+    if opts.get("strip_mentions"):
+        title = " ".join(re.sub(r"@[\w.\-]+", "", title).split())
+
+    if append_shorts:
+        title = " ".join(_SHORTS_TAG.sub("", title).split())
+        title = _SHORTS_TAG.sub("", _truncate_studio_text(title, 92)).rstrip()
+        if title:
+            title += " #Shorts"
+    else:
+        title = _truncate_studio_text(title, 100).rstrip()
+    return title if _has_visible_metadata(title) and not any(find in title for find, _ in rules) else ""
+
+
+def _format_description(value: str, rules: list[tuple[str, str]]) -> str:
+    safe_text = _STUDIO_INVALID_TEXT.sub("", _replace_sensitive(value, rules)).strip()
+    description = _truncate_studio_text(safe_text, 5000)
+    if not _has_visible_metadata(description) or any(find in description for find, _ in rules):
+        return ""
+    return description
+
+
 def build_publish_metadata(
     *,
     raw_title: str,
@@ -69,36 +143,10 @@ def build_publish_metadata(
     # Extract hashtags before any cleaning
     hashtags = " ".join(re.findall(r"#\S+", base_title + " " + (raw_description or "")))
 
-    title = base_title
-    if opts.get("strip_mentions"):
-        title = re.sub(r"@[\w.\-]+", "", title)
-
-    for rule in opts.get("sensitive_words") or []:
-        if isinstance(rule, dict):
-            find_s = str(rule.get("find") or "")
-            rep_s = str(rule.get("replace") or "")
-            if find_s:
-                title = title.replace(find_s, rep_s)
-
-    title = re.sub(r"\s{2,}", " ", title).strip()
-
-    prefix = str(opts.get("title_prefix") or "")
-    suffix = str(opts.get("title_suffix") or "")
-    if prefix:
-        title = f"{prefix}{title}"
-    if suffix:
-        title = f"{title}{suffix}"
-
-    if opts.get("append_shorts_tag") and "#shorts" not in title.lower():
-        if len(title) + 8 <= 100:
-            title = f"{title} #Shorts".strip()
-        else:
-            title = f"{title[:92].rstrip()} #Shorts"
-
-    title = title.strip()[:100]
+    rules = _sensitive_rules(opts)
+    title = _format_title(base_title, opts, rules) or _format_title("Shorts", opts, rules)
     if not title:
-        title = "Shorts"
-
+        raise YouTubeUploadError("标题设置与敏感词规则冲突，无法生成发布标题")
     template = str(opts.get("description_template") or "{origin_title}")
     description = (
         template.replace("{origin_title}", base_title)
@@ -106,11 +154,7 @@ def build_publish_metadata(
         .replace("{hashtags}", hashtags)
         .strip()
     )
-    for rule in opts.get("sensitive_words") or []:
-        if isinstance(rule, dict) and rule.get("find"):
-            description = description.replace(str(rule["find"]), str(rule.get("replace") or ""))
-
-    return title, description[:5000]
+    return title, _format_description(description, rules)
 
 
 async def prepare_publish_metadata(
@@ -130,15 +174,26 @@ async def prepare_publish_metadata(
         publish_options=opts,
     )
     if opts.get("llm_rewrite_enabled") and llm_config and llm_config.get("enabled"):
-        rw_title, rw_desc = await rewrite_title_description(
-            origin_title=title,
-            origin_description=desc,
-            author=author,
-            llm_config=llm_config,
-            proxy_url=proxy_url,
-        )
-        title = re.sub(r"[\r\n]+", " ", rw_title).strip()[:100] or title
-        desc = rw_desc.strip()[:5000] or desc
+        try:
+            rw_title, rw_desc = await rewrite_title_description(
+                origin_title=title,
+                origin_description=desc,
+                author=author,
+                llm_config=llm_config,
+                proxy_url=proxy_url,
+            )
+        except LLMRewriteError:
+            logger.warning("AI 改写失败，使用本地生成的标题和描述")
+            return title, desc
+        rules = _sensitive_rules(opts)
+        if _valid_studio_rewrite(rw_title) and rw_title != title:
+            candidate = _format_title(rw_title, opts, rules)
+            # With automatic tagging off, keep the local title if the model changes its Shorts tags.
+            keeps_shorts_tags = _SHORTS_TAG.findall(candidate) == _SHORTS_TAG.findall(title)
+            if candidate and (opts.get("append_shorts_tag") or keeps_shorts_tags):
+                title = candidate
+        if _valid_studio_rewrite(rw_desc) and rw_desc != desc:
+            desc = _format_description(rw_desc, rules) or desc
     return title, desc
 
 
@@ -466,6 +521,42 @@ async def _inspect_studio_page(
 # Public Account Health Check Entrypoint
 # ============================================================
 
+async def _open_operation_profile(
+    adapter: BrowserAdapter,
+    browser_id: str,
+    *,
+    close_after: bool,
+    cancel_event: Event | None = None,
+) -> tuple[BrowserSessionInfo, Callable[[], Awaitable[None]]]:
+    acquire = getattr(adapter, "acquire_profile", None)
+    release = getattr(adapter, "release_profile", None)
+    if callable(acquire) and callable(release):
+        _check_upload_cancelled(cancel_event)
+        session = await acquire(browser_id)
+
+        async def release_lease() -> None:
+            await release(browser_id, keep_open=not close_after)
+
+        return session, release_lease
+
+    was_already_open = False
+    if close_after:
+        try:
+            was_already_open = browser_id in set(await adapter.list_alive_profile_ids())
+        except Exception:
+            pass
+    _check_upload_cancelled(cancel_event)
+    session = await adapter.open_profile(browser_id)
+
+    async def release_legacy_session() -> None:
+        is_headless = getattr(adapter, "is_profile_headless", None)
+        keep_warm = is_headless(browser_id) if callable(is_headless) else getattr(adapter, "default_headless", False)
+        if close_after and not was_already_open and not keep_warm:
+            await adapter.close_profile(browser_id)
+
+    return session, release_legacy_session
+
+
 async def check_youtube_account_status(
     browser_adapter: BrowserAdapter,
     browser_id: str,
@@ -476,16 +567,8 @@ async def check_youtube_account_status(
     """Open BitBrowser profile, attach via Playwright CDP, inspect YouTube Studio status."""
     from playwright.async_api import async_playwright
 
-    was_already_open = False
-    if close_after:
-        try:
-            alive_ids = await browser_adapter.list_alive_profile_ids()
-            was_already_open = browser_id in set(alive_ids)
-        except Exception:
-            was_already_open = False
-
     try:
-        session = await browser_adapter.open_profile(browser_id)
+        session, release = await _open_operation_profile(browser_adapter, browser_id, close_after=close_after)
     except BrowserAdapterError as exc:
         return AccountCheckResult(status="abnormal", detail=f"比特浏览器启动失败: {exc}")
 
@@ -515,12 +598,7 @@ async def check_youtube_account_status(
     except Exception as exc:
         return AccountCheckResult(status="abnormal", detail=f"CDP 接管或检测异常: {exc}")
     finally:
-        if hasattr(browser_adapter, "is_profile_headless"):
-            keep_headless_warm = bool(browser_adapter.is_profile_headless(browser_id))
-        else:
-            keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
-        if close_after and not was_already_open and not keep_headless_warm:
-            await browser_adapter.close_profile(browser_id)
+        await release()
 
 
 # ============================================================
@@ -552,18 +630,13 @@ async def upload_youtube_short(
     if progress_cb:
         progress_cb(5.0, "正在启动比特浏览器窗口...")
 
-    auto_close = bool(opts.get("auto_close_window", True))
-    was_already_open = False
-    if auto_close:
-        try:
-            alive_ids = await browser_adapter.list_alive_profile_ids()
-            was_already_open = browser_id in set(alive_ids)
-        except Exception:
-            was_already_open = False
-
-    _check_upload_cancelled(cancel_event)
     try:
-        session = await browser_adapter.open_profile(browser_id)
+        session, release = await _open_operation_profile(
+            browser_adapter,
+            browser_id,
+            close_after=bool(opts.get("auto_close_window", True)),
+            cancel_event=cancel_event,
+        )
     except BrowserAdapterError as exc:
         raise YouTubeUploadError(f"比特浏览器窗口启动失败: {exc}") from exc
 
@@ -594,13 +667,15 @@ async def upload_youtube_short(
                 if progress_cb:
                     progress_cb(25.0, "正在打开上传弹窗并注入视频文件...")
                 _check_upload_cancelled(cancel_event)
+                existing_video_ids = set(await _studio_video_urls(page))
+                existing_video_ids.update(await _studio_video_urls(page, after_submission=True))
                 await _trigger_upload_file(page, video_path, cancel_event=cancel_event)
 
                 # Step 2: Fill title & description
                 if progress_cb:
                     progress_cb(42.0, "正在填写标题与描述...")
                 _check_upload_cancelled(cancel_event)
-                await _fill_details(page, title=title, description=description, opts=opts)
+                detail_selections = await _fill_details(page, title=title, description=description, opts=opts)
 
                 # Step 3: Click Next through Video Elements & Checks to Visibility
                 if progress_cb:
@@ -614,13 +689,12 @@ async def upload_youtube_short(
 
                 # Step 4: Set visibility & schedule if requested
                 _check_upload_cancelled(cancel_event)
-                await _configure_visibility(page, opts)
+                schedule = await _configure_visibility(page, opts)
 
                 # Step 5: Wait for upload & processing checks to finish
                 if progress_cb:
                     progress_cb(75.0, "等待 YouTube 上传与校验完成...")
                 await _wait_for_upload_ready(page, progress_cb=progress_cb, cancel_event=cancel_event)
-                video_url = await _extract_studio_video_url(page)
 
                 # Step 6: Click Publish / Done
                 if progress_cb:
@@ -628,19 +702,31 @@ async def upload_youtube_short(
                 _check_upload_cancelled(cancel_event)
                 done_btn = page.locator("#done-button").first
                 await done_btn.click(trial=True, timeout=10000)
-                pre_submit_notices = set(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
-                _raise_upload_notice_error(list(pre_submit_notices))
-                if not await _is_visibility_selected(_visibility_radio(page, visibility)):
-                    raise YouTubeUploadError(f"YouTube 可见性选项 {visibility} 已失去选中状态，已停止提交")
                 if not await _is_upload_button_ready(done_btn):
                     raise YouTubeUploadError("YouTube 发布按钮当前不可用")
+                video_url = await _extract_studio_video_url(page)
+                pre_submit_notices = set(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+                _raise_upload_notice_error(list(pre_submit_notices))
+                pre_submit_dialog_ids = set(await _studio_video_urls(page, after_submission=True))
+                pre_submit_publish_dialog = bool(pre_submit_dialog_ids) or await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
+                await _verify_mounted_declarations(page, opts)
+                await _verify_mounted_detail_selections(detail_selections)
+                if schedule is not None:
+                    await _verify_schedule(page, schedule)
+                elif not await _is_visibility_selected(_visibility_radio(page, visibility)):
+                    raise YouTubeUploadError(f"YouTube 可见性选项 {visibility} 已失去选中状态，已停止提交")
                 _check_upload_cancelled(cancel_event)
                 if begin_submission_cb is not None and not begin_submission_cb():
                     raise YouTubeUploadCancelled("发布任务已取消")
                 try:
                     await done_btn.click(timeout=10000)
                     final_url = await _wait_for_publish_confirmation(
-                        page, video_url=video_url, pre_submit_notices=pre_submit_notices
+                        page,
+                        video_url=video_url,
+                        existing_video_ids=existing_video_ids,
+                        pre_submit_notices=pre_submit_notices,
+                        pre_submit_publish_dialog=pre_submit_publish_dialog,
+                        pre_submit_dialog_ids=pre_submit_dialog_ids,
                     )
                 except YouTubeUploadError:
                     raise
@@ -678,12 +764,7 @@ async def upload_youtube_short(
                 except Exception:
                     pass
     finally:
-        if hasattr(browser_adapter, "is_profile_headless"):
-            keep_headless_warm = bool(browser_adapter.is_profile_headless(browser_id))
-        else:
-            keep_headless_warm = bool(getattr(browser_adapter, "default_headless", False))
-        if auto_close and not was_already_open and not keep_headless_warm:
-            await browser_adapter.close_profile(browser_id)
+        await release()
 
 
 _CDP_FILE_UPLOAD_THRESHOLD_BYTES = 45 * 1024 * 1024
@@ -778,7 +859,211 @@ async def _trigger_upload_file(page: Any, video_path: Path, *, cancel_event: Eve
     await asyncio.sleep(1.0)
 
 
-async def _fill_details(page: Any, *, title: str, description: str, opts: dict[str, Any]) -> None:
+_AUDIENCE_DECLARATION = "儿童受众声明"
+_ALTERED_CONTENT_DECLARATION = "合成内容声明"
+
+
+def _declaration_choices(opts: dict[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    not_for_kids = opts.get("not_made_for_kids", True)
+    altered = opts.get("altered_content", False)
+    if not isinstance(not_for_kids, bool) or not isinstance(altered, bool):
+        raise YouTubeUploadError("儿童受众和合成内容声明必须为布尔值")
+    audience = ["VIDEO_MADE_FOR_KIDS_MFK", "VIDEO_MADE_FOR_KIDS_NOT_MFK"]
+    synthesis = ["VIDEO_HAS_ALTERED_CONTENT_NO", "VIDEO_HAS_ALTERED_CONTENT_YES"]
+    return (
+        (_AUDIENCE_DECLARATION, audience[not_for_kids], audience[not not_for_kids]),
+        (_ALTERED_CONTENT_DECLARATION, synthesis[altered], synthesis[not altered]),
+    )
+
+
+def _declaration_radio(page: Any, value: str) -> Any:
+    return page.locator(f"tp-yt-paper-radio-button[name='{value}']").first
+
+
+async def _radio_checked(radio: Any) -> bool:
+    aria_checked = await radio.get_attribute("aria-checked", timeout=1000)
+    if aria_checked is not None:
+        return aria_checked == "true"
+    return await radio.get_attribute("checked", timeout=1000) not in (None, "false")
+
+
+async def _declaration_matches(expected: Any, opposite: Any) -> bool:
+    return bool(
+        await expected.count() and await _radio_checked(expected)
+        and not (await opposite.count() and await _radio_checked(opposite))
+    )
+
+
+async def _set_declaration(page: Any, choice: tuple[str, str, str]) -> None:
+    label, desired, rejected = choice
+    radio, opposite = (_declaration_radio(page, key) for key in (desired, rejected))
+    try:
+        await radio.wait_for(state="visible", timeout=8000)
+        await radio.click(timeout=5000)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        while True:
+            if await radio.is_visible() and await _declaration_matches(radio, opposite):
+                return
+            if loop.time() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+    except Exception as exc:
+        raise YouTubeUploadError(f"{label}缺失或无法点击、读回") from exc
+    raise YouTubeUploadError(f"YouTube 未接受{label}的指定选项")
+
+
+async def _verify_mounted_declarations(page: Any, opts: dict[str, Any]) -> None:
+    for label, desired, rejected in _declaration_choices(opts):
+        radio, opposite = (_declaration_radio(page, key) for key in (desired, rejected))
+        try:
+            # The Details step may unmount; it was read back while visible before leaving it.
+            if not await radio.count() and not await opposite.count():
+                continue
+            if await _declaration_matches(radio, opposite):
+                continue
+        except Exception as exc:
+            raise YouTubeUploadError(f"无法在提交前读回{label}") from exc
+        raise YouTubeUploadError(f"{label}已失去选中状态，已停止提交")
+
+
+@dataclass(frozen=True)
+class _DetailField:
+    key: str
+    label: str
+    native: str
+    trigger: str
+
+
+_DETAIL_FIELDS = (
+    _DetailField(
+        "category", "视频类别",
+        "select#category, select[name='category']",
+        "ytcp-video-category-select ytcp-dropdown-trigger, #category ytcp-dropdown-trigger, "
+        "#category-dropdown ytcp-dropdown-trigger, #category-container ytcp-dropdown-trigger, "
+        "ytcp-dropdown-trigger#category, ytcp-dropdown-trigger#category-dropdown",
+    ),
+    _DetailField(
+        "language", "视频语言",
+        "select#video-language, select[name='video-language'], select[name='language']",
+        "ytcp-video-language-select ytcp-dropdown-trigger, ytcp-language-picker#video-language "
+        "ytcp-dropdown-trigger, #video-language ytcp-dropdown-trigger, #video-language-dropdown ytcp-dropdown-trigger, "
+        "ytcp-dropdown-trigger#video-language, ytcp-dropdown-trigger#video-language-dropdown",
+    ),
+)
+_DETAIL_OPTIONS = (
+    "ytcp-text-dropdown tp-yt-paper-item:visible, ytcp-text-dropdown [role='option']:visible, "
+    "tp-yt-paper-listbox[role='listbox'] tp-yt-paper-item:visible, [role='listbox'] [role='option']:visible"
+)
+
+
+@dataclass(frozen=True)
+class _DetailSelection:
+    field: _DetailField
+    control: Any
+    native: bool
+    value: str
+    text: str
+
+
+def _studio_label(value: str) -> str:
+    return " ".join(normalize("NFKC", value).split()).casefold()
+
+
+async def _studio_option_value(option: Any, *, names: tuple[str, ...] = ()) -> str:
+    for name in ("value", "data-value", "data-category-id", "data-language-code", *names):
+        value = await option.get_attribute(name, timeout=1000)
+        if value:
+            return _studio_label(value)
+    return ""
+
+
+def _visible_detail_control(page: Any, selector: str) -> Any:
+    return page.locator(", ".join(f"{part}:visible" for part in selector.split(", "))).first
+
+
+async def _detail_selection_matches(selection: _DetailSelection) -> bool:
+    control = selection.control
+    if await control.get_attribute("aria-invalid", timeout=1000) == "true":
+        return False
+    if selection.native:
+        option = control.locator("option:checked").first
+        return (
+            _studio_label(await control.input_value(timeout=1000)) == selection.value
+            and _studio_label(await option.inner_text(timeout=1000)) == selection.text
+        )
+
+    value = await _studio_option_value(control)
+    if value and selection.value:
+        return value == selection.value
+    selected_label = control.locator("#text, #selected-label, .selected-label").first
+    text = await (selected_label if await selected_label.count() else control).inner_text(timeout=1000)
+    return bool(selection.text) and _studio_label(text) == selection.text
+
+
+async def _set_detail_field(page: Any, field: _DetailField, requested: str) -> _DetailSelection:
+    native = _visible_detail_control(page, field.native)
+    trigger = _visible_detail_control(page, field.trigger)
+    try:
+        if await native.is_visible():
+            control = native
+            options = control.locator("option")
+            is_native = True
+        else:
+            control = trigger
+            await control.wait_for(state="visible", timeout=5000)
+            await control.click(timeout=5000)
+            options = page.locator(_DETAIL_OPTIONS)
+            await options.first.wait_for(state="visible", timeout=5000)
+            is_native = False
+
+        requested = _studio_label(requested)
+        matches = []
+        for option in await options.all():
+            value = await _studio_option_value(option, names=("test-id", "name"))
+            label = _studio_label(await option.inner_text(timeout=1000))
+            if requested in (value, label):
+                matches.append((option, value, label))
+        if len(matches) != 1:
+            raise YouTubeUploadError(f"YouTube {field.label}的指定选项缺失或不唯一")
+        option, value, label = matches[0]
+        if is_native:
+            raw_value = await option.evaluate("option => option.value", timeout=1000)
+            await control.select_option(element=await option.element_handle(timeout=1000), timeout=5000)
+            value = _studio_label(raw_value)
+        else:
+            await option.click(timeout=5000)
+        selection = _DetailSelection(field, control, is_native, value, label)
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while True:
+            if await _detail_selection_matches(selection):
+                # Keep an unfiltered locator so a mounted Details view can be rechecked while hidden.
+                selector = field.native if is_native else field.trigger
+                return _DetailSelection(field, page.locator(selector).first, is_native, value, label)
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+    except YouTubeUploadError:
+        raise
+    except Exception as exc:
+        raise YouTubeUploadError(f"YouTube {field.label}控件缺失或无法选择、读回") from exc
+    raise YouTubeUploadError(f"YouTube 未接受指定的{field.label}")
+
+
+async def _verify_mounted_detail_selections(selections: tuple[_DetailSelection, ...]) -> None:
+    for selection in selections:
+        try:
+            if not await selection.control.count() or await _detail_selection_matches(selection):
+                continue
+        except Exception as exc:
+            raise YouTubeUploadError(f"无法在提交前读回{selection.field.label}") from exc
+        raise YouTubeUploadError(f"{selection.field.label}已失去选中状态，已停止提交")
+
+
+async def _fill_details(
+    page: Any, *, title: str, description: str, opts: dict[str, Any]
+) -> tuple[_DetailSelection, ...]:
+    audience, altered = _declaration_choices(opts)
     textboxes = page.locator("#textbox")
     # Title is the first #textbox in details panel
     title_box = textboxes.nth(0)
@@ -788,19 +1073,13 @@ async def _fill_details(page: Any, *, title: str, description: str, opts: dict[s
     await asyncio.sleep(0.4)
 
     # Description is the second #textbox
-    if await textboxes.count() >= 2 and description:
+    if await textboxes.count() >= 2:
         desc_box = textboxes.nth(1)
         await desc_box.click()
         await desc_box.fill(description[:5000])
         await asyncio.sleep(0.3)
 
-    # Audience: Default "Not made for kids"
-    if opts.get("not_made_for_kids", True):
-        kid_radio = page.locator("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_NOT_MFK']").first
-    else:
-        kid_radio = page.locator("tp-yt-paper-radio-button[name='VIDEO_MADE_FOR_KIDS_MFK']").first
-    if await kid_radio.is_visible(timeout=5000):
-        await kid_radio.click()
+    await _set_declaration(page, audience)
 
     # Optional playlist selection (rendered above "Show more" in YouTube Studio; match exact name first)
     playlist_name = str(opts.get("playlist") or "").strip()
@@ -820,52 +1099,49 @@ async def _fill_details(page: Any, *, title: str, description: str, opts: dict[s
         except Exception:
             pass
 
-    # Expand "Show more" only if advanced options are enabled
-    need_more = bool(
-        opts.get("altered_content")
-        or opts.get("tags")
-        or opts.get("category")
-        or opts.get("language")
-        or (opts.get("comments_mode") and opts.get("comments_mode") != "allow_all")
-    )
-    if need_more:
+    detail_fields = [(field, str(opts.get(field.key) or "").strip()) for field in _DETAIL_FIELDS]
+    detail_fields = [(field, value) for field, value in detail_fields if value]
+    altered_radio = _declaration_radio(page, altered[1])
+    needs_expansion = not await altered_radio.is_visible()
+    for field, _ in detail_fields:
+        if not await _visible_detail_control(page, f"{field.native}, {field.trigger}").count():
+            needs_expansion = True
+            break
+    if needs_expansion:
         toggle = page.locator("#toggle-button").first
-        if await toggle.is_visible(timeout=3000):
-            await toggle.click()
-            await asyncio.sleep(0.8)
+        try:
+            await toggle.wait_for(state="visible", timeout=5000)
+            if await toggle.get_attribute("aria-expanded", timeout=1000) != "true":
+                await toggle.click(timeout=5000)
+        except Exception:
+            # Some Studio layouts don't need an expansion control; wait for the required radio itself.
+            pass
+    await _set_declaration(page, altered)
 
-        if opts.get("altered_content"):
-            altered_yes = page.locator(
-                "tp-yt-paper-radio-button[name='VIDEO_HAS_ALTERED_CONTENT_YES']"
+    selections = []
+    for field, value in detail_fields:
+        selections.append(await _set_detail_field(page, field, value))
+
+    tags = opts.get("tags") or []
+    if tags:
+        tag_input = page.locator("#tags-container input#text-input, input[aria-label*='Tags'], input[aria-label*='标签']").first
+        if await tag_input.is_visible(timeout=2500):
+            await tag_input.fill(",".join(str(t).strip() for t in tags if str(t).strip()))
+            await tag_input.press("Enter")
+
+    comments_mode = str(opts.get("comments_mode") or "allow_all").strip()
+    mode_radio_map = {"disable": "OFF", "hold_all": "HOLD_ALL", "hold_inappropriate": "ON"}
+    radio_val = mode_radio_map.get(comments_mode)
+    if radio_val:
+        try:
+            cm_radio = page.locator(
+                f"ytcp-comment-moderation-settings tp-yt-paper-radio-button[name='{radio_val}']"
             ).first
-            if await altered_yes.is_visible(timeout=2000):
-                await altered_yes.click()
-
-        tags = opts.get("tags") or []
-        if tags:
-            tag_input = page.locator("#tags-container input#text-input, input[aria-label*='Tags'], input[aria-label*='标签']").first
-            if await tag_input.is_visible(timeout=2500):
-                await tag_input.fill(",".join(str(t).strip() for t in tags if str(t).strip()))
-                await tag_input.press("Enter")
-
-        # Optional comments policy (best-effort)
-        comments_mode = str(opts.get("comments_mode") or "allow_all").strip()
-        if comments_mode and comments_mode != "allow_all":
-            try:
-                mode_radio_map = {
-                    "disable": "OFF",
-                    "hold_all": "HOLD_ALL",
-                    "hold_inappropriate": "ON",
-                }
-                radio_val = mode_radio_map.get(comments_mode)
-                if radio_val:
-                    cm_radio = page.locator(
-                        f"ytcp-comment-moderation-settings tp-yt-paper-radio-button[name='{radio_val}']"
-                    ).first
-                    if await cm_radio.is_visible(timeout=2000):
-                        await cm_radio.click()
-            except Exception:
-                pass
+            if await cm_radio.is_visible(timeout=2000):
+                await cm_radio.click()
+        except Exception:
+            pass
+    return tuple(selections)
 
 
 def _publish_visibility(opts: dict[str, Any]) -> str:
@@ -883,19 +1159,193 @@ async def _click_visibility_control(control: Any, label: str) -> None:
         raise YouTubeUploadError(f"{label}缺失、不可见或无法点击") from exc
 
 
-async def _fill_schedule_input(field: Any, value: str, label: str) -> None:
+_SCHEDULE_DATE_TRIGGER = "#datepicker-trigger"
+_SCHEDULE_DATE_INPUT = "ytcp-date-picker input:visible"
+_SCHEDULE_TIME_TRIGGER = "#time-of-day-trigger"
+_SCHEDULE_TIME_INPUT = "#time-of-day-trigger input:visible, input[aria-label*='Time']:visible"
+_SCHEDULE_TIMEZONE = (
+    "#timezone-trigger:visible, #time-zone-trigger:visible, #timezone-dropdown:visible, #timezone-select:visible"
+)
+_SCHEDULE_PAGE_CLOCK = """({delay, epoch}) => {
+    const now = Date.now();
+    const at = epoch ?? Math.ceil((now + delay * 60000) / 60000) * 60000;
+    const local = new Date(at);
+    const year = local.getFullYear(), month = local.getMonth(), day = local.getDate();
+    const hour = local.getHours(), minute = local.getMinutes();
+    const pad = (n) => String(n).padStart(2, '0');
+    const locale = document.documentElement.lang || navigator.language;
+    const dates = ['numeric', '2-digit', 'short', 'long'].map((layout) =>
+        new Intl.DateTimeFormat(locale, {
+            year: 'numeric', month: layout, day: layout === '2-digit' ? layout : 'numeric',
+        }).format(local)
+    );
+    const times = [new Intl.DateTimeFormat(locale, {hour: 'numeric', minute: '2-digit', hour12: true}).format(local)];
+    const offset = local.getTimezoneOffset();
+    // A repeated wall time during a DST transition cannot encode a unique publish instant.
+    const ambiguous = [-86400000, 86400000].some((delta) => {
+        const other = new Date(at + delta).getTimezoneOffset();
+        return other !== offset && new Date(at + (other - offset) * 60000).getTimezoneOffset() === other;
+    });
+    return {
+        now, at, dates, times,
+        zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        offset: -offset,
+        date: `${year}-${pad(month + 1)}-${pad(day)}`,
+        time: `${pad(hour)}:${pad(minute)}`,
+        representable: !ambiguous,
+    };
+}"""
+
+
+@dataclass(frozen=True)
+class _ScheduleTarget:
+    epoch: int
+    zone: str
+    offset: int
+    date: str
+    time: str
+    date_labels: tuple[str, ...]
+    time_labels: tuple[str, ...]
+
+
+async def _studio_schedule_target(
+    page: Any, *, delay: int = 0, epoch: int | None = None,
+) -> _ScheduleTarget:
+    try:
+        clock = await page.evaluate(_SCHEDULE_PAGE_CLOCK, {"delay": delay, "epoch": epoch})
+        target_day = date.fromisoformat(clock["date"])
+        time = datetime.strptime(clock["time"], "%H:%M").time()
+        if not clock["zone"] or (epoch is not None and clock["at"] != epoch):
+            raise ValueError("Invalid Studio clock")
+        if clock["at"] <= clock["now"]:
+            raise YouTubeUploadError("YouTube 定时发布时间已过，已停止提交")
+        if clock["representable"] is not True:
+            raise YouTubeUploadError("YouTube 定时发布时间在 Studio 本地时区无法唯一填写")
+
+        target_date = target_day.isoformat()
+        target_time = time.isoformat(timespec="minutes")
+        hour_12 = time.hour % 12 or 12
+        am_pm = "AM" if time.hour < 12 else "PM"
+        return _ScheduleTarget(
+            clock["at"], clock["zone"], clock["offset"], target_date, target_time,
+            (target_date, *clock["dates"], f"{target_day.year}年{target_day.month}月{target_day.day}日"),
+            (target_time, *clock["times"], f"{hour_12}:{time.minute:02} {am_pm}"),
+        )
+    except YouTubeUploadError:
+        raise
+    except Exception as exc:
+        raise YouTubeUploadError("无法读回 YouTube Studio 本地时区或时间") from exc
+
+
+async def _verify_studio_timezone(page: Any, target: _ScheduleTarget) -> None:
+    control = page.locator(_SCHEDULE_TIMEZONE).first
+    try:
+        await control.wait_for(state="visible", timeout=5000)
+        label = _studio_label(await control.inner_text(timeout=1000))
+        zone = await control.get_attribute("data-timezone", timeout=1000)
+    except Exception as exc:
+        raise YouTubeUploadError("YouTube 定时发布界面未显示可读的时区，已停止提交") from exc
+    if zone and zone != target.zone:
+        raise YouTubeUploadError("YouTube 定时发布界面时区与 Studio 本地时区不一致")
+    offset = re.search(r"\b(?:gmt|utc)\s*([+\-−])\s*([0-9:]+)(?![\w:])", label)
+    if offset:
+        sign, digits = offset.groups()
+        parts = re.fullmatch(r"([0-9]{1,2})(?::?([0-9]{2}))?", digits)
+        if parts:
+            hours, minutes = (int(value or 0) for value in parts.groups())
+            displayed = (hours * 60 + minutes) * (-1 if sign in "-−" else 1)
+            if minutes < 60 and displayed == target.offset:
+                return
+    elif label in {target.zone.casefold(), "local time", "本地时间", "當地時間", "当地时间"}:
+        return
+    elif target.offset == 0 and label in {"utc", "gmt"}:
+        return
+    raise YouTubeUploadError("无法确认 YouTube 定时发布界面使用 Studio 本地时区")
+
+
+def _schedule_label(value: str, *, time_field: bool) -> str:
+    value = _studio_label(re.sub(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", value))
+    value = re.sub(r"(?<!\d)0+(?=\d)", "", value)
+    if time_field:
+        value = value.replace(" ", "").replace("a.m.", "am").replace("p.m.", "pm")
+        return re.sub(r"(\d:\d+):0(?=\D|$)", r"\1", value)
+    return value
+
+
+def _schedule_matches(value: str, expected: tuple[str, ...], *, time_field: bool) -> bool:
+    return _schedule_label(value, time_field=time_field) in {
+        _schedule_label(label, time_field=time_field) for label in expected
+    }
+
+
+async def _fill_schedule_input(field: Any, expected: tuple[str, ...], label: str, *, time_field: bool = False) -> None:
     try:
         await field.wait_for(state="visible", timeout=5000)
-        await field.fill(value, timeout=5000)
-        if await field.input_value(timeout=1000) != value:
-            raise YouTubeUploadError(f"{label}未接受填写值")
-        await field.press("Enter", timeout=2000)
-        if await field.is_visible() and await field.get_attribute("aria-invalid", timeout=1000) == "true":
-            raise YouTubeUploadError(f"{label}未通过校验")
+        kind = await field.get_attribute("type", timeout=1000)
+        candidates = list(expected[:1] if kind in {"date", "time"} else expected)
+        if len(candidates) > 1:
+            # Prefer the text format already used by the Studio control.
+            current = await field.input_value(timeout=1000)
+            shape = re.compile(r"\d+|[^\W\d_]+")
+            current_shape = shape.sub("0", _schedule_label(current, time_field=time_field))
+            candidates.sort(key=lambda value: shape.sub("0", _schedule_label(value, time_field=time_field)) != current_shape)
+        for value in dict.fromkeys(candidates):
+            await field.fill(value, timeout=5000)
+            if not _schedule_matches(await field.input_value(timeout=1000), expected, time_field=time_field):
+                continue
+            await field.press("Enter", timeout=2000)
+            return
+        raise YouTubeUploadError(f"{label}未接受填写值")
     except YouTubeUploadError:
         raise
     except Exception as exc:
         raise YouTubeUploadError(f"{label}输入框缺失、不可见或填写失败") from exc
+
+
+async def _verify_schedule_control(
+    page: Any, field_selector: str, trigger_selector: str, expected: tuple[str, ...], label: str,
+    *, time_field: bool = False,
+) -> None:
+    field = page.locator(field_selector).first
+    trigger = page.locator(trigger_selector).first
+    try:
+        if await field.is_visible():
+            control = field
+            value = await field.input_value(timeout=1000)
+        elif await trigger.is_visible():
+            control = trigger
+            value = (
+                await trigger.get_attribute("value", timeout=1000)
+                or await trigger.get_attribute("aria-valuetext", timeout=1000)
+                or await trigger.inner_text(timeout=1000)
+            )
+        else:
+            raise YouTubeUploadError(f"{label}控件缺失，无法读回")
+        if await control.get_attribute("aria-invalid", timeout=1000) == "true":
+            raise YouTubeUploadError(f"{label}未通过校验")
+        if not _schedule_matches(value, expected, time_field=time_field):
+            raise YouTubeUploadError(f"{label}读回值与目标不符，已停止提交")
+    except YouTubeUploadError:
+        raise
+    except Exception as exc:
+        raise YouTubeUploadError(f"无法读回{label}") from exc
+
+
+async def _verify_schedule(page: Any, target: _ScheduleTarget) -> None:
+    readback = await _studio_schedule_target(page, epoch=target.epoch)
+    if (readback.zone, readback.offset, readback.date, readback.time) != (
+        target.zone, target.offset, target.date, target.time,
+    ):
+        raise YouTubeUploadError("YouTube Studio 本地时区或定时发布时间已变更，已停止提交")
+    await _verify_studio_timezone(page, target)
+    if not await _is_visibility_selected(_visibility_radio(page, "schedule")):
+        raise YouTubeUploadError("定时发布选项已失去选中状态，已停止提交")
+    await _verify_schedule_control(
+        page, _SCHEDULE_DATE_INPUT, _SCHEDULE_DATE_TRIGGER, readback.date_labels, "定时发布日期",
+    )
+    await _verify_schedule_control(
+        page, _SCHEDULE_TIME_INPUT, _SCHEDULE_TIME_TRIGGER, readback.time_labels, "定时发布时间", time_field=True,
+    )
 
 
 def _visibility_radio(page: Any, visibility: str) -> Any:
@@ -907,92 +1357,106 @@ def _visibility_radio(page: Any, visibility: str) -> Any:
 
 
 async def _is_visibility_selected(radio: Any) -> bool:
-    if not await radio.is_visible():
-        return False
-    aria_checked = await radio.get_attribute("aria-checked", timeout=1000)
-    checked = await radio.get_attribute("checked", timeout=1000)
-    return aria_checked == "true" or (aria_checked is None and checked not in (None, "false"))
+    return await radio.is_visible() and await _radio_checked(radio)
 
 
-async def _configure_visibility(page: Any, opts: dict[str, Any]) -> None:
+async def _configure_visibility(page: Any, opts: dict[str, Any]) -> _ScheduleTarget | None:
     visibility = _publish_visibility(opts)
     scheduled = visibility == "schedule"
     label = "定时发布选项" if scheduled else f"可见性选项 {visibility}"
     radio = _visibility_radio(page, visibility)
     await _click_visibility_control(radio, label)
 
+    target = None
     if scheduled:
         try:
-            delay_minutes = max(15, int(opts.get("schedule_delay_minutes") or 60))
-            target = datetime.now() + timedelta(minutes=delay_minutes)
+            delay_minutes = max(15, int(opts.get("schedule_delay_minutes", 60)))
         except (TypeError, ValueError, OverflowError) as exc:
             raise YouTubeUploadError("定时发布延迟分钟数无效") from exc
+        target = await _studio_schedule_target(page, delay=delay_minutes)
+        await _verify_studio_timezone(page, target)
 
         # Set the date first so schedules after midnight use the next day.
-        await _click_visibility_control(page.locator("#datepicker-trigger").first, "定时发布日期选择器")
+        await _click_visibility_control(page.locator(_SCHEDULE_DATE_TRIGGER).first, "定时发布日期选择器")
         await _fill_schedule_input(
-            page.locator("ytcp-date-picker input:visible").first, target.strftime("%Y-%m-%d"), "定时发布日期"
+            page.locator(_SCHEDULE_DATE_INPUT).first, target.date_labels, "定时发布日期",
         )
         await _fill_schedule_input(
-            page.locator("#time-of-day-trigger input:visible, input[aria-label*='Time']:visible").first,
-            target.strftime("%H:%M"),
-            "定时发布时间",
+            page.locator(_SCHEDULE_TIME_INPUT).first, target.time_labels, "定时发布时间", time_field=True,
         )
 
     deadline = asyncio.get_running_loop().time() + 2.0
     try:
         while await radio.is_visible():
             if await _is_visibility_selected(radio):
-                return
+                if target is not None:
+                    await _verify_schedule(page, target)
+                return target
             if asyncio.get_running_loop().time() >= deadline:
                 break
             await asyncio.sleep(0.25)
+    except YouTubeUploadError:
+        raise
     except Exception as exc:
         raise YouTubeUploadError(f"无法确认{label}的选中状态") from exc
     raise YouTubeUploadError(f"{label}未处于选中状态")
 
 
-async def _extract_studio_video_url(page: Any, *, after_submission: bool = False) -> str:
+async def _studio_video_urls(
+    page: Any, *, after_submission: bool = False, allow_generic_links: bool = True,
+) -> dict[str, str]:
+    share_dialog = "ytcp-video-share-dialog"
+    processing_dialog = "ytcp-uploads-still-processing-dialog"
     if not after_submission:
-        selectors = (
-            ("ytcp-video-info a[href], a.style-scope.ytcp-video-info[href]", "href"),
-            ("ytcp-video-info input[readonly]", "value"),
-            ("ytcp-uploads-dialog a[href], ytcp-video-upload-dialog a[href]", "href"),
+        groups = (
+            (
+                ("ytcp-video-info a[href], a.style-scope.ytcp-video-info[href]", "href"),
+                ("ytcp-video-info input[readonly]", "value"),
+            ),
+            (("ytcp-uploads-dialog a#video-url[href], ytcp-video-upload-dialog a#video-url[href]", "href"),),
         )
     elif await _any_visible(page, PUBLISH_DIALOG_SELECTOR):
-        selectors = (
-            ("ytcp-video-share-dialog a#share-url[href]", "href"),
-            ("ytcp-video-share-dialog input[readonly]", "value"),
-            ("ytcp-video-share-dialog a[href]", "href"),
-            (f"{PROCESSING_DIALOG_SELECTOR} a[href]", "href"),
-            (f"{PROCESSING_DIALOG_SELECTOR} input[readonly]", "value"),
-            ("ytcp-uploads-still-processing-dialog a[href]", "href"),
-            ("ytcp-uploads-still-processing-dialog input[readonly]", "value"),
+        groups = (
+            (
+                (f"{share_dialog} a#share-url[href]", "href"),
+                (f"{share_dialog} input[readonly]", "value"),
+                (f"{processing_dialog} a#share-url[href]", "href"),
+                (f"{processing_dialog} input[readonly]", "value"),
+            ),
+            (
+                (f"{share_dialog} a[href]", "href"),
+                (f"{PROCESSING_DIALOG_SELECTOR} a[href]", "href"),
+                (f"{processing_dialog} a[href]", "href"),
+            ),
         )
+        if not allow_generic_links:
+            groups = groups[:1]
     else:
-        selectors = (
-            ("ytcp-dialog[open]:not(:has(#textbox)) a[href], ytcp-toast a[href], tp-yt-paper-toast a[href]", "href"),
-        )
-    for sel, attribute in selectors:
-        try:
-            for loc in await page.locator(sel).all():
-                if not await loc.is_visible():
-                    continue
-                href = (
-                    await loc.input_value(timeout=1000) if attribute == "value"
-                    else await loc.get_attribute("href", timeout=1000)
-                )
-                if not href or not href.startswith(("https://", "http://")):
-                    continue
-                host, path = _landing_site(href)
-                if (host == "youtu.be" and len(path) > 1) or (
-                    host in {"youtube.com", "www.youtube.com", "m.youtube.com"}
-                    and (path.startswith("/shorts/") or (path == "/watch" and parse_qs(urlsplit(href).query).get("v")))
-                ):
-                    return href
-        except Exception:
-            continue
-    return ""
+        return {}
+    for group in groups:
+        urls: dict[str, str] = {}
+        for selector, attribute in group:
+            try:
+                for loc in await page.locator(selector).all():
+                    if not await loc.is_visible():
+                        continue
+                    url = (
+                        await loc.input_value(timeout=1000) if attribute == "value"
+                        else await loc.get_attribute("href", timeout=1000)
+                    )
+                    video_id = _extract_youtube_video_id(url or "")
+                    if video_id:
+                        urls.setdefault(video_id, url)
+            except Exception:
+                continue
+        if urls:
+            return urls
+    return {}
+
+
+async def _extract_studio_video_url(page: Any) -> str:
+    urls = await _studio_video_urls(page)
+    return next(iter(urls.values())) if len(urls) == 1 else ""
 
 
 PROCESSING_DIALOG_SELECTOR = "ytcp-uploads-still-processing-dialog:visible"
@@ -1053,26 +1517,34 @@ _YT_URL_IN_TEXT = re.compile(r"https?://(?:youtu\.be/[^\s\"'<>]+|(?:www\.|m\.)?y
 
 
 def _extract_youtube_video_id(url: str) -> str:
-    if not url:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
         return ""
-    host, path = _landing_site(url)
+    if parts.scheme not in {"http", "https"} or parts.username is not None:
+        return ""
+    path = parts.path
+    video_id = ""
     if host == "youtu.be":
-        seg = path.strip("/").split("/", 1)[0]
-        return seg
-    if host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
+        video_id = path.strip("/")
+    elif host in {"youtube.com", "www.youtube.com", "m.youtube.com"}:
         if path.startswith("/shorts/"):
-            return path[len("/shorts/"):].strip("/").split("/", 1)[0]
-        if path == "/watch":
-            vals = parse_qs(urlsplit(url).query).get("v")
-            return (vals[0] if vals else "").strip()
-    return ""
+            video_id = path[len("/shorts/"):].strip("/")
+        elif path == "/watch":
+            values = parse_qs(parts.query).get("v", [])
+            video_id = values[0] if len(values) == 1 else ""
+    return video_id if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", video_id) else ""
+
+
+def _notice_video_ids(text: str) -> set[str]:
+    return {_extract_youtube_video_id(match.group(0).rstrip(").,，。")) for match in _YT_URL_IN_TEXT.finditer(text)} - {""}
 
 
 def _notice_targets_other_video(text: str, target_vid: str) -> bool:
     if not target_vid or not text:
         return False
-    found_ids = {_extract_youtube_video_id(m.group(0)) for m in _YT_URL_IN_TEXT.finditer(text)}
-    found_ids.discard("")
+    found_ids = _notice_video_ids(text)
     return bool(found_ids) and target_vid not in found_ids
 
 
@@ -1201,13 +1673,28 @@ async def _wait_for_publish_confirmation(
     *,
     video_url: str = "",
     timeout_seconds: float = 45,
+    existing_video_ids: set[str] | None = None,
     pre_submit_notices: set[str] | None = None,
+    pre_submit_publish_dialog: bool | None = None,
+    pre_submit_dialog_ids: set[str] | None = None,
 ) -> str:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     confirmed_since: float | None = None
-    baseline_notices = pre_submit_notices or set()
+    confirmed_url = ""
+    close_processing_dialog = False
+    existing_video_ids = existing_video_ids or set()
+    if pre_submit_notices is None:
+        pre_submit_notices = set(await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR))
+    if pre_submit_publish_dialog is None:
+        pre_submit_publish_dialog = await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
+    if pre_submit_dialog_ids is None:
+        pre_submit_dialog_ids = set(await _studio_video_urls(page, after_submission=True))
+    previous_dialog_ids = existing_video_ids | pre_submit_dialog_ids
+    dialog_can_be_new = not pre_submit_publish_dialog
     target_vid = _extract_youtube_video_id(video_url)
+    if target_vid in existing_video_ids:
+        target_vid = ""
     while loop.time() < deadline:
         if page.is_closed() or _landing_site(page.url)[0] != "studio.youtube.com":
             raise YouTubePublishConfirmationUnknown(
@@ -1215,41 +1702,47 @@ async def _wait_for_publish_confirmation(
             )
         notices = await _visible_studio_texts(page, UPLOAD_NOTICE_SELECTOR)
         done_visible = await _any_visible(page, "#done-button:visible")
-        upload_dialog_visible = await _any_visible(page, UPLOAD_DIALOG_SELECTOR)
         publish_dialog_visible = await _any_visible(page, PUBLISH_DIALOG_SELECTOR)
-        post_url = await _extract_studio_video_url(page, after_submission=True)
-        post_vid = _extract_youtube_video_id(post_url)
-        url_mismatch = bool(target_vid and post_vid and post_vid != target_vid)
+        dialog_can_be_new |= not publish_dialog_visible
+        fresh_dialog = publish_dialog_visible and dialog_can_be_new
         _raise_upload_notice_error(
             notices,
             post_submit=True,
             target_vid=target_vid,
         )
 
-        now = loop.time()
-        # Require positive post-submit confirmation bound to this upload's video ID (never accept a mismatched video):
-        # 1) Dedicated post-submit modal (share / still-processing dialog) whose link does not belong to another video, OR
-        # 2) Active upload dialog transitioned past Done with a NEW confirmation notice, OR
-        # 3) Explicit post-publish notice (not generic background "Video processing") when not pointing to another video.
-        fresh_notices = [
-            text
-            for text in notices
-            if text not in baseline_notices and not _notice_targets_other_video(text, target_vid)
-        ]
-        confirmed = (not url_mismatch) and (
-            publish_dialog_visible
-            or (
-                not done_visible
-                and (
-                    (upload_dialog_visible and any(PUBLISH_CONFIRMATION_TEXT.search(text) for text in fresh_notices))
-                    or any(EXPLICIT_PUBLISHED_TEXT.search(text) for text in fresh_notices)
-                )
-            )
+        candidate = ""
+        urls = (
+            await _studio_video_urls(page, after_submission=True, allow_generic_links=bool(target_vid))
+            if publish_dialog_visible else {}
         )
-        if not confirmed:
+        if len(urls) == 1:
+            post_id, post_url = next(iter(urls.items()))
+            id_matches_upload = bool(target_vid and post_id == target_vid)
+            id_from_new_dialog = fresh_dialog and not target_vid
+            if post_id not in previous_dialog_ids and (id_matches_upload or id_from_new_dialog):
+                candidate = post_url
+        elif not urls and fresh_dialog and target_vid and not pre_submit_publish_dialog:
+            modal_texts = await _visible_studio_texts(page, PUBLISH_DIALOG_SELECTOR)
+            if any(PUBLISH_CONFIRMATION_TEXT.search(text) for text in modal_texts):
+                candidate = video_url
+        candidate_from_new_dialog = bool(candidate and fresh_dialog)
+        if not candidate and not urls and not done_visible and target_vid:
+            for notice in notices:
+                if (
+                    notice not in pre_submit_notices and EXPLICIT_PUBLISHED_TEXT.search(notice)
+                    and _notice_video_ids(notice) == {target_vid}
+                ):
+                    candidate = video_url
+                    break
+
+        now = loop.time()
+        if not candidate:
             confirmed_since = None
-        elif confirmed_since is None:
+        elif confirmed_since is None or (candidate, candidate_from_new_dialog) != (confirmed_url, close_processing_dialog):
             confirmed_since = now
+            confirmed_url = candidate
+            close_processing_dialog = candidate_from_new_dialog
         elif now - confirmed_since >= 1.0:
             break
 
@@ -1257,16 +1750,9 @@ async def _wait_for_publish_confirmation(
     else:
         raise YouTubePublishConfirmationUnknown(f"未收到 YouTube 发布确认（缺少正向确认信号，超过 {timeout_seconds} 秒）")
 
-    final_url = video_url
+    if not close_processing_dialog:
+        return confirmed_url
     try:
-        extracted_url = await _extract_studio_video_url(page, after_submission=True)
-        if extracted_url:
-            extracted_vid = _extract_youtube_video_id(extracted_url)
-            if target_vid and extracted_vid and extracted_vid != target_vid:
-                raise YouTubePublishConfirmationUnknown(
-                    f"YouTube 确认弹窗返回的视频 ID ({extracted_vid}) 与本次提交目标 ({target_vid}) 不一致，结果待核实"
-                )
-            final_url = extracted_url
         for proc_sel in (PROCESSING_DIALOG_SELECTOR, PROCESSING_DIALOG_ALL_SELECTOR):
             if await _any_visible(page, proc_sel):
                 for dlg in await page.locator(proc_sel).all():
@@ -1276,8 +1762,6 @@ async def _wait_for_publish_confirmation(
                         ).first.click(timeout=1000)
                         break
                 break
-    except YouTubePublishConfirmationUnknown:
-        raise
     except Exception:
         pass
-    return final_url
+    return confirmed_url

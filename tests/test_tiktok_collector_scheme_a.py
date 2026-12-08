@@ -715,7 +715,7 @@ async def test_scheduler_poll_auto_failover_capped_at_2_windows(tmp_path, monkey
 
     ws_calls: list[str] = []
 
-    def fake_cdp(username, sec_uid, count, ws):
+    def fake_cdp(username, sec_uid, count, ws, **kwargs):
         ws_calls.append(ws)
         if ws.endswith("/w1"):
             raise tiktok_service._TikTokPageBlocked("TikTok 弹出滑块/图形验证码", reason="captcha")
@@ -751,7 +751,7 @@ async def test_scheduler_poll_auto_failover_capped_at_2_windows(tmp_path, monkey
     adapter.opened.clear()
     ws_calls.clear()
 
-    def always_blocked(username, sec_uid, count, ws):
+    def always_blocked(username, sec_uid, count, ws, **kwargs):
         ws_calls.append(ws)
         raise tiktok_service._TikTokPageBlocked("TikTok 跳转到登录页", reason="login_redirect")
 
@@ -814,18 +814,22 @@ def test_extract_via_web_api_sets_trust_env_false(monkeypatch):
             captured_kwargs.update(kwargs)
             self._cookies = None
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *exc):
+        async def __aexit__(self, *exc):
             return False
 
-        def get(self, url):
-            return SimpleNamespace(status_code=200, text="", headers={"tt_orcas_res": "1"}, url=url)
+        async def get(self, url, **kwargs):
+            return httpx.Response(
+                200, json={"statusCode": 0, "hasMore": False, "itemList": []},
+                request=httpx.Request("GET", url),
+            )
 
-    monkeypatch.setattr(tiktok_service.httpx, "Client", FakeClient)
+    monkeypatch.setattr(tiktok_service.httpx, "AsyncClient", FakeClient)
     out = tiktok_service._extract_via_web_api("demo", VALID_SEC_UID_64, 10, proxy_url="http://127.0.0.1:7897")
     assert out == []
+    assert out.complete and out.exhausted
     assert captured_kwargs["trust_env"] is False
     assert captured_kwargs["proxy"] == "http://127.0.0.1:7897"
 
@@ -1257,7 +1261,7 @@ def test_api_test_tiktok_access_bitbrowser_and_proxy_masking(tmp_path, monkeypat
             async def __aexit__(self, *exc):
                 return False
 
-            async def get(self, url):
+            async def get(self, url, **kwargs):
                 raise httpx.ConnectTimeout("timed out via http://bob:topsecret99@127.0.0.1:8888")
 
         monkeypatch.setattr(tiktok_service.httpx, "AsyncClient", FailAsyncClient)
@@ -1282,23 +1286,9 @@ def test_download_via_cdp_attaches_mute_guard_and_blocker_with_unroute_retry(tmp
     stream_url = "https://v16.tiktokcdn.com/fake_no_wm.mp4"
     mp4_bytes = b"0" * (20 * 1024)
 
-    class _FakeResp:
-        def __init__(self, status=200, headers=None, body=b""):
-            self.status = status
-            self.headers = headers or {}
-            self._body = body
-
-        async def body(self):
-            return self._body
-
-    class _FakeRequest:
-        async def get(self, url, **_kwargs):
-            assert url == stream_url
-            return _FakeResp(
-                status=200,
-                headers={"content-type": "video/mp4", "content-length": str(len(mp4_bytes))},
-                body=mp4_bytes,
-            )
+    async def download(url, path, **kwargs):
+        assert url == stream_url
+        path.write_bytes(mp4_bytes)
 
     class _FakePage:
         def __init__(self):
@@ -1351,8 +1341,6 @@ def test_download_via_cdp_attaches_mute_guard_and_blocker_with_unroute_retry(tmp
     fake_page = _FakePage()
 
     class _FakeContext:
-        request = _FakeRequest()
-
         async def new_page(self):
             return fake_page
 
@@ -1391,6 +1379,8 @@ def test_download_via_cdp_attaches_mute_guard_and_blocker_with_unroute_retry(tmp
         return await page.content()
 
     monkeypatch.setattr(tiktok_service, "_wait_for_tiktok_page_ready", _fast_ready)
+    monkeypatch.setattr(tiktok_service, "_stream_media_to_file", download)
+    monkeypatch.setattr(tiktok_service, "verify_video_integrity", lambda *_a, **_kw: {"duration": 1.0})
 
     out_path = tmp_path / "out.mp4"
     mode = tiktok_service._download_via_playwright_cdp(

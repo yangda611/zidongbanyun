@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api';
+import { bufferSecUidJobSnapshot, claimSecUidBufferedSnapshot } from '../liveStores';
 import {
   formatTikTokAccessProbe,
   maskProxyDisplay,
@@ -58,7 +59,7 @@ function renderRowStatus(item) {
   );
 }
 
-export default function SecUidView({
+const SecUidView = memo(function SecUidView({
   profiles,
   settings,
   onRefresh,
@@ -84,17 +85,22 @@ export default function SecUidView({
   const jobStateRef = useRef(null);
   const notifiedJobsRef = useRef(new Set());
   const startedAtMsRef = useRef(0);
+  const prevProfilesLenRef = useRef(profiles.length);
+  const wsSnapshotBufferRef = useRef(new Map());
 
   useEffect(() => {
-    if (profiles.length === 0) {
-      setTargetProfileId('');
-      return;
-    }
-    const stillExists = profiles.some((p) => String(p.id) === String(targetProfileId));
-    if (!targetProfileId || !stillExists) {
-      setTargetProfileId(String(profiles[0].id));
-    }
-  }, [profiles, targetProfileId]);
+    setTargetProfileId((prev) => {
+      if (profiles.length === 0) return '';
+      if (prev && profiles.some((p) => String(p.id) === String(prev))) {
+        return prev;
+      }
+      if (prev === '' && prevProfilesLenRef.current > 0) {
+        return '';
+      }
+      return String(profiles[0].id);
+    });
+    prevProfilesLenRef.current = profiles.length;
+  }, [profiles]);
 
   const applyIncomingJob = useCallback((incoming, { forceReset = false } = {}) => {
     if (!incoming || !incoming.job_id) return false;
@@ -148,20 +154,38 @@ export default function SecUidView({
     }
   }, [jobState, notify]);
 
-  // WebSocket live updates filtered by activeJobIdRef.current
+  // WebSocket live updates filtered by activeJobIdRef.current (with pre-HTTP buffer)
   useEffect(() => {
     if (!secuidJobUpdate || !secuidJobUpdate.job_id) return;
-    if (!activeJobIdRef.current || secuidJobUpdate.job_id !== activeJobIdRef.current) return;
-    applyIncomingJob(secuidJobUpdate);
+    if (activeJobIdRef.current && secuidJobUpdate.job_id === activeJobIdRef.current) {
+      applyIncomingJob(secuidJobUpdate);
+      return;
+    }
+    if (!activeJobIdRef.current) {
+      bufferSecUidJobSnapshot(
+        wsSnapshotBufferRef.current,
+        secuidJobUpdate,
+        shouldApplySecUidJobUpdate
+      );
+    }
   }, [secuidJobUpdate, applyIncomingJob]);
 
-  // 600ms fallback/reconciliation polling while running
+  // Single-flight 600ms fallback/reconciliation polling while running
   const activeJobId = jobState?.job_id || '';
   useEffect(() => {
     if (!running || !activeJobId) return undefined;
     let disposed = false;
-    const timer = setInterval(async () => {
+    let timerId = null;
+    let inFlight = false;
+
+    const scheduleNext = () => {
       if (disposed) return;
+      timerId = setTimeout(pollOnce, 600);
+    };
+
+    const pollOnce = async () => {
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const latest = await api.getSecUidJob(activeJobId);
         if (disposed) return;
@@ -172,19 +196,29 @@ export default function SecUidView({
         if (disposed) return;
         if (err?.status === 404 || /404|not found|不存在/i.test(String(err?.message || ''))) {
           disposed = true;
-          clearInterval(timer);
           setRunning(false);
           setCancelling(false);
           if (!notifiedJobsRef.current.has(activeJobId)) {
             notifiedJobsRef.current.add(activeJobId);
             notify('解析任务已失效或服务已重启', 'warn');
           }
+          return;
+        }
+      } finally {
+        inFlight = false;
+        if (!disposed) {
+          scheduleNext();
         }
       }
-    }, 600);
+    };
+
+    scheduleNext();
     return () => {
       disposed = true;
-      clearInterval(timer);
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
     };
   }, [running, activeJobId, applyIncomingJob, notify]);
 
@@ -210,6 +244,7 @@ export default function SecUidView({
     setElapsedSeconds(0);
     activeJobIdRef.current = null;
     jobStateRef.current = null;
+    wsSnapshotBufferRef.current.clear();
     setJobState(null);
 
     try {
@@ -218,9 +253,14 @@ export default function SecUidView({
         proxy_url: proxyOverride.trim() || null,
         concurrency: safeConc,
       });
-      activeJobIdRef.current = created.job_id;
-      applyIncomingJob(created, { forceReset: true });
-      setRunning(created.status === 'running');
+      const merged = claimSecUidBufferedSnapshot(
+        wsSnapshotBufferRef.current,
+        created,
+        shouldApplySecUidJobUpdate
+      );
+      activeJobIdRef.current = merged.job_id;
+      applyIncomingJob(merged, { forceReset: true });
+      setRunning(merged.status === 'running');
     } catch (err) {
       setRunning(false);
       notify(err.message, 'error');
@@ -744,4 +784,6 @@ export default function SecUidView({
       </section>
     </div>
   );
-}
+});
+
+export default SecUidView;

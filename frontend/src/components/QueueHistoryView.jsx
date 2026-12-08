@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -10,8 +10,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api } from '../api';
-import { computeStageFills, formatRetryCount, shouldApplyTaskUpdate } from '../taskPresentation.js';
+import { api, openExternalUrl } from '../api';
+import { taskProgressBus } from '../liveStores';
+import {
+  computeStageFills,
+  formatFailedStageLabel,
+  formatRetryCount,
+  shouldApplyTaskUpdate,
+} from '../taskPresentation.js';
 import { Tooltip } from './Tooltip';
 
 const STATUS_META = {
@@ -95,11 +101,10 @@ function StageProgress({ status, progress, failedStage = '' }) {
   );
 }
 
-export default function QueueHistoryView({
+const QueueHistoryView = memo(function QueueHistoryView({
   isActive = true,
   scheduler = { running: false },
   onRefresh,
-  liveTaskUpdates,
   wsInitSeq = 0,
   notify,
 }) {
@@ -108,7 +113,24 @@ export default function QueueHistoryView({
   const [historyItems, setHistoryItems] = useState([]);
   const [loading, setLoading] = useState(false);
   const [startingEngine, setStartingEngine] = useState(false);
+  const [busyTaskIds, setBusyTaskIds] = useState(() => new Set());
   const [previewShot, setPreviewShot] = useState(null);
+
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const loadSeqRef = useRef(0);
+  const shotSeqRef = useRef(0);
+  const shotBlobUrlRef = useRef('');
+  const pendingRefreshRef = useRef(false);
+
+  const setTaskBusy = useCallback((id, busy) => {
+    setBusyTaskIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
 
   const handleStartEngine = async () => {
     setStartingEngine(true);
@@ -124,52 +146,69 @@ export default function QueueHistoryView({
     }
   };
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
+    const reqId = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [qRes, hRes] = await Promise.all([api.getQueue(), api.getHistory()]);
+      if (reqId !== loadSeqRef.current) return;
+      pendingRefreshRef.current = false;
       setQueueItems(qRes.items || []);
       setHistoryItems(hRes.items || []);
     } catch (err) {
-      notify(err.message, 'error');
+      if (reqId === loadSeqRef.current) notify(err.message, 'error');
     } finally {
-      setLoading(false);
+      if (reqId === loadSeqRef.current) setLoading(false);
     }
-  };
+  }, [notify]);
 
   useEffect(() => {
-    if (isActive) loadData();
-  }, [tab, isActive, wsInitSeq]);
-
-  useEffect(() => {
-    if (!liveTaskUpdates) return;
-    if (['published', 'failed', 'cancelled'].includes(liveTaskUpdates.status)) {
+    if (isActive) {
       loadData();
-      return;
     }
-    setQueueItems((prev) => {
-      const idx = prev.findIndex((t) => t.id === liveTaskUpdates.id);
-      if (idx === -1) return [liveTaskUpdates, ...prev];
-      if (!shouldApplyTaskUpdate(prev[idx], liveTaskUpdates)) return prev;
-      const copy = [...prev];
-      copy[idx] = { ...copy[idx], ...liveTaskUpdates };
-      return copy;
+  }, [tab, isActive, wsInitSeq, loadData]);
+
+  useEffect(() => {
+    return taskProgressBus.subscribe((task) => {
+      if (!task || task.id === undefined || task.id === null) return;
+      if (['published', 'failed', 'cancelled'].includes(task.status)) {
+        if (isActiveRef.current) {
+          loadData();
+        } else {
+          pendingRefreshRef.current = true;
+        }
+        return;
+      }
+      setQueueItems((prev) => {
+        const idx = prev.findIndex((t) => t.id === task.id);
+        if (idx === -1) return [task, ...prev];
+        if (!shouldApplyTaskUpdate(prev[idx], task)) return prev;
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], ...task };
+        return copy;
+      });
     });
-  }, [liveTaskUpdates]);
+  }, [loadData]);
 
   const handleRetry = async (task) => {
+    if (busyTaskIds.has(task.id)) return;
     const confirmMsg = `任务 #${task.id} 已点击发布但结果待核实。请先在 YouTube Studio 确认未重复发布后再继续重试？`;
     let confirmUncertain = false;
     if (task.submission_uncertain) {
       if (!window.confirm(confirmMsg)) return;
       confirmUncertain = true;
     }
+    setTaskBusy(task.id, true);
     try {
       await api.retryTask(task.id, confirmUncertain);
       notify(`任务 #${task.id} 已重新加入队列`, 'success');
       await loadData();
     } catch (err) {
-      if (!confirmUncertain && err.status === 409 && /待核实/.test(err.message || '')) {
+      if (
+        !confirmUncertain &&
+        err.status === 409 &&
+        (task.submission_uncertain || /明确确认后再重试/.test(err.message || ''))
+      ) {
         if (!window.confirm(confirmMsg)) {
           await loadData();
           return;
@@ -185,43 +224,88 @@ export default function QueueHistoryView({
         }
       }
       notify(err.message, 'error');
+    } finally {
+      setTaskBusy(task.id, false);
     }
   };
 
   const handleCancel = async (id) => {
+    if (busyTaskIds.has(id)) return;
+    setTaskBusy(id, true);
     try {
       await api.cancelTask(id);
       notify(`任务 #${id} 已取消`, 'warn');
       await loadData();
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setTaskBusy(id, false);
     }
   };
 
   const handlePrioritize = async (id) => {
+    if (busyTaskIds.has(id)) return;
+    setTaskBusy(id, true);
     try {
       await api.prioritizeTask(id);
       notify(`任务 #${id} 已设为最高优先级插队`, 'info');
       await loadData();
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setTaskBusy(id, false);
     }
   };
 
+  const closeScreenshotPreview = useCallback(() => {
+    shotSeqRef.current += 1;
+    if (shotBlobUrlRef.current) {
+      URL.revokeObjectURL(shotBlobUrlRef.current);
+      shotBlobUrlRef.current = '';
+    }
+    setPreviewShot(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      shotSeqRef.current += 1;
+      if (shotBlobUrlRef.current) {
+        URL.revokeObjectURL(shotBlobUrlRef.current);
+        shotBlobUrlRef.current = '';
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewShot) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') closeScreenshotPreview();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [Boolean(previewShot), closeScreenshotPreview]);
+
   const openScreenshotPreview = async (task, url) => {
-    setPreviewShot((prev) => {
-      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
-      return {
-        url,
-        blobUrl: '',
-        loading: true,
-        failed: false,
-        title: `任务 #${task.id} 失败截图`,
-        error: task.error_message,
-      };
+    const reqId = ++shotSeqRef.current;
+    if (shotBlobUrlRef.current) {
+      URL.revokeObjectURL(shotBlobUrlRef.current);
+      shotBlobUrlRef.current = '';
+    }
+    setPreviewShot({
+      url,
+      blobUrl: '',
+      loading: true,
+      failed: false,
+      title: `任务 #${task.id} 失败截图`,
+      error: task.error_message,
     });
     try {
       const blobUrl = await api.fetchBlobUrl(url);
+      if (reqId !== shotSeqRef.current) {
+        URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      shotBlobUrlRef.current = blobUrl;
       setPreviewShot((cur) => {
         if (!cur || cur.url !== url) {
           URL.revokeObjectURL(blobUrl);
@@ -230,15 +314,9 @@ export default function QueueHistoryView({
         return { ...cur, blobUrl, loading: false, failed: false };
       });
     } catch {
+      if (reqId !== shotSeqRef.current) return;
       setPreviewShot((cur) => (cur && cur.url === url ? { ...cur, loading: false, failed: true } : cur));
     }
-  };
-
-  const closeScreenshotPreview = () => {
-    setPreviewShot((prev) => {
-      if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
-      return null;
-    });
   };
 
   const rows = tab === 'queue' ? queueItems : historyItems;
@@ -331,15 +409,22 @@ export default function QueueHistoryView({
                 {rows.map((t) => {
                   const st = STATUS_META[t.status] || { label: t.status, cls: '' };
                   const src = SOURCE_META[t.source_mode] || { label: t.source_mode, cls: '' };
+                  const failedStageLabel =
+                    t.status === 'failed' ? formatFailedStageLabel(t.failed_stage) : '';
                   const screenshotUrl = api.screenshotUrl(t.error_screenshot_path || t.error_screenshot);
                   return (
                     <tr key={t.id}>
                       <td className="max-w-[280px]">
                         <div className="font-semibold truncate">{t.title || t.tiktok_video_id}</div>
-                        <div className="t2y-mono text-[11px] text-[var(--muted)]">
-                          #{t.id}
-                          {t.priority >= 100 ? ' · 优先' : ''}
-                          {formatRetryCount(t)}
+                        <div className="t2y-mono text-[11px] text-[var(--muted)] flex flex-wrap items-center gap-1.5">
+                          <span>
+                            #{t.id}
+                            {t.priority >= 100 ? ' · 优先' : ''}
+                            {formatRetryCount(t)}
+                          </span>
+                          {failedStageLabel && (
+                            <span className="chip chip-red">失败阶段：{failedStageLabel}</span>
+                          )}
                         </div>
                         {t.error_message && (
                           <div className="text-[11px] text-[var(--red)] mt-0.5 break-all">
@@ -387,6 +472,7 @@ export default function QueueHistoryView({
                             <button
                               type="button"
                               onClick={() => handlePrioritize(t.id)}
+                              disabled={busyTaskIds.has(t.id)}
                               className="btn-secondary btn-compact"
                             >
                               <ArrowUpCircle className="w-3.5 h-3.5" />
@@ -397,6 +483,7 @@ export default function QueueHistoryView({
                             <button
                               type="button"
                               onClick={() => handleRetry(t)}
+                              disabled={busyTaskIds.has(t.id)}
                               className="btn-secondary btn-compact"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
@@ -416,7 +503,7 @@ export default function QueueHistoryView({
                           {t.youtube_url && (
                             <button
                               type="button"
-                              onClick={() => api.openUrl(t.youtube_url).catch(() => window.open(t.youtube_url, '_blank'))}
+                              onClick={() => openExternalUrl(t.youtube_url)}
                               className="btn-secondary btn-compact"
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
@@ -428,6 +515,7 @@ export default function QueueHistoryView({
                               <button
                                 type="button"
                                 onClick={() => handleCancel(t.id)}
+                                disabled={busyTaskIds.has(t.id)}
                                 className="icon-btn danger"
                                 aria-label="取消任务"
                               >
@@ -494,4 +582,6 @@ export default function QueueHistoryView({
       )}
     </div>
   );
-}
+});
+
+export default QueueHistoryView;

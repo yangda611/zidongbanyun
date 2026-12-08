@@ -21,10 +21,21 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import { api, createEventsSocket, getAuthToken, setAuthToken } from './api';
+import {
+  api,
+  createEventsSocket,
+  getAuthToken,
+  openExternalUrl,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from './api';
+import { logStore, taskProgressBus } from './liveStores';
 import {
   DAILY_UPDATE_CHECK_STORAGE_KEY,
   getLocalDateKey,
+  isValidLocalDateKey,
+  reconcileUiPrefs,
+  reportUiReadyWithRetry,
   shouldRunDailyUpdateCheck,
 } from './taskPresentation';
 import { TUTORIAL_STEPS, TUTORIAL_STORAGE_KEY, shouldAutoOpenTutorial } from './tutorialTour';
@@ -35,6 +46,20 @@ import SecUidView from './components/SecUidView';
 import QueueHistoryView from './components/QueueHistoryView';
 import SettingsView from './components/SettingsView';
 import TutorialTour from './components/TutorialTour';
+
+const THEME_STORAGE_KEY = 't2y_theme';
+
+function readLocalUiPrefsSnapshot() {
+  try {
+    return {
+      theme: localStorage.getItem(THEME_STORAGE_KEY) || '',
+      tutorialCompleted: localStorage.getItem(TUTORIAL_STORAGE_KEY) === '1',
+      lastUpdateCheckDate: localStorage.getItem(DAILY_UPDATE_CHECK_STORAGE_KEY) || '',
+    };
+  } catch {
+    return { theme: '', tutorialCompleted: false, lastUpdateCheckDate: '' };
+  }
+}
 
 const FEISHU_CONTACT_URL =
   'https://www.feishu.cn/invitation/page/add_contact/?token=be0jfdee-efbf-4d3b-bbe0-9faf007d6dce&unique_id=7LBM8he5exzd-W1Em7DW5w==';
@@ -49,23 +74,44 @@ const NAV_ITEMS = [
 ];
 
 export default function App() {
+  const initialLocalSnapshotRef = useRef(null);
+  if (initialLocalSnapshotRef.current === null) {
+    initialLocalSnapshotRef.current = readLocalUiPrefsSnapshot();
+  }
+  const initialLocalPrefs = initialLocalSnapshotRef.current;
+
   const [activeTab, setActiveTab] = useState('dashboard');
-  const [theme, setTheme] = useState(() => localStorage.getItem('t2y_theme') || 'light');
+  const [theme, setTheme] = useState(() =>
+    initialLocalPrefs.theme === 'light' || initialLocalPrefs.theme === 'dark'
+      ? initialLocalPrefs.theme
+      : 'dark'
+  );
+  const [tutorialCompleted, setTutorialCompleted] = useState(
+    () => Boolean(initialLocalPrefs.tutorialCompleted)
+  );
+  const [lastUpdateCheckDate, setLastUpdateCheckDate] = useState(() =>
+    isValidLocalDateKey(initialLocalPrefs.lastUpdateCheckDate)
+      ? initialLocalPrefs.lastUpdateCheckDate.trim()
+      : ''
+  );
+  const [uiPrefsReady, setUiPrefsReady] = useState(false);
   const [onboardingCompleted, setOnboardingCompleted] = useState(
     () => localStorage.getItem('t2y_onboarding_done') === '1'
   );
-  const [wizardOpenManual, setWizardOpenManual] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(
+    () => localStorage.getItem('t2y_onboarding_done') !== '1'
+  );
 
   const [stats, setStats] = useState({});
   const [scheduler, setScheduler] = useState({ running: false, active_workers: 0 });
   const [profiles, setProfiles] = useState([]);
   const [settings, setSettings] = useState(null);
-  const [logs, setLogs] = useState([]);
-  const [liveTaskUpdate, setLiveTaskUpdate] = useState(null);
   const [secuidJobUpdate, setSecuidJobUpdate] = useState(null);
   const [wsInitSeq, setWsInitSeq] = useState(0);
   const [ffmpegInstallProgress, setFfmpegInstallProgress] = useState(null);
   const [appVersion, setAppVersion] = useState('1.0.1');
+  const [backendAppVersion, setBackendAppVersion] = useState('');
+  const reportedUiReadyVersionsRef = useRef(new Set());
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateProgress, setUpdateProgress] = useState(null);
@@ -75,19 +121,22 @@ export default function App() {
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const tutorialAutoCheckedRef = useRef(false);
   const tutorialReturnTabRef = useRef('dashboard');
-  const [backlogBrowserFilter, setBacklogBrowserFilter] = useState('');
+  const backlogFilterSeqRef = useRef(0);
+  const [backlogBrowserFilter, setBacklogBrowserFilter] = useState({ browserId: '', seq: 0 });
   const [toasts, setToasts] = useState([]);
-  const [authStatus, setAuthStatus] = useState('checking'); // checking | ready | pairing
+  const [authStatus, setAuthStatus] = useState('checking'); // checking | ready | pairing | offline
+  const [authError, setAuthError] = useState('');
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairError, setPairError] = useState('');
   const [pairing, setPairing] = useState(false);
+  const prevTabRef = useRef(activeTab);
+  const bootstrapSeqRef = useRef(0);
 
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
     if (theme === 'dark') root.classList.add('dark');
     else root.classList.remove('dark');
-    localStorage.setItem('t2y_theme', theme);
   }, [theme]);
 
   const notify = useCallback((message, type = 'info') => {
@@ -110,72 +159,100 @@ export default function App() {
       setScheduler(dash.scheduler || { running: false, active_workers: 0 });
       setProfiles(profs.items || []);
       setSettings(setRes.settings || null);
-      if (health?.version) setAppVersion(health.version);
+      if (health?.version) {
+        const ver = String(health.version);
+        setAppVersion(ver);
+        setBackendAppVersion(ver);
+      }
     } catch {
       // Backend may still be booting
     }
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    async function bootstrapAuth() {
-      try {
-        const params = new URLSearchParams(window.location.search);
-        const bootCode = params.get('boot');
-        if (bootCode) {
-          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
-          try {
-            await api.pairSession(bootCode);
-            if (!cancelled) setAuthStatus('ready');
-            return;
-          } catch (err) {
-            if (!cancelled) {
-              setPairError(err.message || '一次性启动码已失效，请输入终端配对码');
-              setAuthStatus('pairing');
-            }
-            return;
+  const bootstrapAuth = useCallback(async () => {
+    const seq = ++bootstrapSeqRef.current;
+    setAuthStatus('checking');
+    setAuthError('');
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const bootCode = params.get('boot');
+      if (bootCode) {
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        try {
+          await api.pairSession(bootCode);
+          if (seq === bootstrapSeqRef.current) setAuthStatus('ready');
+          return;
+        } catch (err) {
+          if (seq !== bootstrapSeqRef.current) return;
+          if (err?.status === 401 || err?.status === 400) {
+            setPairError(err.message || '一次性启动码已失效，请输入终端配对码');
+            setAuthStatus('pairing');
+          } else {
+            setAuthError(err?.message || '无法连接到本地后端服务，请确认服务已启动');
+            setAuthStatus('offline');
           }
-        }
-        const health = await api.getHealth();
-        if (cancelled) return;
-        if (health?.version) setAppVersion(health.version);
-        if (!health?.auth_required) {
-          setAuthStatus('ready');
           return;
         }
-        if (getAuthToken() && health?.data_dir) {
-          setAuthStatus('ready');
-          return;
-        }
-        setAuthToken('');
-        setAuthStatus('pairing');
-      } catch {
-        if (!cancelled) setAuthStatus('ready');
       }
+      const health = await api.getHealth();
+      if (seq !== bootstrapSeqRef.current) return;
+      if (health?.version) {
+        const ver = String(health.version);
+        setAppVersion(ver);
+        setBackendAppVersion(ver);
+      }
+      if (!health?.auth_required) {
+        setAuthStatus('ready');
+        return;
+      }
+      if (getAuthToken() && health?.data_dir) {
+        setAuthStatus('ready');
+        return;
+      }
+      setAuthToken('');
+      setAuthStatus('pairing');
+    } catch (err) {
+      if (seq !== bootstrapSeqRef.current) return;
+      setAuthError(err?.message || '无法连接到本地后端服务，请确认服务已启动');
+      setAuthStatus('offline');
     }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthToken('');
+      setPairError('本地会话已失效或服务已重启，请重新输入终端配对码');
+      setAuthStatus((prev) => (prev === 'pairing' ? prev : 'pairing'));
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
     bootstrapAuth();
     return () => {
-      cancelled = true;
+      bootstrapSeqRef.current += 1;
     };
-  }, []);
+  }, [bootstrapAuth]);
 
   useEffect(() => {
     if (authStatus !== 'ready') return;
     refreshAll();
     const closeSocket = createEventsSocket((msg) => {
       if (msg.type === 'init') {
-        setLogs(msg.data?.logs || []);
+        logStore.init(msg.data?.logs || []);
         if (msg.data?.stats) setStats(msg.data.stats);
         if (msg.data?.scheduler) setScheduler(msg.data.scheduler);
         setWsInitSeq((seq) => seq + 1);
       } else if (msg.type === 'log') {
-        setLogs((prev) => [...prev.slice(-1500), msg.data]);
+        logStore.append(msg.data);
+      } else if (msg.type === 'clear') {
+        logStore.clear();
       } else if (msg.type === 'stats_update') {
         setStats(msg.data || {});
       } else if (msg.type === 'scheduler_status') {
         setScheduler(msg.data || { running: false, active_workers: 0 });
       } else if (msg.type === 'task_progress') {
-        setLiveTaskUpdate(msg.data);
+        taskProgressBus.emit(msg.data);
       } else if (msg.type === 'secuid_job_progress') {
         setSecuidJobUpdate(msg.data);
       } else if (msg.type === 'ffmpeg_install_progress') {
@@ -188,7 +265,89 @@ export default function App() {
   }, [authStatus, refreshAll]);
 
   useEffect(() => {
-    if (authStatus !== 'ready') return;
+    if (authStatus !== 'ready') {
+      setUiPrefsReady(false);
+      return undefined;
+    }
+    let cancelled = false;
+    async function syncUiPrefs() {
+      try {
+        const res = await api.getUiPrefs();
+        if (cancelled) return;
+        const localSnap = initialLocalSnapshotRef.current || readLocalUiPrefsSnapshot();
+        const { prefs, migrationPatch, hasMigration } = reconcileUiPrefs(
+          res?.ui_prefs || {},
+          localSnap
+        );
+        setTheme(prefs.theme);
+        setTutorialCompleted(Boolean(prefs.tutorial_completed));
+        setLastUpdateCheckDate(prefs.last_update_check_date || '');
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, prefs.theme);
+          if (prefs.tutorial_completed) {
+            localStorage.setItem(TUTORIAL_STORAGE_KEY, '1');
+          } else {
+            localStorage.removeItem(TUTORIAL_STORAGE_KEY);
+          }
+          if (prefs.last_update_check_date) {
+            localStorage.setItem(DAILY_UPDATE_CHECK_STORAGE_KEY, prefs.last_update_check_date);
+          } else {
+            localStorage.removeItem(DAILY_UPDATE_CHECK_STORAGE_KEY);
+          }
+        } catch {
+          // ignore storage quota errors
+        }
+        if (hasMigration) {
+          await api.updateUiPrefs(migrationPatch).catch(() => {});
+        }
+      } catch {
+        // Degrade gracefully to localStorage cache without blocking UI
+      } finally {
+        if (!cancelled) setUiPrefsReady(true);
+      }
+    }
+    syncUiPrefs();
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus]);
+
+  useEffect(() => {
+    if (authStatus !== 'ready' || !backendAppVersion) return undefined;
+    if (reportedUiReadyVersionsRef.current.has(backendAppVersion)) return undefined;
+    let cancelled = false;
+    let timerId = null;
+    const sleepFn = (ms) =>
+      new Promise((resolve) => {
+        timerId = setTimeout(() => {
+          timerId = null;
+          resolve();
+        }, ms);
+      });
+    reportUiReadyWithRetry(backendAppVersion, api.reportUiReady, {
+      sleepFn,
+      isCancelled: () => cancelled,
+    }).then((result) => {
+      if (!cancelled && result?.ok) {
+        reportedUiReadyVersionsRef.current.add(backendAppVersion);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+  }, [authStatus, backendAppVersion]);
+
+  useEffect(() => {
+    if (authStatus !== 'ready') {
+      prevTabRef.current = activeTab;
+      return;
+    }
+    if (prevTabRef.current === activeTab) return;
+    prevTabRef.current = activeTab;
     if (activeTab === 'dashboard' || activeTab === 'profiles') {
       refreshAll();
     }
@@ -216,7 +375,11 @@ export default function App() {
       setCheckingUpdate(true);
       try {
         const info = await api.checkUpdate(repo);
-        if (info?.current_version) setAppVersion(info.current_version);
+        if (info?.current_version) {
+          const ver = String(info.current_version);
+          setAppVersion(ver);
+          setBackendAppVersion(ver);
+        }
         setUpdateInfo(info);
         if (info?.has_update) {
           if (openModalOnUpdate) setUpdateModalOpen(true);
@@ -238,15 +401,9 @@ export default function App() {
   const autoCheckEnabled = settings?.auto_check_update !== false;
 
   useEffect(() => {
-    if (!hasSettings || autoCheckedRef.current) return;
+    if (!uiPrefsReady || !hasSettings || autoCheckedRef.current) return;
     const todayKey = getLocalDateKey();
-    let lastChecked = '';
-    try {
-      lastChecked = localStorage.getItem(DAILY_UPDATE_CHECK_STORAGE_KEY) || '';
-    } catch {
-      lastChecked = '';
-    }
-    if (!shouldRunDailyUpdateCheck(lastChecked, todayKey, autoCheckEnabled)) {
+    if (!shouldRunDailyUpdateCheck(lastUpdateCheckDate, todayKey, autoCheckEnabled)) {
       autoCheckedRef.current = true;
       return;
     }
@@ -254,15 +411,17 @@ export default function App() {
       autoCheckedRef.current = true;
       const info = await handleCheckUpdate({ silent: true, openModalOnUpdate: true });
       if (info && todayKey) {
+        setLastUpdateCheckDate(todayKey);
         try {
           localStorage.setItem(DAILY_UPDATE_CHECK_STORAGE_KEY, todayKey);
         } catch {
           // ignore storage quota errors
         }
+        api.updateUiPrefs({ last_update_check_date: todayKey }).catch(() => {});
       }
     }, 1800);
     return () => clearTimeout(timer);
-  }, [hasSettings, autoCheckEnabled, handleCheckUpdate]);
+  }, [uiPrefsReady, hasSettings, lastUpdateCheckDate, autoCheckEnabled, handleCheckUpdate]);
 
   const handleApplyUpdate = async () => {
     if (!updateInfo) return;
@@ -284,11 +443,13 @@ export default function App() {
 
   const handleCloseTutorial = useCallback(({ stayOnCurrentTab = false } = {}) => {
     setTutorialOpen(false);
+    setTutorialCompleted(true);
     try {
       localStorage.setItem(TUTORIAL_STORAGE_KEY, '1');
     } catch {
       // ignore storage quota errors
     }
+    api.updateUiPrefs({ tutorial_completed: true }).catch(() => {});
     if (!stayOnCurrentTab && tutorialReturnTabRef.current) {
       setActiveTab(tutorialReturnTabRef.current);
     }
@@ -296,21 +457,18 @@ export default function App() {
 
   useEffect(() => {
     if (tutorialAutoCheckedRef.current) return;
-    let seenFlag = '';
-    try {
-      seenFlag = localStorage.getItem(TUTORIAL_STORAGE_KEY) || '';
-    } catch {
-      seenFlag = '';
-    }
+    const seenFlag = tutorialCompleted ? '1' : '';
     if (
       !shouldAutoOpenTutorial({
         seenFlag,
+        tutorialCompleted,
         authReady: authStatus === 'ready',
+        uiPrefsReady,
         hasSettings,
         hasBlockingModal: updateModalOpen,
       })
     ) {
-      if (authStatus === 'ready' && hasSettings && seenFlag === '1') {
+      if (authStatus === 'ready' && uiPrefsReady && hasSettings && tutorialCompleted) {
         tutorialAutoCheckedRef.current = true;
       }
       return;
@@ -321,20 +479,47 @@ export default function App() {
       setTutorialOpen(true);
     }, 600);
     return () => clearTimeout(timer);
-  }, [authStatus, hasSettings, updateModalOpen, activeTab]);
+  }, [authStatus, uiPrefsReady, hasSettings, tutorialCompleted, updateModalOpen, activeTab]);
 
-  const handleOpenBacklogForBrowser = (browserId) => {
-    setBacklogBrowserFilter(browserId);
+  const handleToggleTheme = useCallback(() => {
+    const nextTheme = theme === 'dark' ? 'light' : 'dark';
+    setTheme(nextTheme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+    } catch {
+      // ignore storage quota errors
+    }
+    api.updateUiPrefs({ theme: nextTheme }).catch(() => {});
+  }, [theme]);
+
+  const handleOpenBacklogForBrowser = useCallback((browserId) => {
+    backlogFilterSeqRef.current += 1;
+    setBacklogBrowserFilter({ browserId: browserId || '', seq: backlogFilterSeqRef.current });
     setActiveTab('backlog');
-  };
+  }, []);
 
   const handleOnboardingFinished = useCallback(() => {
     if (!onboardingCompleted) {
-      localStorage.setItem('t2y_onboarding_done', '1');
+      try {
+        localStorage.setItem('t2y_onboarding_done', '1');
+      } catch {
+        // ignore storage quota errors
+      }
       setOnboardingCompleted(true);
-      setWizardOpenManual(false);
+      setWizardOpen(false);
     }
   }, [onboardingCompleted]);
+
+  const handleToggleOnboarding = useCallback(() => {
+    setWizardOpen((v) => !v);
+  }, []);
+
+  const handleSettingsSaved = useCallback((s) => setSettings(s), []);
+  const handleCheckUpdateFromSettings = useCallback(
+    (repo) => handleCheckUpdate({ silent: false, repo }),
+    [handleCheckUpdate]
+  );
+  const handleOpenUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
 
   const handleContactDev = async () => {
     if (tutorialOpen) {
@@ -342,12 +527,7 @@ export default function App() {
         handleCloseTutorial({ stayOnCurrentTab: true });
       });
     }
-    try {
-      const res = await api.openUrl(FEISHU_CONTACT_URL);
-      if (!res?.ok) window.open(FEISHU_CONTACT_URL, '_blank', 'noopener,noreferrer');
-    } catch {
-      window.open(FEISHU_CONTACT_URL, '_blank', 'noopener,noreferrer');
-    }
+    await openExternalUrl(FEISHU_CONTACT_URL);
   };
 
   const handleOpenDataDir = async () => {
@@ -377,13 +557,29 @@ export default function App() {
     }
   }, []);
 
-  const showOnboardingCard = !onboardingCompleted || wizardOpenManual;
-
   if (authStatus !== 'ready') {
     return (
       <div className="h-screen flex items-center justify-center bg-[var(--sidebar)] text-[var(--text)] p-4">
         {authStatus === 'checking' ? (
           <div className="text-[13px] text-[var(--muted)]">正在验证本地实例会话…</div>
+        ) : authStatus === 'offline' ? (
+          <div className="panel p-6 w-full max-w-sm space-y-4 shadow-md">
+            <div className="space-y-1.5">
+              <h1 className="text-[17px] font-bold">无法连接到本地服务</h1>
+              <p className="text-[12.5px] text-[var(--muted)] leading-relaxed">
+                本地后端服务尚未就绪或连接被中断，请确认后端进程仍在运行后重试。
+              </p>
+              {authError && (
+                <div className="text-[12px] text-[var(--red)] bg-[var(--red-bg)] px-3 py-2 rounded-[6px] break-all">
+                  {authError}
+                </div>
+              )}
+            </div>
+            <button type="button" onClick={bootstrapAuth} className="btn-primary w-full">
+              <RefreshCw className="w-4 h-4" />
+              重试连接
+            </button>
+          </div>
         ) : (
           <form onSubmit={handlePairSubmit} className="panel p-6 w-full max-w-sm space-y-4 shadow-md">
             <div className="space-y-1">
@@ -546,7 +742,7 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+              onClick={handleToggleTheme}
               className="icon-btn"
               aria-label={theme === 'dark' ? '切换至浅色' : '切换至深色'}
             >
@@ -562,15 +758,13 @@ export default function App() {
               <DashboardView
                 stats={stats}
                 scheduler={scheduler}
-                logs={logs}
                 profiles={profiles}
                 onRefresh={refreshAll}
-                onClearLogs={() => setLogs([])}
                 onNavigate={setActiveTab}
-                showOnboarding={showOnboardingCard}
+                showOnboarding={wizardOpen}
                 onboardingCompleted={onboardingCompleted}
                 onOnboardingComplete={handleOnboardingFinished}
-                onToggleOnboarding={() => setWizardOpenManual((v) => !v)}
+                onToggleOnboarding={handleToggleOnboarding}
                 onOpenTutorial={handleOpenTutorial}
                 ffmpegInstallProgress={ffmpegInstallProgress}
                 notify={notify}
@@ -590,7 +784,7 @@ export default function App() {
               <BacklogView
                 isActive={activeTab === 'backlog'}
                 profiles={profiles}
-                initialBrowserId={backlogBrowserFilter}
+                initialFilter={backlogBrowserFilter}
                 onNavigate={setActiveTab}
                 notify={notify}
               />
@@ -610,7 +804,6 @@ export default function App() {
                 isActive={activeTab === 'queue'}
                 scheduler={scheduler}
                 onRefresh={refreshAll}
-                liveTaskUpdates={liveTaskUpdate}
                 wsInitSeq={wsInitSeq}
                 notify={notify}
               />
@@ -619,13 +812,13 @@ export default function App() {
               <SettingsView
                 settings={settings}
                 profiles={profiles}
-                onSaved={(s) => setSettings(s)}
+                onSaved={handleSettingsSaved}
                 ffmpegInstallProgress={ffmpegInstallProgress}
                 appVersion={appVersion}
                 updateInfo={updateInfo}
                 checkingUpdate={checkingUpdate}
-                onCheckUpdate={(repo) => handleCheckUpdate({ silent: false, repo })}
-                onOpenUpdateModal={() => setUpdateModalOpen(true)}
+                onCheckUpdate={handleCheckUpdateFromSettings}
+                onOpenUpdateModal={handleOpenUpdateModal}
                 notify={notify}
               />
             </div>
@@ -734,11 +927,7 @@ export default function App() {
                 {updateInfo.release_url && (
                   <button
                     type="button"
-                    onClick={() =>
-                      api
-                        .openUrl(updateInfo.release_url)
-                        .catch(() => window.open(updateInfo.release_url, '_blank', 'noopener,noreferrer'))
-                    }
+                    onClick={() => openExternalUrl(updateInfo.release_url)}
                     className="btn-ghost btn-compact"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />

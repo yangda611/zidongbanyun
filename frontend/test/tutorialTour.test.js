@@ -59,10 +59,18 @@ test('TUTORIAL_STEPS defines 7 well-formed steps ending with cute contact feedba
   });
 });
 
-test('shouldAutoOpenTutorial opens only once when auth ready, settings loaded, and no blocking modal', () => {
+test('shouldAutoOpenTutorial opens only once when auth ready, uiPrefsReady, settings loaded, and no blocking modal', () => {
   assert.equal(
-    shouldAutoOpenTutorial({ seenFlag: '', authReady: true, hasSettings: true, hasBlockingModal: false }),
+    shouldAutoOpenTutorial({ seenFlag: '', authReady: true, uiPrefsReady: true, hasSettings: true, hasBlockingModal: false }),
     true
+  );
+  assert.equal(
+    shouldAutoOpenTutorial({ seenFlag: '', authReady: true, uiPrefsReady: false, hasSettings: true, hasBlockingModal: false }),
+    false
+  );
+  assert.equal(
+    shouldAutoOpenTutorial({ seenFlag: '', tutorialCompleted: true, authReady: true, uiPrefsReady: true, hasSettings: true, hasBlockingModal: false }),
+    false
   );
   assert.equal(
     shouldAutoOpenTutorial({ seenFlag: '1', authReady: true, hasSettings: true, hasBlockingModal: false }),
@@ -84,6 +92,16 @@ test('shouldAutoOpenTutorial opens only once when auth ready, settings loaded, a
     shouldAutoOpenTutorial({ seenFlag: '', authReady: true, hasSettings: true, hasBlockingModal: true }),
     false
   );
+});
+
+test('TUTORIAL_STEPS step 1 accurately describes ffprobe and FFmpeg requirements without misleading bypass claims', () => {
+  const step1 = TUTORIAL_STEPS[0];
+  assert.equal(step1.id, 'env');
+  const combined = [step1.summary, ...step1.bullets, ...step1.phases.map((p) => p.caption)].join('\n');
+  assert.ok(combined.includes('ffprobe'));
+  assert.ok(combined.includes('FFmpeg'));
+  assert.equal(combined.includes('仅在开启去重时需要'), false);
+  assert.equal(combined.includes('跳过 FFmpeg'), false);
 });
 
 test('clampStepIndex and getActivePhaseIndex handle boundaries safely', () => {

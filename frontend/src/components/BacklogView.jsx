@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -16,7 +16,12 @@ import {
   SkipForward,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, openExternalUrl } from '../api';
+import {
+  formatBatchUpdateToast,
+  formatFetchHistoryToast,
+  normalizeFetchCount,
+} from '../taskPresentation.js';
 
 const STATUS_META = {
   unselected: { label: '未调度', cls: '' },
@@ -79,23 +84,40 @@ function VideoCover({ url, title }) {
   );
 }
 
-export default function BacklogView({ isActive = true, profiles, initialBrowserId = '', onNavigate, notify }) {
+const BacklogView = memo(function BacklogView({
+  isActive = true,
+  profiles,
+  initialFilter = null,
+  initialBrowserId: initialBrowserIdProp = '',
+  onNavigate,
+  notify,
+}) {
+  const initialBrowserId =
+    initialFilter && typeof initialFilter === 'object'
+      ? initialFilter.browserId || ''
+      : initialBrowserIdProp || '';
+  const initialFilterSeq =
+    initialFilter && typeof initialFilter === 'object' ? Number(initialFilter.seq || 0) : 0;
+
   const [creators, setCreators] = useState([]);
   const [videos, setVideos] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [fetching, setFetching] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const [filters, setFilters] = useState(() => ({ ...DEFAULT_FILTERS, target_browser_id: initialBrowserId }));
   const currentFilters = useRef(filters);
   const previousBrowserId = useRef(initialBrowserId);
+  const previousFilterSeq = useRef(initialFilterSeq);
   const lastVideoRequest = useRef(0);
   const [fetchCount, setFetchCount] = useState(50);
   const [viewMode, setViewMode] = useState('grid');
 
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [batchTarget, setBatchTarget] = useState('');
+  const [partialSources, setPartialSources] = useState([]);
   const [previewState, setPreviewState] = useState(null);
   const [previewActionBusy, setPreviewActionBusy] = useState(false);
   const previewReqIdRef = useRef(0);
@@ -156,14 +178,16 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
 
   useEffect(() => {
     if (!isActive) return;
+    const seqChanged = initialFilterSeq > 0 && previousFilterSeq.current !== initialFilterSeq;
     const browserChanged = previousBrowserId.current !== initialBrowserId;
+    previousFilterSeq.current = initialFilterSeq;
     previousBrowserId.current = initialBrowserId;
-    if (initialBrowserId && browserChanged) {
+    if ((seqChanged || browserChanged) && initialBrowserId) {
       updateFilters({ target_browser_id: initialBrowserId }, true);
     } else {
       loadVideos(page);
     }
-  }, [isActive, initialBrowserId]);
+  }, [isActive, initialBrowserId, initialFilterSeq]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const goToPage = (nextPage) => {
@@ -177,9 +201,14 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       if (onNavigate) onNavigate('secuid');
       return;
     }
+    const safeCount = normalizeFetchCount(fetchCount, 50, 500);
+    if (String(safeCount) !== String(fetchCount)) {
+      setFetchCount(safeCount);
+    }
     setFetching(true);
+    setPartialSources([]);
     try {
-      const payload = { count: Number(fetchCount) };
+      const payload = { count: safeCount };
       if (creatorId) {
         payload.creator_id = Number(creatorId);
       } else if (targetBrowserId) {
@@ -187,12 +216,9 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         if (prof) payload.profile_id = prof.id;
       }
       const res = await api.fetchHistory(payload);
-      const fetched = res.fetched_raw ?? res.inserted + res.updated;
-      const summary = [`抓取 ${fetched} 条`, `新增 ${res.inserted} 条`, `更新 ${res.updated} 条`];
-      if (res.filtered_out > 0) summary.push(`按时长或竖屏条件过滤 ${res.filtered_out} 条`);
-      const failedCreators = res.errors?.length || 0;
-      if (failedCreators) summary.push(`${failedCreators} 位博主拉取失败`);
-      notify(`拉取完成：${summary.join('，')}`, failedCreators ? 'warn' : 'success');
+      const toast = formatFetchHistoryToast(res);
+      setPartialSources(toast.partialSources);
+      notify(toast.message, toast.type);
       await loadVideos(1);
     } catch (err) {
       notify(err.message, 'error');
@@ -282,6 +308,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         result: null,
         blobUrl: '',
         error: err.message || '获取视频失败',
+        errorStatus: err.status || null,
       });
       notify(err.message || '获取视频失败', 'error');
     }
@@ -319,13 +346,20 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       );
       setPreviewState((prev) =>
         prev && prev.video.id === video.id
-          ? { ...prev, downloading: false, result: media }
+          ? { ...prev, downloading: false, result: media, error: '', errorStatus: null }
           : prev
       );
     } catch (err) {
       if (reqId !== previewReqIdRef.current) return;
       setPreviewState((prev) =>
-        prev && prev.video.id === video.id ? { ...prev, downloading: false } : prev
+        prev && prev.video.id === video.id
+          ? {
+              ...prev,
+              downloading: false,
+              error: prev.result ? prev.error : err.message || '下载视频失败',
+              errorStatus: prev.result ? prev.errorStatus : err.status || null,
+            }
+          : prev
       );
       notify(err.message || '下载视频失败', 'error');
     }
@@ -341,13 +375,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
   };
 
   const handleOpenOriginalUrl = async (url) => {
-    if (!url) return;
-    try {
-      const res = await api.openUrl(url);
-      if (!res?.ok) window.open(url, '_blank', 'noopener,noreferrer');
-    } catch {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
+    await openExternalUrl(url);
   };
 
   const handleSingleVideoAction = async (video, action) => {
@@ -361,10 +389,9 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         });
         if (res.updated > 0) {
           nextStatus = 'skipped';
-          notify('已标记该视频为跳过', 'success');
-        } else {
-          notify('该视频当前正在执行或已跳过', 'warn');
         }
+        const toast = formatBatchUpdateToast(res);
+        notify(toast.message, toast.type);
       } else {
         const immediate = action === 'immediate';
         const res = await api.enqueueVideos({ video_ids: [video.id], immediate });
@@ -423,32 +450,33 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
   };
 
   const handleBatchUpdate = async (patch) => {
+    if (batchBusy) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
       notify('请先勾选至少一条视频', 'warn');
       return;
     }
+    setBatchBusy(true);
     try {
       const res = await api.batchUpdateVideos({ video_ids: ids, ...patch });
-      const skips = [];
-      if (res.skipped_active > 0) skips.push(`跳过 ${res.skipped_active} 条正在执行或待核实任务`);
-      if (res.skipped_duplicates > 0) skips.push(`跳过 ${res.skipped_duplicates} 条目标窗口已存在记录`);
-      notify(
-        `已批量更新 ${res.updated} 条视频${skips.length ? `（${skips.join('，')}）` : ''}`,
-        skips.length ? 'warn' : 'success'
-      );
+      const toast = formatBatchUpdateToast(res);
+      notify(toast.message, toast.type);
       await loadVideos(page);
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setBatchBusy(false);
     }
   };
 
   const handleEnqueue = async (immediate) => {
+    if (batchBusy) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
       notify('请先勾选至少一条视频', 'warn');
       return;
     }
+    setBatchBusy(true);
     try {
       const res = await api.enqueueVideos({ video_ids: ids, immediate });
       const created = Number(res.created || 0);
@@ -464,6 +492,8 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       await loadVideos(page);
     } catch (err) {
       notify(err.message, 'error');
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -483,10 +513,11 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         <div className="flex flex-wrap items-center gap-2 min-w-0" data-tour="backlog-fetch">
           <input
             type="number"
-            min="10"
+            min="1"
             max="500"
             value={fetchCount}
             onChange={(e) => setFetchCount(e.target.value)}
+            onBlur={() => setFetchCount(normalizeFetchCount(fetchCount, 50, 500))}
             className="input-field max-w-20 t2y-mono text-center"
             aria-label="拉取条数"
           />
@@ -668,6 +699,33 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         </div>
       </section>
 
+      {/* Partial fetch warning banner */}
+      {partialSources.length > 0 && (
+        <section className="px-4 py-3 rounded-[10px] border border-[var(--amber)]/35 bg-[var(--amber-bg)] text-[12.5px] flex items-start justify-between gap-3">
+          <div className="space-y-1 text-[var(--text)]">
+            <div className="font-semibold text-[var(--amber)]">
+              部分博主仅拉取到预算上限内的视频（共 {partialSources.length} 位），尚未拉全：
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-[12px] text-[var(--muted)]">
+              {partialSources.map((src, idx) => (
+                <li key={`${src.sec_uid || 'src'}-${idx}`}>
+                  <span className="t2y-mono text-[var(--text)]">{src.sec_uid || '未知来源'}</span>
+                  ：{src.reason || '达到分页预算上限'}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPartialSources([])}
+            className="icon-btn shrink-0"
+            aria-label="关闭部分拉取提示"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </section>
+      )}
+
       {/* Video Grid / List */}
       {videos.length === 0 ? (
         <section className="panel py-16 text-center text-[13px] text-[var(--muted)]">
@@ -846,15 +904,16 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
         <div className="sticky bottom-3 z-20 flex justify-center">
           <div className="t2y-enter flex flex-wrap items-center gap-2 min-w-0 max-w-full px-3 py-2 rounded-[14px] border border-[var(--line-strong)] bg-[var(--surface)] shadow-lg">
             <strong className="t2y-mono text-[12px] px-1.5">已选 {selectedIds.size} 条</strong>
-            <button type="button" onClick={selectAll} className="btn-ghost btn-compact">
+            <button type="button" onClick={selectAll} disabled={batchBusy} className="btn-ghost btn-compact">
               全选
             </button>
-            <button type="button" onClick={invertSelect} className="btn-ghost btn-compact">
+            <button type="button" onClick={invertSelect} disabled={batchBusy} className="btn-ghost btn-compact">
               反选
             </button>
             <button
               type="button"
               onClick={() => handleBatchUpdate({ selection_status: 'skipped' })}
+              disabled={batchBusy}
               className="btn-ghost btn-compact"
             >
               <SkipForward className="w-3.5 h-3.5" />
@@ -865,6 +924,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
               <select
                 value={batchTarget}
                 onChange={(e) => setBatchTarget(e.target.value)}
+                disabled={batchBusy}
                 className="input-field min-h-[28px] py-0.5 max-w-36 text-[12px]"
               >
                 <option value="">改目标窗口…</option>
@@ -878,6 +938,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
                 <button
                   type="button"
                   onClick={() => handleBatchUpdate({ target_browser_id: batchTarget })}
+                  disabled={batchBusy}
                   className="btn-secondary btn-compact"
                 >
                   应用
@@ -888,6 +949,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <button
               type="button"
               onClick={() => handleEnqueue(false)}
+              disabled={batchBusy}
               className="btn-secondary btn-compact"
             >
               <Play className="w-3.5 h-3.5" />
@@ -896,6 +958,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
             <button
               type="button"
               onClick={() => handleEnqueue(true)}
+              disabled={batchBusy}
               className="btn-primary btn-compact"
             >
               <Send className="w-3.5 h-3.5" />
@@ -952,17 +1015,34 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
                     </>
                   ) : previewState.error ? (
                     <div className="w-full h-full flex flex-col items-center justify-center gap-3 p-4 text-center">
+                      {previewState.errorStatus === 503 && (
+                        <span className="chip chip-amber">缺少 ffprobe 校验工具</span>
+                      )}
                       <div className="text-[12.5px] text-[#fca5a5] leading-relaxed break-words max-w-full">
                         {previewState.error}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => openPreview(previewState.video)}
-                        className="btn-secondary btn-compact"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        重试加载
-                      </button>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {previewState.errorStatus === 503 && onNavigate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closePreview();
+                              onNavigate('settings');
+                            }}
+                            className="btn-primary btn-compact"
+                          >
+                            前往系统设置安装
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openPreview(previewState.video)}
+                          className="btn-secondary btn-compact"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          重试加载
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <video
@@ -1056,7 +1136,7 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
                     <button
                       type="button"
                       onClick={handleDownloadPreviewVideo}
-                      disabled={previewState.loading || previewState.downloading}
+                      disabled={previewState.loading || previewState.downloading || Boolean(previewState.error)}
                       className="btn-primary"
                     >
                       {previewState.downloading ? (
@@ -1127,4 +1207,6 @@ export default function BacklogView({ isActive = true, profiles, initialBrowserI
       )}
     </div>
   );
-}
+});
+
+export default BacklogView;

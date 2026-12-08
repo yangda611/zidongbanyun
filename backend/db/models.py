@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 AccountStatus = Literal["unknown", "normal", "not_logged_in", "abnormal"]
@@ -139,9 +140,24 @@ class EnqueueVideosRequest(BaseModel):
 
 
 class ProfilesImportPayload(BaseModel):
-    version: int = 1
+    version: Literal[1] = 1
     profiles: list[dict[str, Any]]
     settings: dict[str, Any] | None = None
+
+
+class UiPrefsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    theme: Literal["light", "dark"] = "dark"
+    tutorial_completed: bool = False
+    last_update_check_date: str | None = None
+
+    @field_validator("last_update_check_date")
+    @classmethod
+    def validate_local_date(cls, value: str | None) -> str | None:
+        if value is not None and date.fromisoformat(value).isoformat() != value:
+            raise ValueError("日期必须为 YYYY-MM-DD")
+        return value
 
 
 class ProxyTestRequest(BaseModel):

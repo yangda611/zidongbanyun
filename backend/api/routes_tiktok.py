@@ -7,17 +7,18 @@ import inspect
 import re
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.api.state import AppContext, SecUidJobManager, get_ctx
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
-from backend.db.database import DailyPublishLimitReached
+from backend.db.database import ProfileDisabledError, ProfileNotFoundError
 from backend.db.models import (
     EnqueueVideosRequest,
     FetchHistoryRequest,
@@ -25,7 +26,8 @@ from backend.db.models import (
     SecUidBindRequest,
     VideoBatchUpdateRequest,
 )
-from backend.services.dedup_engine import normalize_dedup_options
+from backend.services.cancellation import run_cancellable_thread
+from backend.services.dedup_engine import Cancelled, MissingFFprobe, media_process_scope, normalize_dedup_options, require_ffprobe
 from backend.services.tiktok_service import (
     TikTokProxyError,
     TikTokServiceError,
@@ -53,6 +55,23 @@ from backend.services.tiktok_service import (
 from backend.services.youtube_uploader import prepare_publish_metadata
 
 router = APIRouter(prefix="/api/tiktok", tags=["tiktok"])
+
+
+async def _media_request(request: Request) -> AsyncIterator[threading.Event]:
+    cancelled = threading.Event()
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+        cancelled.set()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    try:
+        with media_process_scope("request", uuid.uuid4().hex, cancelled):
+            yield cancelled
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 # Bounded in-memory lookup mapping (resolved_downloads_dir, video_id) -> filename
 # when an injected download_fn stores a file under a custom name inside data/downloads/.
@@ -115,6 +134,7 @@ async def _ensure_video_downloaded_local(
     video: dict[str, Any],
     settings: dict[str, Any],
     *,
+    cancel_event: threading.Event,
     module: str = "media",
 ) -> tuple[Path, bool, dict[str, Any]]:
     """Ensure a watermark-free MP4 exists in data/downloads/ and return (path, cached, meta)."""
@@ -131,21 +151,24 @@ async def _ensure_video_downloaded_local(
         "proxy_url": proxy_url,
         "cookie": cookie,
         "custom_ffmpeg_path": custom_ffmpeg,
+        "cancel_event": cancel_event,
     }
     expected_dl = expected_download_path(downloads_dir, video["tiktok_video_id"])
     cached = False
     with hold_media_lease(expected_dl):
         if ctx.scheduler._download_fn is download_watermark_free_video:
-            use_local_cache = await asyncio.to_thread(
-                has_verified_local_download,
+            await run_cancellable_thread(cancel_event, require_ffprobe, custom_ffmpeg)
+            use_local_cache = await run_cancellable_thread(
+                cancel_event, has_verified_local_download,
                 downloads_dir,
                 video["tiktok_video_id"],
                 custom_ffmpeg_path=custom_ffmpeg,
+                cancel_event=cancel_event,
             )
             if use_local_cache:
                 cached = True
-                dl_res = await asyncio.to_thread(
-                    ctx.scheduler._download_fn,
+                dl_res = await run_cancellable_thread(
+                    cancel_event, ctx.scheduler._download_fn,
                     video["video_url"],
                     video["tiktok_video_id"],
                     downloads_dir,
@@ -160,11 +183,12 @@ async def _ensure_video_downloaded_local(
                     on_error=lambda msg: ctx.log_bus.warn(
                         f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module=module
                     ),
+                    cancel_event=cancel_event,
                 ) as cdp_ws:
                     if cdp_ws:
                         dl_kwargs["cdp_ws_endpoint"] = cdp_ws
-                    dl_res = await asyncio.to_thread(
-                        ctx.scheduler._download_fn,
+                    dl_res = await run_cancellable_thread(
+                        cancel_event, ctx.scheduler._download_fn,
                         video["video_url"],
                         video["tiktok_video_id"],
                         downloads_dir,
@@ -176,8 +200,8 @@ async def _ensure_video_downloaded_local(
                 cached = True
                 extend_media_grace(existing, seconds=600.0)
                 return existing, True, {}
-            dl_res = await asyncio.to_thread(
-                ctx.scheduler._download_fn,
+            dl_res = await run_cancellable_thread(
+                cancel_event, ctx.scheduler._download_fn,
                 video["video_url"],
                 video["tiktok_video_id"],
                 downloads_dir,
@@ -681,7 +705,8 @@ def list_all_creators(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.post("/history/fetch")
 async def fetch_history_videos(
-    payload: FetchHistoryRequest, ctx: AppContext = Depends(get_ctx)
+    payload: FetchHistoryRequest, ctx: AppContext = Depends(get_ctx),
+    cancel_event: threading.Event = Depends(_media_request),
 ) -> dict[str, Any]:
     settings = ctx.db.get_settings()
     targets: list[dict[str, Any]] = []
@@ -717,6 +742,7 @@ async def fetch_history_videos(
     total_inserted = 0
     total_updated = 0
     total_fetched_raw = 0
+    partial_sources: list[dict[str, str]] = []
     total_filtered_out = 0
     errors: list[str] = []
 
@@ -739,7 +765,7 @@ async def fetch_history_videos(
     preferred_warned = False
 
     for attempt in range(max_windows):
-        if not pending_targets:
+        if not pending_targets or cancel_event.is_set():
             break
         selected_bid = ""
 
@@ -755,6 +781,7 @@ async def fetch_history_videos(
             exclude_browser_ids=tried_bids,
             on_selected=_on_sel_backlog,
             on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="backlog"),
+            cancel_event=cancel_event,
         ) as cdp_ws:
             if attempt > 0 and not cdp_ws:
                 if deferred_error is not None:
@@ -782,18 +809,21 @@ async def fetch_history_videos(
                 tried_bids.add(selected_bid)
 
             idx = 0
-            while idx < len(pending_targets):
+            while idx < len(pending_targets) and not cancel_event.is_set():
                 creator = pending_targets[idx]
                 try:
-                    candidates = await asyncio.to_thread(
-                        fetch_creator_video_candidates,
+                    candidates = await run_cancellable_thread(
+                        cancel_event, fetch_creator_video_candidates,
                         username=creator.get("username", ""),
                         sec_uid=creator.get("sec_uid", ""),
                         count=payload.count,
                         proxy_url=settings.get("proxy_url", ""),
                         cookie=cookie,
                         cdp_ws_endpoint=cdp_ws,
+                        cancel_event=cancel_event,
                     )
+                    if cancel_event.is_set():
+                        break
                     videos = filter_shorts_videos(
                         candidates,
                         max_duration=float(settings.get("shorts_max_duration", 180)),
@@ -810,6 +840,12 @@ async def fetch_history_videos(
                     total_updated += stats["updated"]
                     total_fetched_raw += len(candidates)
                     total_filtered_out += len(candidates) - len(videos)
+                    if not getattr(candidates, "complete", True):
+                        reason = candidates.reason or "未在采集预算内完成"
+                        partial_sources.append({"sec_uid": creator.get("sec_uid", ""), "reason": reason})
+                        ctx.log_bus.warn(f"历史视频仅部分获取：{reason}", module="backlog")
+                        idx += 1
+                        continue
                     if selected_bid:
                         clear_collector_profile_cooldown(selected_bid)
                     ctx.log_bus.success(
@@ -819,8 +855,10 @@ async def fetch_history_videos(
                         module="backlog",
                     )
                     idx += 1
-                except TikTokServiceError as exc:
-                    should_failover, cat = is_collector_failover_error(exc)
+                except Cancelled:
+                    break
+                except (TikTokServiceError, ValueError) as exc:
+                    should_failover, cat = is_collector_failover_error(exc) if isinstance(exc, TikTokServiceError) else (False, "")
                     if should_failover and selected_bid:
                         cool_sec = mark_collector_profile_cooldown(selected_bid, str(exc), category=cat)
                         if preferred_bid:
@@ -854,9 +892,9 @@ async def fetch_history_videos(
 
     summary_msg = (
         f"拉取历史视频汇总：抓取 {total_fetched_raw} 条，新增 {total_inserted} 条，"
-        f"更新 {total_updated} 条，过滤 {total_filtered_out} 条，失败 {len(errors)} 位"
+        f"更新 {total_updated} 条，过滤 {total_filtered_out} 条，部分 {len(partial_sources)} 位，失败 {len(errors)} 位"
     )
-    if errors:
+    if errors or partial_sources:
         ctx.log_bus.warn(summary_msg, module="backlog")
     else:
         ctx.log_bus.info(summary_msg, module="backlog")
@@ -870,6 +908,7 @@ async def fetch_history_videos(
         "fetched_raw": total_fetched_raw,
         "filtered_out": total_filtered_out,
         "errors": errors,
+        **({"partial_sources": partial_sources} if partial_sources else {}),
     }
 
 
@@ -909,17 +948,27 @@ def list_backlog_videos(
 def batch_update_backlog_videos(
     payload: VideoBatchUpdateRequest, ctx: AppContext = Depends(get_ctx)
 ) -> dict[str, Any]:
-    res = ctx.db.batch_update_videos(
-        payload.video_ids,
-        selection_status=payload.selection_status,
-        target_browser_id=payload.target_browser_id,
-    )
+    try:
+        res = ctx.db.batch_update_videos(
+            payload.video_ids,
+            selection_status=payload.selection_status,
+            target_browser_id=payload.target_browser_id,
+        )
+    except ProfileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProfileDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     ctx.log_bus.info(
         f"批量更新 {res['updated']} 条历史视频（状态={payload.selection_status or '保持'}, 目标窗口={payload.target_browser_id or '保持'}）",
         module="backlog",
     )
     ctx.log_bus.broadcast_event("stats_update", ctx.db.get_dashboard_stats())
-    return res
+    return {
+        **res,
+        "message": (f"已更新 {res['updated']} 条并取消 {res['cancelled_pending']} 个待执行任务。"
+                    f"{res['skipped_active']} 条涉及活跃或待核实任务，其中已提交 {res['skipped_submitted']} 条。"
+                    f"{res['skipped_published']} 条已发布。"),
+    }
 
 
 @router.post("/videos/enqueue")
@@ -928,51 +977,18 @@ def enqueue_selected_videos_now(
 ) -> dict[str, Any]:
     """Immediately enqueue chosen historical videos into publish_tasks (or mark queued for daily quota)."""
     settings = ctx.db.get_settings()
-    created = 0
-    skipped = 0
-    limited_profiles: dict[str, str] = {}
-    with ctx.db.session() as conn:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                f"SELECT * FROM videos WHERE id IN ({','.join('?' for _ in payload.video_ids)})",
-                payload.video_ids,
-            ).fetchall()
-        ] if payload.video_ids else []
-
-    for row in rows:
-        browser_id = row.get("target_browser_id")
-        if not browser_id:
-            skipped += 1
-            continue
-        if not payload.immediate:
-            upd = ctx.db.batch_update_videos([row["id"]], selection_status="queued")
-            if upd.get("updated", 0) > 0:
-                created += 1
-            else:
-                skipped += 1
-            continue
-        try:
-            t = ctx.db.create_publish_task(
-                video_id=row["id"],
-                target_browser_id=browser_id,
-                tiktok_video_id=row["tiktok_video_id"],
-                source_mode="backlog",
-                title=row["title"],
-                video_url=row["video_url"],
-                priority=80,
-                max_retries=int(settings.get("max_retries", 3)),
-                immediate=True,
-            )
-        except DailyPublishLimitReached as exc:
-            limited_profiles[browser_id] = str(exc)
-            skipped += 1
-            continue
-        if t:
-            created += 1
-            ctx.log_bus.broadcast_event("task_progress", t)
-        else:
-            skipped += 1
+    try:
+        result = ctx.db.enqueue_backlog_videos(
+            payload.video_ids, immediate=payload.immediate, max_retries=int(settings.get("max_retries", 3)),
+        )
+    except ProfileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProfileDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    created, skipped = result["created"], result["skipped"]
+    limited_profiles = result["limited_profiles"]
+    for task in result["tasks"]:
+        ctx.log_bus.broadcast_event("task_progress", task)
 
     response: dict[str, Any] = {"created": created, "skipped": skipped}
     if limited_profiles:
@@ -1003,6 +1019,7 @@ def enqueue_selected_videos_now(
 async def prepare_video_media(
     video_id: int,
     ctx: AppContext = Depends(get_ctx),
+    cancel_event: threading.Event = Depends(_media_request),
 ) -> dict[str, Any]:
     """Download (or reuse cached) watermark-free MP4 for local inline preview and download."""
     video = ctx.db.get_video_for_task(video_id=video_id)
@@ -1028,8 +1045,10 @@ async def prepare_video_media(
     )
     try:
         source_path, cached, meta = await _ensure_video_downloaded_local(
-            ctx, video, settings, module="media"
+            ctx, video, settings, cancel_event=cancel_event, module="media",
         )
+    except MissingFFprobe as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         safe_err = _sanitize_exc_text(str(exc), str(settings.get("proxy_url") or ""))
         ctx.log_bus.error(
@@ -1113,6 +1132,7 @@ async def dry_run_video_preview(
     video_id: int,
     payload: DryRunRequest | None = None,
     ctx: AppContext = Depends(get_ctx),
+    cancel_event: threading.Event = Depends(_media_request),
 ) -> dict[str, Any]:
     """Download + optional dedup + title/description metadata preview WITHOUT uploading to YouTube."""
     video = ctx.db.get_video_for_task(video_id=video_id)
@@ -1126,7 +1146,6 @@ async def dry_run_video_preview(
         else None
     )
     proxy_url = str(settings.get("proxy_url") or "")
-    cookie = str(settings.get("tiktok_cookie") or "")
     custom_ffmpeg = str(settings.get("ffmpeg_path") or "")
 
     ctx.log_bus.info(
@@ -1137,96 +1156,45 @@ async def dry_run_video_preview(
     )
 
     try:
-        candidate_ids = (
-            [video["target_browser_id"]]
-            if video.get("target_browser_id")
-            else [p["browser_id"] for p in ctx.db.list_profiles() if p.get("browser_id")]
+        source_path, _, out_meta = await _ensure_video_downloaded_local(
+            ctx, video, settings, cancel_event=cancel_event, module="dry_run",
         )
-        dl_kwargs: dict[str, Any] = {
-            "proxy_url": proxy_url,
-            "cookie": cookie,
-            "custom_ffmpeg_path": custom_ffmpeg,
-        }
-        expected_dl = expected_download_path(ctx.data_dirs["downloads"], video["tiktok_video_id"])
-        with hold_media_lease(expected_dl):
-            if ctx.scheduler._download_fn is download_watermark_free_video:
-                use_local_cache = await asyncio.to_thread(
-                    has_verified_local_download,
-                    ctx.data_dirs["downloads"],
-                    video["tiktok_video_id"],
-                    custom_ffmpeg_path=custom_ffmpeg,
+        dedup_enabled = bool(settings.get("dedup_enabled", False))
+        if profile and profile.get("dedup_enabled") is not None:
+            dedup_enabled = bool(profile["dedup_enabled"])
+        if payload and payload.force_dedup is not None:
+            dedup_enabled = bool(payload.force_dedup)
+
+        final_path = source_path
+        applied_stages: list[str] = []
+        encoder = "original"
+
+        with hold_media_lease(source_path):
+            if dedup_enabled:
+                raw_dedup_opts = deep_merge(
+                    settings.get("dedup_options") or {},
+                    (profile.get("dedup_options") or {}) if profile else {},
                 )
-                if use_local_cache:
-                    dl_res = await asyncio.to_thread(
-                        ctx.scheduler._download_fn,
-                        video["video_url"],
-                        video["tiktok_video_id"],
-                        ctx.data_dirs["downloads"],
-                        **dl_kwargs,
+                dedup_opts = normalize_dedup_options(raw_dedup_opts)
+                out_file = ctx.data_dirs["processed"] / f"dryrun_v{video_id}_{uuid.uuid4().hex[:8]}_{source_path.stem}.mp4"
+                with hold_media_lease(out_file):
+                    dedup_res = await run_cancellable_thread(
+                        cancel_event, ctx.scheduler._dedup_fn,
+                        source_path,
+                        out_file,
+                        dedup_opts,
+                        assets_dir=ctx.data_dirs["assets"],
+                        custom_ffmpeg_path=custom_ffmpeg,
+                        cancel_event=cancel_event,
                     )
-                else:
-                    preferred_bid = str(settings.get("tiktok_collector_browser_id") or "").strip()
-                    async with open_bitbrowser_cdp_session(
-                        ctx.get_browser_adapter(),
-                        candidate_profile_ids=candidate_ids,
-                        preferred_browser_id=preferred_bid,
-                        on_error=lambda msg: ctx.log_bus.warn(f"比特浏览器通道暂不可用（将尝试备用通道）: {msg}", module="dry_run"),
-                    ) as cdp_ws:
-                        if cdp_ws:
-                            dl_kwargs["cdp_ws_endpoint"] = cdp_ws
-                        dl_res = await asyncio.to_thread(
-                            ctx.scheduler._download_fn,
-                            video["video_url"],
-                            video["tiktok_video_id"],
-                            ctx.data_dirs["downloads"],
-                            **dl_kwargs,
-                        )
-            else:
-                dl_res = await asyncio.to_thread(
-                    ctx.scheduler._download_fn,
-                    video["video_url"],
-                    video["tiktok_video_id"],
-                    ctx.data_dirs["downloads"],
-                    **dl_kwargs,
-                )
-            source_path = Path(dl_res["file_path"])
-
-            dedup_enabled = bool(settings.get("dedup_enabled", False))
-            if profile and profile.get("dedup_enabled") is not None:
-                dedup_enabled = bool(profile["dedup_enabled"])
-            if payload and payload.force_dedup is not None:
-                dedup_enabled = bool(payload.force_dedup)
-
-            final_path = source_path
-            applied_stages: list[str] = []
-            encoder = "original"
-            out_meta: dict[str, Any] = dl_res.get("meta") or {}
-
-            with hold_media_lease(source_path):
-                if dedup_enabled:
-                    raw_dedup_opts = deep_merge(
-                        settings.get("dedup_options") or {},
-                        (profile.get("dedup_options") or {}) if profile else {},
-                    )
-                    dedup_opts = normalize_dedup_options(raw_dedup_opts)
-                    out_file = ctx.data_dirs["processed"] / f"dryrun_v{video_id}_{uuid.uuid4().hex[:8]}_{source_path.stem}.mp4"
-                    with hold_media_lease(out_file):
-                        dedup_res = await asyncio.to_thread(
-                            ctx.scheduler._dedup_fn,
-                            source_path,
-                            out_file,
-                            dedup_opts,
-                            assets_dir=ctx.data_dirs["assets"],
-                            custom_ffmpeg_path=custom_ffmpeg,
-                        )
-                        final_path = Path(dedup_res["output_path"])
-                        applied_stages = list(dedup_res.get("applied_stages") or [])
-                        encoder = str(dedup_res.get("encoder") or "libx264")
-                        out_meta = dedup_res.get("output_meta") or out_meta
-                        # Keep preview file protected across the HTTP response -> browser video GET gap
-                        extend_media_grace(final_path, seconds=600.0)
-                else:
+                    final_path = Path(dedup_res["output_path"])
+                    applied_stages = list(dedup_res.get("applied_stages") or [])
+                    encoder = str(dedup_res.get("encoder") or "libx264")
+                    out_meta = dedup_res.get("output_meta") or out_meta
+                    # Keep preview file protected across the HTTP response -> browser video GET gap
                     extend_media_grace(final_path, seconds=600.0)
+            else:
+                extend_media_grace(final_path, seconds=600.0)
 
         pub_opts = deep_merge(
             DEFAULT_PUBLISH_OPTIONS,
@@ -1243,9 +1211,12 @@ async def dry_run_video_preview(
             llm_config=settings.get("llm"),
             proxy_url=proxy_url,
         )
+    except MissingFFprobe as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        ctx.log_bus.error(f"[试跑演练] 失败: {exc}", module="dry_run")
-        raise HTTPException(status_code=502, detail=f"试跑演练失败: {exc}") from exc
+        safe_error = _sanitize_exc_text(str(exc), proxy_url)
+        ctx.log_bus.error(f"[试跑演练] 失败: {safe_error}", module="dry_run")
+        raise HTTPException(status_code=502, detail=f"试跑演练失败: {safe_error}") from exc
 
     file_size_mb = round(final_path.stat().st_size / (1024 * 1024), 2) if final_path.is_file() else 0.0
     bucket = "processed" if final_path.parent.resolve() == ctx.data_dirs["processed"].resolve() else "downloads"

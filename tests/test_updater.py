@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import os
+import socket
 import subprocess
+import threading
+import time
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -15,6 +20,35 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.services import updater
+from backend.version import APP_VERSION
+
+
+def _pe_fixture() -> bytes:
+    header = bytearray(96)
+    header[:2] = b"MZ"
+    header[60:64] = (64).to_bytes(4, "little")
+    header[64:68] = b"PE\x00\x00"
+    return bytes(header)
+
+
+def _release_members() -> dict[str, str | bytes]:
+    library = io.BytesIO()
+    with zipfile.ZipFile(library, "w") as archive:
+        archive.writestr("encodings/__init__.pyc", b"pyc")
+    return {
+        "zidongbanyun.exe": _pe_fixture(),
+        "zidongbanyun.exe.config": (
+            '<configuration><runtime><loadFromRemoteSources enabled="true"/></runtime></configuration>'
+        ),
+        "_internal/python312.dll": _pe_fixture(),
+        "_internal/base_library.zip": library.getvalue(),
+        "_internal/frontend/dist/index.html": (
+            '<!doctype html><link rel="stylesheet" href="/assets/main.css">'
+            '<script type="module" src="/assets/main.js"></script><div id="root"></div>'
+        ),
+        "_internal/frontend/dist/assets/main.css": "body { color: black }",
+        "_internal/frontend/dist/assets/main.js": "console.log('loaded');",
+    }
 
 
 def test_version_parsing_and_comparison():
@@ -46,10 +80,11 @@ def test_parse_expected_sha256_and_compute(tmp_path):
 def test_safe_extract_zip_nested_and_zip_slip(tmp_path):
     good_zip = tmp_path / "good.zip"
     with zipfile.ZipFile(good_zip, "w") as zf:
-        zf.writestr("zidongbanyun/zidongbanyun.exe", b"MZ-new-exe")
-        zf.writestr("zidongbanyun/_internal/core.pyd", b"pyd")
+        for name, payload in _release_members().items():
+            zf.writestr(f"zidongbanyun/{name}", payload)
     staged = updater.safe_extract_zip(good_zip, tmp_path / "out_good")
-    assert (staged / "zidongbanyun.exe").read_bytes() == b"MZ-new-exe"
+    assert (staged / "zidongbanyun.exe").read_bytes() == _pe_fixture()
+    assert updater.validate_staged_release(staged) == staged / "_internal/frontend/dist/index.html"
 
     bad_zip = tmp_path / "evil.zip"
     with zipfile.ZipFile(bad_zip, "w") as zf:
@@ -62,6 +97,28 @@ def test_safe_extract_zip_nested_and_zip_slip(tmp_path):
         zf.writestr("zidongbanyun/zidongbanyun.exe", b"MZ-only-exe")
     with pytest.raises(updater.UpdaterError, match="_internal"):
         updater.safe_extract_zip(incomplete_zip, tmp_path / "out_incomplete")
+
+
+@pytest.mark.parametrize(
+    ("missing", "error"),
+    [
+        ("zidongbanyun.exe.config", r"\.exe\.config"),
+        ("_internal/frontend/dist/index.html", "index.html"),
+        ("_internal/frontend/dist/assets/main.js", "main.js"),
+        ("_internal/frontend/dist/assets/main.css", "main.css"),
+        ("_internal/python312.dll", "PyInstaller"),
+    ],
+)
+def test_release_preflight_requires_real_packaged_runtime_and_frontend(tmp_path, missing, error):
+    release = tmp_path / "release.zip"
+    with zipfile.ZipFile(release, "w") as archive:
+        for name, payload in _release_members().items():
+            if name != missing:
+                archive.writestr(name, payload)
+        if missing.endswith("index.html"):
+            archive.writestr("frontend/dist/index.html", "index is in the wrong directory")
+    with pytest.raises(updater.UpdaterError, match=error):
+        updater.safe_extract_zip(release, tmp_path / "stage")
 
 
 def test_check_for_update_api_and_404(monkeypatch, tmp_path):
@@ -205,7 +262,7 @@ def test_pyinstaller_spec_has_no_hardcoded_local_paths():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="PowerShell updater rollback script runs on Windows")
-def test_apply_script_rolls_back_cleanly_when_staged_dir_missing(tmp_path):
+def test_apply_script_rejects_missing_staging_before_handoff(tmp_path):
     app_dir = tmp_path / "app"
     (app_dir / "data").mkdir(parents=True)
     (app_dir / "_internal").mkdir(parents=True)
@@ -228,11 +285,302 @@ def test_apply_script_rolls_back_cleanly_when_staged_dir_missing(tmp_path):
         text=True,
         timeout=30,
     )
-    assert proc.returncode == 0, proc.stderr
-    # Original v1 files must be fully restored and data/ untouched
+    assert proc.returncode != 0
+    assert "Missing required staged item" in proc.stderr
+    assert not script_path.with_suffix(".ready").exists()
+    # The assistant has not touched original v1 files or data.
     assert (app_dir / "app_marker.txt").read_text(encoding="utf-8") == "v1-marker"
     assert (app_dir / "_internal" / "core.pyd").read_text(encoding="utf-8") == "v1-core"
     assert (app_dir / "data" / "zidongbanyun.db").read_bytes() == b"precious-db"
+
+
+def _run_helper(script_path: Path, *args: str):
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path), *args],
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires the actual Windows recovery assistant")
+def test_power_loss_mid_swap_recovers_with_damaged_phase_and_primary_description(tmp_path, monkeypatch):
+    app = tmp_path / "app [user's]"
+    data = app / "data"
+    transaction = app / updater.TRANSACTION_DIRECTORY
+    staged = transaction / "new"
+    for root, label in ((app, "old"), (staged, "new")):
+        (root / "_internal").mkdir(parents=True)
+        (root / "_internal" / "core.txt").write_text(label, encoding="utf-8")
+        (root / "settings.cfg").write_text(label, encoding="utf-8")
+    data.mkdir()
+    (data / "keep.db").write_bytes(b"database")
+    script = transaction / "apply_update.ps1"
+    updater.generate_apply_script(
+        script, pid=0, app_dir=app, staged_dir=staged, transaction_dir=transaction,
+        exe_name="missing_launcher.exe", manifest_names=("_internal", "settings.cfg"),
+        launch_args=("--web-only", "--port", "23456", "--host", "127.0.0.1"), scheduler_running=True,
+    )
+    source = script.read_text(encoding="utf-8-sig")
+    # Stop the actual helper after it installs the first item and before it visits the second.
+    line = "                Move-InstallItem $Next $Current"
+    script.write_text(source.replace(line, f"{line}\n                exit 91", 1), encoding="utf-8-sig")
+    interrupted = _run_helper(script)
+    assert interrupted.returncode == 91, interrupted.stderr
+    assert (app / "_internal" / "core.txt").read_text() == "new"
+    assert (app / "settings.cfg").read_text() == "old"
+    assert (transaction / "backup" / "_internal" / "core.txt").read_text() == "old"
+
+    (transaction / "phase.json").write_text('{"token":', encoding="utf-8")
+    script.with_suffix(".config.json").write_text("{", encoding="utf-8")
+    script.write_text(source, encoding="utf-8-sig")
+    client_recovery = []
+    monkeypatch.setattr(updater, "spawn_updater_helper", lambda *args, **kwargs: client_recovery.append((args, kwargs)))
+    assert updater.prepare_update_startup(app, app / "_internal", data) == (None, True)
+    assert client_recovery == [((script, script.with_suffix(".config.json")), {"recover": True, "wait_pid": os.getpid()})]
+
+    recovered = _run_helper(script, "-Recover")
+    assert recovered.returncode == 0, recovered.stderr
+    assert (app / "_internal" / "core.txt").read_text() == "old"
+    assert (app / "settings.cfg").read_text() == "old"
+    assert (data / "keep.db").read_bytes() == b"database"
+    assert (transaction / "backup" / "_internal" / "core.txt").read_text() == "old"
+    boot, recovering = updater.prepare_update_startup(app, app / "_internal", data)
+    assert not recovering and boot is not None and boot.phase == "rolled_back"
+    assert boot.scheduler_was_running
+    assert boot.config["launch_args"] == ["--web-only", "--port", "23456", "--host", "127.0.0.1"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires the actual Windows recovery assistant")
+def test_failed_new_launch_rolls_back_after_install_swap(tmp_path):
+    app = tmp_path / "app"
+    staged = tmp_path / "staged"
+    for root, label in ((app, "old"), (staged, "new")):
+        (root / "_internal").mkdir(parents=True)
+        (root / "_internal" / "core.txt").write_text(label, encoding="utf-8")
+    (staged / "new_config.txt").write_text("new", encoding="utf-8")
+    script = tmp_path / "apply_update.ps1"
+    updater.generate_apply_script(
+        script, pid=0, app_dir=app, staged_dir=staged, exe_name="missing_launcher.exe",
+        manifest_names=("_internal", "new_config.txt"),
+    )
+    assert _run_helper(script).returncode == 1
+    backup = script.with_suffix(".transaction") / "backup"
+    assert (app / "_internal" / "core.txt").read_text() == "old"
+    assert (backup / "_internal" / "core.txt").read_text() == "old"
+    assert not (app / "new_config.txt").exists()
+    assert (script.with_suffix(".transaction") / "rolled_back.json").is_file()
+    log = app / "data" / "logs" / "updater.log"
+    assert "Phase: awaiting_ui" in log.read_text(encoding="utf-8")
+    assert "Missing relaunch executable" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires the actual Windows recovery assistant")
+def test_helper_does_not_commit_legacy_shown_marker_and_preserves_web_launch_args(tmp_path):
+    app = tmp_path / "app"
+    transaction = app / updater.TRANSACTION_DIRECTORY
+    stage = transaction / "new"
+    for relative, contents in _release_members().items():
+        path = stage / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents.encode("utf-8") if isinstance(contents, str) else contents)
+    (app / "_internal").mkdir()
+    (app / "_internal" / "old.pyc").write_bytes(b"old program")
+    exe = stage / "zidongbanyun.exe"
+    exe.unlink()
+    build_probe = tmp_path / "build_probe.ps1"
+    build_probe.write_text(
+        '''param([string]$Output)
+$ErrorActionPreference = 'Stop'
+$Source = @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public class LaunchProbe {
+  public static void Main(string[] args) {
+    string root = AppDomain.CurrentDomain.BaseDirectory;
+    File.WriteAllLines(Path.Combine(root, "test-launch.txt"), new string[] {
+      Process.GetCurrentProcess().Id.ToString(),
+      String.Join("|", args),
+      Environment.GetEnvironmentVariable("T2Y_UPDATE_TRANSACTION_TOKEN")
+    });
+    for (int i=0; i<150 && !File.Exists(Path.Combine(root, "test-stop")); i++) Thread.Sleep(100);
+  }
+}
+"@
+Add-Type -TypeDefinition $Source -OutputAssembly $Output -OutputType WindowsApplication
+''',
+        encoding="utf-8-sig",
+    )
+    compiled = _run_helper(build_probe, str(exe))
+    assert compiled.returncode == 0, compiled.stderr
+    script = transaction / "apply_update.ps1"
+    updater.generate_apply_script(
+        script, pid=0, app_dir=app, staged_dir=stage, transaction_dir=transaction,
+        expected_version="9.8.7", launch_args=("--web-only", "--port", "23456", "--host", "127.0.0.1"),
+        health_check_seconds=10,
+    )
+    config = json.loads(script.with_suffix(".config.json").read_text(encoding="utf-8"))
+    helper = updater.spawn_updater_helper(script, script.with_suffix(".config.json"))
+    try:
+        launch = app / "test-launch.txt"
+        deadline = time.monotonic() + 10
+        while not launch.exists() and helper.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        launch_pid, flags, token = launch.read_text(encoding="utf-8").splitlines()
+        assert flags == "--web-only|--port|23456|--host|127.0.0.1"
+        assert token == config["token"]
+        backup = transaction / "backup"
+        raw_receipt = script.with_suffix(".app_ready")
+        raw_receipt.write_text(f"ready:{launch_pid}", encoding="utf-8")
+        time.sleep(0.4)
+        assert helper.poll() is None
+        assert (backup / "_internal" / "old.pyc").exists()
+        assert not (transaction / "committed.json").exists()
+        updater._atomic_json(raw_receipt, {"token": token, "pid": int(launch_pid), "version": "9.8.7"})
+        assert helper.wait(timeout=10) == 0
+        assert (transaction / "committed.json").exists()
+        assert not backup.exists()
+    finally:
+        (app / "test-stop").touch()
+        if helper.poll() is None:
+            helper.kill()
+            helper.wait(timeout=5)
+
+
+@pytest.mark.parametrize("terminal", ["committed", "rolled_back"])
+def test_ui_handshake_restores_scheduler_after_database_recovery_and_safe_install(tmp_path, monkeypatch, terminal):
+    from backend import app as backend_app
+
+    data = tmp_path / "data"
+    transaction = tmp_path / updater.TRANSACTION_DIRECTORY
+    transaction.mkdir()
+    token = "7" * 32
+    config = {"token": token, "previous_version": APP_VERSION, "expected_version": APP_VERSION, "scheduler_running": True}
+    updater._atomic_json(transaction / "phase.json", {"token": token, "phase": "awaiting_ui"})
+    previous_receipt = {"token": token, "version": APP_VERSION, "phase": terminal}
+    if terminal == "rolled_back":
+        updater._atomic_json(transaction / "rolled_back.json", previous_receipt)
+    boot = updater.UpdateBootSession(transaction, config, relaunched=True)
+    frontend = tmp_path / "bundle" / "frontend" / "dist"
+    frontend.mkdir(parents=True)
+    (frontend / "index.html").write_text('<html><div id="root"></div></html>', encoding="utf-8")
+    monkeypatch.setattr(backend_app, "get_bundle_root", lambda: tmp_path / "bundle")
+    app = create_app(data_dir=data, update_boot=boot, require_auth=True)
+    old_start = app.state.ctx.scheduler.start
+    events = []
+
+    async def start_after_recovery():
+        assert app.state.db_recovered is True
+        assert boot.phase == terminal
+        events.append("scheduler started")
+        await old_start()
+
+    monkeypatch.setattr(app.state.ctx.scheduler, "start", start_after_recovery)
+    with TestClient(app) as client:
+        assert not events and not app.state.ctx.scheduler.status_dict()["running"]
+        index = client.get("/")
+        assert index.headers["cache-control"] == "no-store"
+        assert f'data-version="{APP_VERSION}"' in index.text
+        assert "/api/health/ui-ready" in client.get("/__t2y_update_ready.js").text
+        response = client.post("/api/auth/pair", json={"code": app.state.auth.pair_code})
+        headers = {"Authorization": f"Bearer {response.json()['token']}"}
+        endpoint = "/api/health/ui-ready"
+        assert client.post(endpoint, json={"version": APP_VERSION}).status_code == 401
+        assert client.post(endpoint, json={"version": 1.09}, headers=headers).status_code == 422
+        assert client.post(endpoint, json={"version": "1.0.0"}, headers=headers).status_code == 409
+        assert client.post("/api/tasks/scheduler/start", headers=headers).status_code == 409
+        prefs = "/api/settings/ui-prefs"
+        assert client.put(prefs, json={"theme": "light"}, headers=headers).json()["ui_prefs"]["theme"] == "light"
+        app.state.update_handoff_in_progress = True
+        assert client.put(prefs, json={"theme": "dark"}, headers=headers).status_code == 409
+        app.state.update_handoff_in_progress = False
+        response = client.post(endpoint, json={"version": APP_VERSION}, headers=headers)
+        assert response.status_code == 200 and response.json() == {"ok": True, "version": APP_VERSION}
+        assert client.post(endpoint, json={"version": APP_VERSION}, headers=headers).json() == response.json()
+        if terminal == "committed":
+            assert not events
+            receipt = json.loads((transaction / "apply_update.app_ready").read_text(encoding="utf-8"))
+            assert receipt == {"token": token, "pid": os.getpid(), "version": APP_VERSION}
+            updater._atomic_json(transaction / "committed.json", previous_receipt)
+        deadline = time.monotonic() + 2
+        receipt_file = transaction / "scheduler_restored.json"
+        while not receipt_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert events == ["scheduler started"]
+        assert not boot.awaiting_scheduler
+        assert app.state.ctx.scheduler.status_dict()["running"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses system Edge for the built frontend smoke test")
+def test_built_frontend_mount_confirms_update_in_a_real_browser(tmp_path):
+    import uvicorn
+    from playwright.sync_api import sync_playwright
+
+    from backend.config import get_bundle_root
+
+    edge = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe"
+    if not edge.is_file() or not (get_bundle_root() / "frontend/dist/index.html").is_file():
+        pytest.skip("Requires system Edge and an existing frontend/dist")
+
+    transaction = tmp_path / updater.TRANSACTION_DIRECTORY
+    transaction.mkdir()
+    token = "b" * 32
+    boot = updater.UpdateBootSession(transaction, {
+        "token": token, "previous_version": APP_VERSION, "expected_version": APP_VERSION, "scheduler_running": False,
+    }, relaunched=True)
+    updater._atomic_json(transaction / "phase.json", {"token": token, "phase": "awaiting_ui"})
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        host = f"127.0.0.1:{port}"
+        base = f"http://{host}"
+        app = create_app(data_dir=tmp_path / "data", update_boot=boot, require_auth=True,
+                         allowed_hosts=(host,), allowed_origins=(base,))
+        app.state.ctx.db.update_settings({"auto_check_update": False})
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", timeout_graceful_shutdown=2))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            code = app.state.auth.issue_boot_code()
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(executable_path=str(edge), headless=True)
+                try:
+                    page = browser.new_page()
+                    page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
+                    with page.expect_response(lambda response: response.url == base + "/api/health/ui-ready", timeout=12000) as ready:
+                        page.goto(f"{base}/?boot={code}")
+                    assert page.locator('#root nav [data-tour="nav-dashboard"]').is_visible()
+                    assert ready.value.status == 200
+                    assert ready.value.json() == {"ok": True, "version": APP_VERSION}
+                    assert updater._read_json(transaction / "apply_update.app_ready") == {
+                        "token": token, "pid": os.getpid(), "version": APP_VERSION,
+                    }
+                finally:
+                    browser.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_startup_reports_unwritable_portable_home_before_install_or_instance_lock(tmp_path, monkeypatch, capsys):
+    from backend import main as desktop_main
+
+    data_home = tmp_path / "file-instead-of-directory"
+    data_home.write_text("sentinel", encoding="utf-8")
+    monkeypatch.setenv("ZIDONGBANYUN_HOME", str(data_home))
+    monkeypatch.setattr(desktop_main.sys, "argv", ["zidongbanyun", "--web-only"])
+    monkeypatch.setattr(desktop_main, "_acquire_instance_lock", lambda path: pytest.fail(f"Locked {path} before preflight"))
+    with pytest.raises(SystemExit) as stopped:
+        desktop_main.main()
+    assert stopped.value.code == 1
+    assert "ZIDONGBANYUN_HOME" in capsys.readouterr().err
+    assert data_home.read_text(encoding="utf-8") == "sentinel"
 
 
 def test_audit_regressions_prioritize_local_failed_and_bitbrowser_fallback(tmp_path):
@@ -517,8 +865,8 @@ def test_third_round_signoff_invariants(tmp_path):
     from backend.db.database import Database, TaskRetryConflict
     from backend.services import tiktok_service, youtube_uploader
 
-    # 1) #6 generated updater config includes app_ready_path and 25s backend readiness timeout,
-    # and main.py exposes Path + checks server.started before writing readiness marker
+    # 1) The server readiness check waits for the Uvicorn lifespan, while the helper
+    # uses a separate UI readiness receipt and timeout during a version swap.
     from backend import main as desktop_main
     from types import SimpleNamespace
 

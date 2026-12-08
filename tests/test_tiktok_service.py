@@ -329,15 +329,13 @@ def test_download_cdp_waits_for_stream_response_after_navigation(monkeypatch, in
         nonlocal elapsed
         elapsed += seconds
 
-    async def get(url, **kwargs):
+    async def download(url, path, **kwargs):
         assert url == stream_url
+        path.write_bytes(video_bytes)
 
-        async def body():
-            return video_bytes
-
-        return SimpleNamespace(status=200, headers={"content-type": "video/mp4"}, body=body)
-
-    install_cdp_page(ProfilePage(), request=SimpleNamespace(get=get))
+    install_cdp_page(ProfilePage())
+    monkeypatch.setattr(tiktok_service, "_stream_media_to_file", download)
+    monkeypatch.setattr(tiktok_service, "verify_video_integrity", lambda *_a, **_kw: {"duration": 1.0})
     monkeypatch.setattr(tiktok_service.asyncio, "sleep", tick)
     monkeypatch.setattr(tiktok_service, "_STREAM_URL_CACHE", {})
 
@@ -391,6 +389,7 @@ def test_cdp_blocked_page_returns_chinese_error_without_fallback(
                 username="creator", cdp_ws_endpoint="ws://localhost:9222",
             )
     else:
+        monkeypatch.setattr(tiktok_service, "require_ffprobe", lambda *_: "ffprobe")
         with pytest.raises(MediaError, match=message):
             tiktok_service.download_watermark_free_video(
                 "https://www.tiktok.com/@creator/video/123", "123", tmp_path, cdp_ws_endpoint="ws://localhost:9222",
@@ -466,6 +465,7 @@ def test_download_watermark_free_reuses_valid_local_cache(monkeypatch, tmp_path)
 
     cached = tmp_path / "tt_7715505661567667464.mp4"
     cached.write_bytes(b"0" * (32 * 1024))
+    monkeypatch.setattr(tiktok_service, "require_ffprobe", lambda *_: "ffprobe")
     monkeypatch.setattr(
         tiktok_service,
         "verify_video_integrity",

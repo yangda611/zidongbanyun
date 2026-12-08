@@ -3,6 +3,19 @@
 const BASE = '';
 const AUTH_STORAGE_KEY = 't2y_instance_token';
 
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === 'function' ? fn : null;
+}
+
+function handleUnauthorized() {
+  setAuthToken('');
+  if (unauthorizedHandler) {
+    unauthorizedHandler();
+  }
+}
+
 export function getAuthToken() {
   try {
     return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(AUTH_STORAGE_KEY) || '' : '';
@@ -52,14 +65,18 @@ export function formatApiErrorDetail(body, fallback) {
 }
 
 async function request(path, options = {}) {
+  const { skipUnauthorizedHandler = false, ...fetchOptions } = options;
   const res = await fetch(`${BASE}${path}`, {
-    ...options,
+    ...fetchOptions,
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders(),
-      ...(options.headers || {}),
+      ...(fetchOptions.headers || {}),
     },
   });
+  if (res.status === 401 && !skipUnauthorizedHandler) {
+    handleUnauthorized();
+  }
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -202,6 +219,9 @@ export const api = {
       headers: authHeaders(),
       body: fd,
     });
+    if (res.status === 401) {
+      handleUnauthorized();
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
@@ -218,7 +238,14 @@ export const api = {
   },
   fetchBlobUrl: async (path) => {
     const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (res.status === 401) {
+      handleUnauthorized();
+    }
+    if (!res.ok) {
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     const blob = await res.blob();
     return URL.createObjectURL(blob);
   },
@@ -226,6 +253,7 @@ export const api = {
     const res = await request('/api/auth/pair', {
       method: 'POST',
       body: JSON.stringify({ code }),
+      skipUnauthorizedHandler: true,
     });
     if (res?.token) setAuthToken(res.token);
     return res;
@@ -236,8 +264,20 @@ export const api = {
       body: JSON.stringify({ target }),
     }),
   getHealth: () => request('/api/health'),
+  reportUiReady: (version) =>
+    request('/api/health/ui-ready', {
+      method: 'POST',
+      body: JSON.stringify({ version: String(version) }),
+    }),
+  getUiPrefs: () => request('/api/settings/ui-prefs'),
+  updateUiPrefs: (patch) =>
+    request('/api/settings/ui-prefs', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
   getFfmpegStatus: () => request('/api/settings/ffmpeg-status'),
-  installFfmpeg: () => request('/api/settings/install-ffmpeg', { method: 'POST' }),
+  installFfmpeg: (endpoint = '/api/settings/install-ffmpeg') =>
+    request(endpoint || '/api/settings/install-ffmpeg', { method: 'POST' }),
   cleanupCache: () => request('/api/settings/cleanup-cache', { method: 'POST' }),
   checkUpdate: (repo = '') => {
     const qs = repo ? `?repo=${encodeURIComponent(repo)}` : '';
@@ -250,6 +290,24 @@ export const api = {
       body: JSON.stringify({ repo: payload?.repo || '' }),
     }),
 };
+
+export async function openExternalUrl(url) {
+  const target = typeof url === 'string' ? url.trim() : '';
+  if (!target) return { ok: false, fallback: false };
+  try {
+    const res = await api.openUrl(target);
+    if (res?.ok) {
+      return { ok: true, fallback: false };
+    }
+  } catch {
+    // Fall back to browser window.open below
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(target, '_blank', 'noopener,noreferrer');
+    return { ok: true, fallback: true };
+  }
+  return { ok: false, fallback: false };
+}
 
 export function createEventsSocket(onEvent) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -276,7 +334,11 @@ export function createEventsSocket(onEvent) {
       if (ticketRes?.ticket) {
         url = `${baseUrl}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
       }
-    } catch {
+    } catch (err) {
+      if (err?.status === 401) {
+        closed = true;
+        return;
+      }
       scheduleReconnect();
       return;
     }
@@ -289,7 +351,12 @@ export function createEventsSocket(onEvent) {
         // ignore malformed frames
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (ev?.code === 1008) {
+        closed = true;
+        handleUnauthorized();
+        return;
+      }
       scheduleReconnect();
     };
     ws.onerror = () => {

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import random
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -14,14 +15,23 @@ from typing import Any, Callable
 from backend.adapters.bitbrowser import BitBrowserAdapter
 from backend.adapters.browser_base import BrowserAdapter
 from backend.config import DEFAULT_PUBLISH_OPTIONS, deep_merge
-from backend.db.database import Database, RUNNING_TASK_STATUSES, local_today_prefix, utc_now_iso
+from backend.db.database import Database, RUNNING_TASK_STATUSES, TaskRetryConflict, local_today_prefix, utc_now_iso
+from backend.local_source import LocalSourceChanged, LocalSourceIdentity, delete_verified_source, read_local_source, verified_snapshot
+from backend.services.cancellation import run_cancellable_thread, wait_with_cancel_event
 from backend.services.dedup_engine import (
+    Cancelled,
+    MediaError,
+    MissingFFprobe,
     kill_all_active_ffmpeg,
+    media_process_scope,
     normalize_dedup_options,
+    probe_video,
+    require_ffprobe,
     run_dedup,
 )
 from backend.services.log_bus import LogBus
 from backend.services.tiktok_service import (
+    CreatorVideoResults,
     clear_collector_profile_cooldown,
     download_watermark_free_video,
     expected_download_path,
@@ -31,6 +41,7 @@ from backend.services.tiktok_service import (
     is_collector_failover_error,
     mark_collector_profile_cooldown,
     open_bitbrowser_cdp_session,
+    shorts_eligibility_error,
     try_unlink_unleased_media,
 )
 from backend.services.youtube_uploader import (
@@ -39,6 +50,11 @@ from backend.services.youtube_uploader import (
     prepare_publish_metadata,
     upload_youtube_short,
 )
+
+
+class ShortsEligibilityError(MediaError):
+    """The file failed the final Shorts check before opening the upload workflow."""
+
 
 
 def is_within_publish_window(now_local: datetime, start_hhmm: str, end_hhmm: str) -> bool:
@@ -79,6 +95,12 @@ def interval_satisfied(
     return (now_utc - last_dt) >= timedelta(minutes=required_min)
 
 
+def _creator_watermark(creator: dict[str, Any]) -> tuple[str, int, bool]:
+    video_id = str(creator["baseline_video_id"] or "")
+    timestamp = int(creator["baseline_create_time"] or 0)
+    return video_id, timestamp, bool(video_id or timestamp or creator["last_polled_at"])
+
+
 class AutomationScheduler:
     """Coordinates realtime TikTok polling, backlog daily quota dispatch, local folder watch, and uploads."""
 
@@ -103,10 +125,12 @@ class AutomationScheduler:
         self._dedup_fn = dedup_fn
         self._upload_fn = upload_fn
 
-        self.running = False
         self._lifecycle_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._poll_cancel_event = threading.Event()
+        self._media_scope = f"scheduler:{id(self)}"
         self._loops: list[asyncio.Task[Any]] = []
+        self._loop_errors: dict[str, str] = {}
         self._active_workers: dict[int, asyncio.Task[Any]] = {}
         self._cancel_events: dict[int, threading.Event] = {}
         self._task_state_lock = threading.Lock()
@@ -159,9 +183,18 @@ class AutomationScheduler:
     def get_browser_adapter(self) -> BrowserAdapter:
         return self._browser_adapter_factory(self.db.get_settings())
 
+    @property
+    def running(self) -> bool:
+        return bool(self._loops) and not self._stop_event.is_set() and all(not task.done() for task in self._loops)
+
     def status_dict(self) -> dict[str, Any]:
+        active = {task.get_name(): not task.done() for task in self._loops}
         return {
             "running": self.running,
+            "loops": {
+                name: {"alive": active.get(name, False), "last_error": self._loop_errors.get(name)}
+                for name in ("realtime_monitor", "backlog_scheduler", "worker_dispatcher")
+            },
             "active_workers": len(self._active_workers),
             "busy_browsers": sorted(self._busy_browsers),
         }
@@ -170,31 +203,39 @@ class AutomationScheduler:
         async with self._lifecycle_lock:
             if self.running:
                 return
-            self.running = True
+            for task in self._loops:
+                task.cancel()
+            await asyncio.gather(*self._loops, return_exceptions=True)
             self._stop_event.clear()
+            self._poll_cancel_event = threading.Event()
+            self._loop_errors.clear()
             self._loops = [
                 asyncio.create_task(self._realtime_monitor_loop(), name="realtime_monitor"),
                 asyncio.create_task(self._backlog_scheduler_loop(), name="backlog_scheduler"),
                 asyncio.create_task(self._worker_dispatcher_loop(), name="worker_dispatcher"),
             ]
+            for task in self._loops:
+                task.add_done_callback(self._on_loop_done)
             self.log_bus.success("全自动监控与搬运引擎已启动", module="scheduler")
             self.log_bus.broadcast_event("scheduler_status", self.status_dict())
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
-            if not self.running:
+            if not self._loops and not self._active_workers:
                 return
-            self.running = False
             self._stop_event.set()
+            self._poll_cancel_event.set()
             workers = self._active_workers.copy()
             with self._task_state_lock:
                 interrupted = [task_id for task_id in workers if task_id not in self._submitting_tasks]
                 for task_id in interrupted:
                     if event := self._cancel_events.get(task_id):
                         event.set()
-            kill_all_active_ffmpeg()
+            for task_id in interrupted:
+                workers[task_id].cancel()
             for task in self._loops:
                 task.cancel()
+            await asyncio.to_thread(kill_all_active_ffmpeg, scope=self._media_scope)
             await asyncio.gather(*self._loops, *workers.values(), return_exceptions=True)
             self._loops.clear()
             self.db.recover_interrupted_tasks(interrupted)
@@ -202,6 +243,25 @@ class AutomationScheduler:
 
             self.log_bus.warn("全自动监控与搬运引擎已停止", module="scheduler")
             self.log_bus.broadcast_event("scheduler_status", self.status_dict())
+
+    def _on_loop_done(self, task: asyncio.Task[Any]) -> None:
+        if task.cancelled() or self._stop_event.is_set():
+            return
+        name = task.get_name()
+        error = task.exception()
+        self._loop_errors[name] = f"{type(error).__name__}: {error}" if error else "循环意外退出"
+        self.log_bus.error(f"{name}: {self._loop_errors[name]}", module="scheduler")
+        self.log_bus.broadcast_event("scheduler_status", self.status_dict())
+
+    def _record_loop_iteration(self, name: str, error: Exception | None = None) -> None:
+        summary = f"{type(error).__name__}: {error}" if error else None
+        if self._loop_errors.get(name) == summary:
+            return
+        if summary is None:
+            self._loop_errors.pop(name, None)
+        else:
+            self._loop_errors[name] = summary
+        self.log_bus.broadcast_event("scheduler_status", self.status_dict())
 
     def cancel_task_execution(self, task_id: int) -> dict[str, Any] | None:
         with self._task_state_lock:
@@ -221,10 +281,17 @@ class AutomationScheduler:
             return updated
 
     def retry_task_execution(self, task_id: int, *, confirm_uncertain: bool = False) -> dict[str, Any] | None:
+        identity = None
+        task = self.db.get_task(task_id)
+        if task and task["local_source_path"] and task["failed_stage"] == "local_source" and task["local_source_sha256"]:
+            try:
+                identity = read_local_source(Path(task["local_source_path"]))
+            except (LocalSourceChanged, OSError) as exc:
+                raise TaskRetryConflict(str(LocalSourceChanged())) from exc
         with self._task_state_lock:
             if task_id in self._submitting_tasks:
                 return None
-            updated = self.db.retry_publish_task(task_id, confirm_uncertain=confirm_uncertain)
+            updated = self.db.retry_publish_task(task_id, confirm_uncertain=confirm_uncertain, local_identity=identity)
             if updated:
                 if event := self._cancel_events.get(task_id):
                     event.set()
@@ -234,8 +301,9 @@ class AutomationScheduler:
     # ------------------------------------------------------------------
     # Channel A: Realtime New Video Monitoring (with Baseline Protection)
     # ------------------------------------------------------------------
-    async def poll_all_creators_once(self) -> dict[str, int]:
+    async def poll_all_creators_once(self, *, cancel_event: threading.Event | None = None) -> dict[str, int]:
         """Poll all enabled TikTok creators once. First poll establishes baseline without mass-uploading backlog."""
+        cancel_event = cancel_event or threading.Event()
         settings = self.db.get_settings()
         creators = self.db.list_creators(enabled_only=True)
         new_enqueued = 0
@@ -279,7 +347,7 @@ class AutomationScheduler:
             preferred_warned = False
 
             for attempt in range(max_windows):
-                if not pending_creators:
+                if not pending_creators or cancel_event.is_set():
                     break
                 selected_bid = ""
 
@@ -295,6 +363,7 @@ class AutomationScheduler:
                     exclude_browser_ids=tried_bids,
                     on_selected=_on_sel_poll,
                     on_error=lambda msg: self.log_bus.warn(f"定时监控无法接入比特浏览器通道: {msg}", module="monitor"),
+                    cancel_event=cancel_event,
                 ) as cdp_ws:
                     if attempt > 0 and not cdp_ws:
                         if deferred_error is not None:
@@ -322,20 +391,14 @@ class AutomationScheduler:
                         tried_bids.add(selected_bid)
 
                     idx = 0
-                    while idx < len(pending_creators):
+                    while idx < len(pending_creators) and not cancel_event.is_set():
                         creator = pending_creators[idx]
                         try:
-                            videos = await asyncio.to_thread(
-                                self._fetch_videos_fn,
-                                username=creator["username"],
-                                sec_uid=creator["sec_uid"],
-                                count=20,
-                                proxy_url=settings.get("proxy_url", ""),
-                                cookie=cookie,
-                                max_duration=float(settings.get("shorts_max_duration", 180)),
-                                vertical_only=bool(settings.get("shorts_vertical_only", False)),
-                                cdp_ws_endpoint=cdp_ws,
+                            videos = await run_cancellable_thread(
+                                cancel_event, self._fetch_realtime_observation, creator, settings, cdp_ws, cancel_event,
                             )
+                        except Cancelled:
+                            break
                         except Exception as exc:
                             is_cdp_fail, effective_cat = is_collector_failover_error(exc)
                             if is_cdp_fail and selected_bid:
@@ -369,11 +432,14 @@ class AutomationScheduler:
                             )
                             idx += 1
                             continue
+                        if cancel_event.is_set():
+                            break
                         if selected_bid:
                             clear_collector_profile_cooldown(selected_bid)
-                        enq, base = self._process_polled_creator_videos(creator, videos, settings)
+                        enq, base, incomplete = self._process_polled_creator_videos(creator, videos, settings)
                         new_enqueued += enq
                         baselines_set += base
+                        errors += incomplete
                         idx += 1
                     if not switch_requested:
                         pending_creators = []
@@ -382,9 +448,11 @@ class AutomationScheduler:
             return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
 
         for creator in creators:
+            if cancel_event.is_set():
+                break
             try:
-                videos = await asyncio.to_thread(
-                    self._fetch_videos_fn,
+                videos = await run_cancellable_thread(
+                    cancel_event, self._fetch_videos_fn,
                     username=creator["username"],
                     sec_uid=creator["sec_uid"],
                     count=20,
@@ -392,7 +460,10 @@ class AutomationScheduler:
                     cookie=cookie,
                     max_duration=float(settings.get("shorts_max_duration", 180)),
                     vertical_only=bool(settings.get("shorts_vertical_only", False)),
+                    cancel_event=cancel_event,
                 )
+            except Cancelled:
+                break
             except Exception as exc:
                 errors += 1
                 self.log_bus.error(
@@ -402,47 +473,88 @@ class AutomationScheduler:
                     module="monitor",
                 )
                 continue
-            enq, base = self._process_polled_creator_videos(creator, videos, settings)
+            if cancel_event.is_set():
+                break
+            enq, base, incomplete = self._process_polled_creator_videos(creator, videos, settings)
             new_enqueued += enq
             baselines_set += base
+            errors += incomplete
 
         _emit_poll_summary()
         self.log_bus.broadcast_event("stats_update", self.db.get_dashboard_stats())
         return {"new_enqueued": new_enqueued, "baselines_set": baselines_set, "errors": errors}
 
+    def _fetch_realtime_observation(
+        self, creator: dict[str, Any], settings: dict[str, Any], cdp_ws: str, cancel_event: threading.Event,
+    ) -> list[dict[str, Any]]:
+        _, timestamp, observed = _creator_watermark(creator)
+        options = {
+            "username": creator["username"],
+            "sec_uid": creator["sec_uid"],
+            "proxy_url": settings.get("proxy_url", ""),
+            "cookie": settings.get("tiktok_cookie", "") or "",
+            "max_duration": float(settings.get("shorts_max_duration", 180)),
+            "vertical_only": bool(settings.get("shorts_vertical_only", False)),
+            "cdp_ws_endpoint": cdp_ws,
+            "cancel_event": cancel_event,
+        }
+        result = self._fetch_videos_fn(
+            count=350 if observed else 20, stop_before_time=timestamp if observed else None, **options,
+        )
+        if (observed or not isinstance(result, CreatorVideoResults) or not result.complete
+                or result.exhausted or not result.raw_videos):
+            return result
+        # A head sample can end in the middle of the newest second. Establish the
+        # baseline only after a scan covering every ID in that second.
+        head = max(int(video.get("create_time") or 0) for video in result.raw_videos)
+        if head <= 0:
+            return CreatorVideoResults([], reason="TikTok 作品缺少创建时间，无法建立水位")
+        confirmed = self._fetch_videos_fn(count=350, stop_before_time=head, **options)
+        if isinstance(confirmed, CreatorVideoResults) and (
+            not confirmed.raw_videos or not (confirmed.exhausted or confirmed.reached_boundary)
+        ):
+            return CreatorVideoResults([], reason=confirmed.reason or "首次采集无法确认最新作品的时间边界")
+        return confirmed
+
     def _process_polled_creator_videos(
         self, creator: dict[str, Any], videos: list[dict[str, Any]], settings: dict[str, Any]
-    ) -> tuple[int, int]:
-        new_enqueued = 0
-        baselines_set = 0
+    ) -> tuple[int, int, int]:
         handle = creator["username"] or creator["sec_uid"][:12]
-        if not videos:
-            self.log_bus.info(
-                f"轮询 @{handle} 完成：未获取到符合条件的视频（无新作品）",
+        raw_videos = getattr(videos, "raw_videos", videos)
+        watermark = _creator_watermark(creator)
+        reason = ""
+        if isinstance(videos, CreatorVideoResults):
+            if not videos.complete or (watermark[2] and not (videos.exhausted or videos.reached_boundary)):
+                reason = videos.reason or "未在本轮采集预算内追平水位"
+            elif any(int(video.get("create_time") or 0) <= 0 for video in raw_videos):
+                reason = "TikTok 作品缺少创建时间，无法确认采集水位"
+        if reason:
+            self.log_bus.warn(
+                f"轮询 @{handle} 未完成，保留原水位：{reason}",
                 browser_id=creator["browser_id"],
                 profile_name=creator["profile_name"],
                 module="monitor",
             )
-            return 0, 0
+            return 0, 0, 1
 
-        # Sort newest first and atomically decide inside BEGIN IMMEDIATE whether to initialize baseline or enqueue new videos
-        videos.sort(key=lambda v: int(v.get("create_time") or 0), reverse=True)
-        latest_vid = str(videos[0]["video_id"])
         initialized, created_list = self.db.commit_creator_poll(
             creator_id=creator["id"],
             browser_id=creator["browser_id"],
             videos=videos,
+            observed_videos=raw_videos,
             max_retries=int(settings.get("max_retries", 3)),
+            expected_watermark=watermark,
         )
         if initialized:
-            baselines_set += 1
+            latest = max(raw_videos, key=lambda v: int(v.get("create_time") or 0), default={})
+            latest_vid = latest.get("video_id") or latest.get("tiktok_video_id") or "暂无作品"
             self.log_bus.info(
                 f"已为博主 @{handle} 建立监控基线 (最新作品 {latest_vid})，跳过历史存量自动发布",
                 browser_id=creator["browser_id"],
                 profile_name=creator["profile_name"],
                 module="monitor",
             )
-            return new_enqueued, baselines_set
+            return 0, 1, 0
 
         if not created_list:
             self.log_bus.info(
@@ -451,10 +563,9 @@ class AutomationScheduler:
                 profile_name=creator["profile_name"],
                 module="monitor",
             )
-            return 0, 0
+            return 0, 0, 0
 
         for created in created_list:
-            new_enqueued += 1
             self.log_bus.broadcast_event("task_progress", created)
             self.log_bus.success(
                 f"发现新作品 [{created['tiktok_video_id']}] {str(created.get('title', ''))[:40]} -> 已高优先级入队",
@@ -463,7 +574,7 @@ class AutomationScheduler:
                 task_id=created["id"],
                 module="monitor",
             )
-        return new_enqueued, baselines_set
+        return len(created_list), 0, 0
 
     # ------------------------------------------------------------------
     # Channel B: Backlog Daily N-Video Quota Dispatcher + Local Watcher
@@ -544,6 +655,7 @@ class AutomationScheduler:
                         priority=50,
                         max_retries=max_retries,
                         local_date=today_str,
+                        require_queued=True,
                     )
                     if task:
                         self._last_backlog_dispatch[bid] = utc_now
@@ -572,21 +684,18 @@ class AutomationScheduler:
                                 continue
                             try:
                                 st = fpath.stat()
-                            except OSError:
+                                if st.st_size <= 0 or (enforce_age and wall_now - st.st_mtime < self._local_file_min_age_seconds):
+                                    continue
+                                identity = read_local_source(fpath)
+                            except (OSError, LocalSourceChanged):
                                 continue
-                            if st.st_size <= 0:
-                                continue
-                            if enforce_age and (wall_now - st.st_mtime) < self._local_file_min_age_seconds:
-                                continue
-                            file_key = "local:" + hashlib.sha1(
-                                f"{fpath.name}:{st.st_size}".encode("utf-8")
-                            ).hexdigest()[:16]
                             task = self.db.create_publish_task(
                                 target_browser_id=bid,
-                                tiktok_video_id=file_key,
+                                tiktok_video_id=identity.key,
                                 source_mode="local",
                                 title=fpath.stem,
                                 local_source_path=str(fpath),
+                                local_identity=identity,
                                 priority=30,
                                 max_retries=max_retries,
                                 local_date=today_str,
@@ -614,8 +723,10 @@ class AutomationScheduler:
     async def _realtime_monitor_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await self.poll_all_creators_once()
+                await self.poll_all_creators_once(cancel_event=self._poll_cancel_event)
+                self._record_loop_iteration("realtime_monitor")
             except Exception as exc:
+                self._record_loop_iteration("realtime_monitor", exc)
                 self.log_bus.error(f"实时监控循环异常: {exc}", module="monitor")
 
             settings = self.db.get_settings()
@@ -635,9 +746,16 @@ class AutomationScheduler:
 
     async def _backlog_scheduler_loop(self) -> None:
         while not self._stop_event.is_set():
+            scan = asyncio.create_task(asyncio.to_thread(self.dispatch_backlog_once))
             try:
-                self.dispatch_backlog_once()
+                await asyncio.shield(scan)
+                self._record_loop_iteration("backlog_scheduler")
+            except asyncio.CancelledError:
+                # Finish the in-flight database write before a scheduler restart or takeover.
+                await asyncio.gather(scan, return_exceptions=True)
+                raise
             except Exception as exc:
+                self._record_loop_iteration("backlog_scheduler", exc)
                 self.log_bus.error(f"存量配额调度循环异常: {exc}", module="backlog")
             try:
                 self.maybe_prune_logs()
@@ -705,7 +823,9 @@ class AutomationScheduler:
                     worker = asyncio.create_task(self._execute_task(next_task), name=f"worker_{tid}")
                     self._active_workers[tid] = worker
                     worker.add_done_callback(lambda _fut, _tid=tid, _bid=bid: self._on_worker_done(_tid, _bid))
+                self._record_loop_iteration("worker_dispatcher")
             except Exception as exc:
+                self._record_loop_iteration("worker_dispatcher", exc)
                 self.log_bus.error(f"任务分发器异常: {exc}", module="worker")
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=2.0)
@@ -749,6 +869,25 @@ class AutomationScheduler:
                 return
             self._cancel_events[task_id] = cancel_ev
 
+        try:
+            with media_process_scope(self._media_scope, task_id, cancel_ev):
+                await self._run_claimed_task(task, profile, profile_name, settings, cancel_ev)
+        finally:
+            with self._task_state_lock:
+                self._cancel_events.pop(task_id, None)
+                self._submitting_tasks.discard(task_id)
+
+    async def _run_claimed_task(
+        self, task: dict[str, Any], profile: dict[str, Any] | None, profile_name: str,
+        settings: dict[str, Any], cancel_ev: threading.Event,
+    ) -> None:
+        task_id = int(task["id"])
+        bid = task["target_browser_id"]
+
+        def _check_cancelled() -> None:
+            if cancel_ev.is_set():
+                raise Cancelled("发布任务已取消")
+
         def _update_progress(status: str, pct: float, msg: str) -> None:
             with self._task_state_lock:
                 if cancel_ev.is_set():
@@ -763,14 +902,21 @@ class AutomationScheduler:
                     cancel_ev.set()
 
         submitted = False
+        submission_denied = False
+        local_path: Path | None = None
+        local_identity: LocalSourceIdentity | None = None
+        snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
 
         def _begin_submission() -> bool:
-            nonlocal submitted
+            nonlocal submitted, submission_denied
+            if local_path is not None and local_identity is not None and not cancel_ev.is_set():
+                if read_local_source(local_path, cancel_event=cancel_ev) != local_identity:
+                    raise LocalSourceChanged()
             with self._task_state_lock:
                 if cancel_ev.is_set():
                     return False
-                # Atomically verify enabled profile + uploading status and persist submission_uncertain=1
                 if not self.db.begin_task_submission(task_id, bid):
+                    submission_denied = True
                     return False
                 submitted = True
                 self._submitting_tasks.add(task_id)
@@ -778,17 +924,18 @@ class AutomationScheduler:
 
         downloaded_path: Path | None = None
         processed_path: Path | None = None
-        local_fingerprint: tuple[int, int] | None = None
 
         try:
             # 1. Acquire source video (download TikTok watermark-free MP4 or use local file)
             if task.get("local_source_path"):
-                source_path = Path(task["local_source_path"])
-                if not source_path.is_file():
-                    raise FileNotFoundError(f"本地视频文件不存在: {source_path}")
-                st_local = source_path.stat()
-                local_fingerprint = (st_local.st_size, st_local.st_mtime_ns)
-                _update_progress("downloading", 100.0, "使用本地视频文件")
+                local_path = Path(task["local_source_path"])
+                local_identity = LocalSourceIdentity.from_task(task)
+                snapshot_dir = tempfile.TemporaryDirectory(prefix=f"local_{task_id}_", dir=self.data_dirs["temp"])
+                source_path = Path(snapshot_dir.name) / local_path.name
+                await run_cancellable_thread(
+                    cancel_ev, verified_snapshot, local_path, source_path, local_identity, cancel_ev,
+                )
+                _update_progress("downloading", 100.0, "已校验本地视频并建立上传副本")
             else:
                 _update_progress("downloading", 2.0, "开始下载 TikTok 无水印视频...")
                 self.log_bus.info(
@@ -808,16 +955,20 @@ class AutomationScheduler:
                 expected_dl = expected_download_path(self.data_dirs["downloads"], task["tiktok_video_id"])
                 with hold_media_lease(expected_dl):
                     if self._download_fn is download_watermark_free_video:
-                        use_local_cache = await asyncio.to_thread(
-                            has_verified_local_download,
+                        await run_cancellable_thread(
+                            cancel_ev, require_ffprobe, str(settings.get("ffmpeg_path") or ""),
+                        )
+                        use_local_cache = await run_cancellable_thread(
+                            cancel_ev, has_verified_local_download,
                             self.data_dirs["downloads"],
                             task["tiktok_video_id"],
                             custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
+                            cancel_event=cancel_ev,
                         )
 
                         if use_local_cache:
-                            dl_res = await asyncio.to_thread(
-                                self._download_fn,
+                            dl_res = await run_cancellable_thread(
+                                cancel_ev, self._download_fn,
                                 task["video_url"],
                                 task["tiktok_video_id"],
                                 self.data_dirs["downloads"],
@@ -836,19 +987,20 @@ class AutomationScheduler:
                                     task_id=task_id,
                                     module="download",
                                 ),
+                                cancel_event=cancel_ev,
                             ) as cdp_ws:
                                 if cdp_ws:
                                     dl_kwargs["cdp_ws_endpoint"] = cdp_ws
-                                dl_res = await asyncio.to_thread(
-                                    self._download_fn,
+                                dl_res = await run_cancellable_thread(
+                                    cancel_ev, self._download_fn,
                                     task["video_url"],
                                     task["tiktok_video_id"],
                                     self.data_dirs["downloads"],
                                     **dl_kwargs,
                                 )
                     else:
-                        dl_res = await asyncio.to_thread(
-                            self._download_fn,
+                        dl_res = await run_cancellable_thread(
+                            cancel_ev, self._download_fn,
                             task["video_url"],
                             task["tiktok_video_id"],
                             self.data_dirs["downloads"],
@@ -887,8 +1039,8 @@ class AutomationScheduler:
                     module="dedup",
                 )
                 with hold_media_lease(source_path), hold_media_lease(out_file):
-                    dedup_res = await asyncio.to_thread(
-                        self._dedup_fn,
+                    dedup_res = await run_cancellable_thread(
+                        cancel_ev, self._dedup_fn,
                         source_path,
                         out_file,
                         dedup_opts,
@@ -919,6 +1071,19 @@ class AutomationScheduler:
             if cancel_ev.is_set():
                 return
 
+            if self._upload_fn is upload_youtube_short:
+                with hold_media_lease(upload_path):
+                    verified = await run_cancellable_thread(
+                        cancel_ev, probe_video, upload_path, custom_ffmpeg_path=settings.get("ffmpeg_path", ""),
+                        cancel_event=cancel_ev,
+                    )
+                eligibility_error = shorts_eligibility_error(
+                    verified, max_duration=float(settings.get("shorts_max_duration", 180)),
+                    vertical_only=bool(settings.get("shorts_vertical_only", False)), verify_upload=True,
+                )
+                if eligibility_error:
+                    raise ShortsEligibilityError(eligibility_error)
+
             # 3. Prepare YouTube title & description (enrich with video author & description from DB)
             pub_opts = deep_merge(
                 DEFAULT_PUBLISH_OPTIONS,
@@ -935,17 +1100,26 @@ class AutomationScheduler:
             raw_title = task.get("title") or (video_row.get("title") if video_row else "") or ""
             raw_desc = (video_row.get("description") if video_row else "") or raw_title
             author_name = (video_row.get("author_username") if video_row else "") or ""
-            final_title, final_desc = await prepare_publish_metadata(
-                raw_title=raw_title,
-                raw_description=raw_desc,
-                author=author_name,
-                publish_options=pub_opts,
-                llm_config=settings.get("llm"),
-                proxy_url=settings.get("proxy_url", ""),
+            final_title, final_desc = await wait_with_cancel_event(
+                prepare_publish_metadata(
+                    raw_title=raw_title,
+                    raw_description=raw_desc,
+                    author=author_name,
+                    publish_options=pub_opts,
+                    llm_config=settings.get("llm"),
+                    proxy_url=settings.get("proxy_url", ""),
+                ), cancel_ev, _check_cancelled,
             )
             self.db.update_task(
                 task_id, expected_statuses=RUNNING_TASK_STATUSES, final_title=final_title, final_description=final_desc
             )
+
+            if local_path is not None and local_identity is not None:
+                current_identity = await run_cancellable_thread(
+                    cancel_ev, read_local_source, local_path, cancel_event=cancel_ev,
+                )
+                if current_identity != local_identity:
+                    raise LocalSourceChanged()
 
             # 4. Upload to YouTube Shorts via BitBrowser CDP
             _update_progress("uploading", 2.0, "开始上传 YouTube Shorts...")
@@ -959,19 +1133,24 @@ class AutomationScheduler:
                 module="upload",
             )
             adapter = self.get_browser_adapter()
-            up_res = await self._upload_fn(
-                adapter,
-                bid,
-                upload_path,
-                title=final_title,
-                description=final_desc,
-                publish_options=pub_opts,
-                screenshot_dir=self.data_dirs["error_screenshots"],
-                progress_cb=lambda pct, msg: _update_progress("uploading", pct, msg),
-                cancel_event=cancel_ev,
-                begin_submission_cb=_begin_submission,
-            )
+            with hold_media_lease(upload_path):
+                up_res = await wait_with_cancel_event(
+                    self._upload_fn(
+                        adapter,
+                        bid,
+                        upload_path,
+                        title=final_title,
+                        description=final_desc,
+                        publish_options=pub_opts,
+                        screenshot_dir=self.data_dirs["error_screenshots"],
+                        progress_cb=lambda pct, msg: _update_progress("uploading", pct, msg),
+                        cancel_event=cancel_ev,
+                        begin_submission_cb=_begin_submission,
+                    ), cancel_ev, _check_cancelled,
+                )
             yt_url = str(up_res.get("youtube_url") or "")
+            if not yt_url:
+                raise YouTubePublishConfirmationUnknown("YouTube 发布结果缺少可核实的视频链接")
 
             # 5. Atomically mark published & insert strict published_guard record
             with self._task_state_lock:
@@ -1007,27 +1186,34 @@ class AutomationScheduler:
                                 _p, tiktok_video_id=_v, exclude_task_id=task_id
                             ),
                         )
-            if task.get("local_source_path") and profile and profile.get("local_delete_after_upload"):
-                lp = Path(task["local_source_path"])
-                if lp.is_file():
-                    try_unlink_unleased_media(
-                        lp,
-                        is_referenced_fn=lambda _p=str(lp): self.db.is_media_file_referenced_by_active_tasks(
-                            _p, exclude_task_id=task_id
+            if local_path and local_identity and profile and profile.get("local_delete_after_upload"):
+                try:
+                    await asyncio.to_thread(
+                        try_unlink_unleased_media, local_path,
+                        is_referenced_fn=lambda: self.db.is_media_file_referenced_by_active_tasks(
+                            str(local_path), exclude_task_id=task_id,
                         ),
-                        fingerprint=local_fingerprint,
+                        unlink_fn=lambda path: delete_verified_source(path, local_identity),
                     )
+                except RuntimeError as exc:
+                    self.log_bus.warn(str(exc), browser_id=bid, task_id=task_id, module="local")
 
         except Exception as exc:
             shot = getattr(exc, "screenshot_path", "")
+            local_changed = isinstance(exc, LocalSourceChanged) or isinstance(exc.__cause__, LocalSourceChanged)
             err_msg = str(exc)
+            if local_changed:
+                err_msg = str(LocalSourceChanged())
+            elif submission_denied:
+                err_msg = "视频已跳过、目标窗口已停用或跟踪博主已停用/解绑，请检查配置后重新入队"
             raw_max = task.get("max_retries")
             max_retries = max(0, int(settings.get("max_retries", 3) if raw_max is None else raw_max))
             retry_count = max(0, min(int(task.get("retry_count") or 0), max_retries))
             # Once Publish/Done submission has begun, NEVER auto-clear submission_uncertain or auto-retry
             # on any post-submit error; require explicit human verification before retrying.
             submission_uncertain = isinstance(exc, YouTubePublishConfirmationUnknown) or submitted
-            can_retry = retry_count < max_retries and not submission_uncertain
+            can_retry = (retry_count < max_retries and not submission_uncertain and not submission_denied
+                         and not local_changed and not isinstance(exc, (MissingFFprobe, ShortsEligibilityError)))
             if can_retry:
                 retry_count += 1
 
@@ -1041,15 +1227,16 @@ class AutomationScheduler:
                     retry_count=retry_count,
                     requeue=can_retry,
                     submission_uncertain=submission_uncertain,
+                    failed_stage="local_source" if local_changed else None,
                 )
                 if not updated:
                     return
                 self.log_bus.broadcast_event("task_progress", updated)
 
             shot_hint = f" | 错误截图: {shot}" if shot else ""
-            if can_retry:
+            if updated["status"] == "pending":
                 self.log_bus.warn(
-                    f"任务失败，将自动重试 ({retry_count}/{max_retries}): {err_msg}{shot_hint}",
+                    f"任务失败，将自动重试 ({updated['retry_count']}/{max_retries}): {err_msg}{shot_hint}",
                     browser_id=bid,
                     profile_name=profile_name,
                     task_id=task_id,
@@ -1057,13 +1244,13 @@ class AutomationScheduler:
                 )
             else:
                 self.log_bus.error(
-                    f"任务最终失败（不会误标为已发布）: {err_msg}{shot_hint}",
+                    f"任务最终失败（{updated['stage_message']}）: {err_msg}{shot_hint}",
                     browser_id=bid,
                     profile_name=profile_name,
                     task_id=task_id,
                     module="worker",
                 )
         finally:
-            with self._task_state_lock:
-                self._cancel_events.pop(task_id, None)
-                self._submitting_tasks.discard(task_id)
+            if snapshot_dir is not None:
+                with suppress(OSError):
+                    snapshot_dir.cleanup()

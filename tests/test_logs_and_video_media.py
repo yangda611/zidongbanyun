@@ -248,7 +248,8 @@ def test_expanded_operation_logs_without_leaking_secrets(tmp_path: Path):
         assert "本轮博主监控完成" in all_msgs
         assert "手动触发存量配额调度检查" in all_msgs
         assert "已标记 1 条历史视频为存量待发" in all_msgs
-        assert "https://example.com/invite" in all_msgs
+        assert "https://example.com" in all_msgs
+        assert "https://example.com/invite" not in all_msgs
         assert "检查更新完成：当前已是最新版本" in all_msgs
         assert "检查更新失败: network unreachable" in all_msgs
         assert "已导出当前实时运行日志" in all_msgs

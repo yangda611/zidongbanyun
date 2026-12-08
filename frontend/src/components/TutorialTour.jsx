@@ -173,8 +173,8 @@ function EnvScene({ phase }) {
       <div className="rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-2 space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <span className="font-semibold text-[var(--text)]">FFmpeg 引擎</span>
-            <span className="ml-1.5 text-[9px] text-[var(--subtle)]">（仅去重时需要）</span>
+            <span className="font-semibold text-[var(--text)]">FFmpeg / ffprobe</span>
+            <span className="ml-1.5 text-[9px] text-[var(--subtle)]">（原片校验需 ffprobe，去重需两者）</span>
           </div>
           <span
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[9.5px] font-semibold transition-all ${
@@ -727,6 +727,18 @@ export default function TutorialTour({
     }
   }, [open, restoreOpenerFocus]);
 
+  useEffect(() => {
+    if (!pausedByOverlay) return;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (isClosingRef.current) {
+      isClosingRef.current = false;
+      setIsClosing(false);
+    }
+  }, [pausedByOverlay]);
+
   useEffect(
     () => () => {
       isClosingRef.current = false;
@@ -913,6 +925,22 @@ export default function TutorialTour({
       }
     };
 
+    let ro = null;
+    const bindResizeObserver = (targetEl) => {
+      if (typeof ResizeObserver === 'undefined') return;
+      if (ro) ro.disconnect();
+      ro = new ResizeObserver(measure);
+      if (targetEl) ro.observe(targetEl);
+      if (cardRef.current) ro.observe(cardRef.current);
+      if (cuteCardRef.current) ro.observe(cuteCardRef.current);
+      if (cuteBodyRef.current) {
+        ro.observe(cuteBodyRef.current);
+        if (cuteBodyRef.current.firstElementChild) {
+          ro.observe(cuteBodyRef.current.firstElementChild);
+        }
+      }
+    };
+
     let raf2 = 0;
     const raf1 = requestAnimationFrame(() => {
       const el = document.querySelector(`[data-tour="${step.target}"]`);
@@ -929,28 +957,16 @@ export default function TutorialTour({
           }
         }
       }
-      raf2 = requestAnimationFrame(measure);
+      raf2 = requestAnimationFrame(() => {
+        measure();
+        bindResizeObserver(findVisibleTarget());
+      });
     });
 
     const t1 = setTimeout(measure, 160);
     const t2 = setTimeout(measure, 380);
     window.addEventListener('resize', measure);
     window.addEventListener('scroll', measure, true);
-
-    let ro = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(measure);
-      const el = findVisibleTarget();
-      if (el) ro.observe(el);
-      if (cardRef.current) ro.observe(cardRef.current);
-      if (cuteCardRef.current) ro.observe(cuteCardRef.current);
-      if (cuteBodyRef.current) {
-        ro.observe(cuteBodyRef.current);
-        if (cuteBodyRef.current.firstElementChild) {
-          ro.observe(cuteBodyRef.current.firstElementChild);
-        }
-      }
-    }
 
     return () => {
       cancelAnimationFrame(raf1);
@@ -1156,9 +1172,11 @@ export default function TutorialTour({
           e.key === 'Escape' ||
           e.key === 'ArrowRight' ||
           e.key === 'ArrowLeft' ||
-          e.key === ' '
+          e.key === ' ' ||
+          e.key === 'Enter'
         ) {
           e.preventDefault();
+          e.stopPropagation();
         }
         return;
       }
@@ -1187,6 +1205,14 @@ export default function TutorialTour({
         if (stepIndex > 0) goToStep(stepIndex - 1);
       } else if (e.key === ' ') {
         if (isCuteContactStep) return;
+        const activeEl = document.activeElement;
+        if (
+          activeEl &&
+          typeof activeEl.matches === 'function' &&
+          activeEl.matches('button, a, input, select, textarea, [role="button"]')
+        ) {
+          return;
+        }
         e.preventDefault();
         if (finished) {
           goToStep(0);
